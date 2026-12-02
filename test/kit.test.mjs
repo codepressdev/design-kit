@@ -19,6 +19,7 @@ import {
   mergeSheetOrder,
   plannedViewports,
   playwrightVersion,
+  storyViewport,
   timingBreakdown,
 } from "../src/capture-stories.mjs";
 import {
@@ -589,6 +590,90 @@ test("capture merges keep the other writer's rows and a cascade-respecting sheet
     plannedViewports("Chat/Bubble", null).map((v) => v.width),
     [1280],
   );
+});
+
+test("storyViewport reads globals.viewport first, then the 7/8/9 parameter, and falls back to the default", () => {
+  const planning = { viewport: { width: 1280, height: 800 }, widths: [] };
+  const first = (input) => {
+    const { size, warning } = storyViewport(input);
+    const [planned] = plannedViewports("Chat/Bubble", size, planning);
+    return { width: planned.width, height: planned.height, warning };
+  };
+  const at = (width, height) => ({ width, height, warning: null });
+  // Storybook 9+ custom viewports live under `options`, 7 and 8 under `viewports`.
+  const options = { phone: { styles: { width: "360px", height: "740px" } } };
+
+  for (const [name, input, expected] of [
+    // globals.viewport set to a built-in name, on the story or the project.
+    ["story globals", { globals: [{ value: "mobile1" }] }, at(320, 568)],
+    [
+      "story's own globals",
+      { globals: [undefined, { value: "iphone12" }] },
+      at(390, 844),
+    ],
+    [
+      "project initialGlobals",
+      { globals: [undefined, undefined, { value: "tablet" }] },
+      at(834, 1112),
+    ],
+    // Only the 8.x parameter, as every story sets today.
+    [
+      "parameter only",
+      { globals: [], parameter: { defaultViewport: "iphonex" } },
+      at(375, 812),
+    ],
+    [
+      "parameter with a custom 8.x viewport",
+      {
+        parameter: { defaultViewport: "phone", viewports: options },
+      },
+      at(360, 740),
+    ],
+    [
+      "globals with a custom 9+ viewport",
+      { globals: [{ value: "phone" }], parameter: { options } },
+      at(360, 740),
+    ],
+    // Both set: globals wins.
+    [
+      "both",
+      {
+        globals: [{ value: "mobile1" }],
+        parameter: { defaultViewport: "tablet" },
+      },
+      at(320, 568),
+    ],
+    // An unset global (the viewport addon's initial `{value: undefined}`)
+    // leaves the parameter in charge.
+    [
+      "unset global",
+      {
+        globals: [{ value: undefined, isRotated: false }],
+        parameter: { defaultViewport: "tablet" },
+      },
+      at(834, 1112),
+    ],
+    // Neither: exactly the default, never zero.
+    ["neither", {}, at(1280, 800)],
+    [
+      "neither, empty",
+      { globals: [null, null, null], parameter: null },
+      at(1280, 800),
+    ],
+    ["responsive", { globals: [{ value: "responsive" }] }, at(1280, 800)],
+  ]) {
+    assert.deepEqual(first(input), expected, name);
+  }
+
+  // An unknown name: the default plus a warning, not a crash.
+  for (const input of [
+    { globals: [{ value: "watch" }] },
+    { parameter: { defaultViewport: "watch", viewports: options } },
+  ]) {
+    const result = first(input);
+    assert.deepEqual([result.width, result.height], [1280, 800]);
+    assert.match(result.warning, /viewport "watch"/);
+  }
 });
 
 test("timingBreakdown sums each phase and the time failures burned", () => {

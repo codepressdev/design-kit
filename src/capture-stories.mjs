@@ -534,19 +534,24 @@ async function extract() {
   const story = window.__STORYBOOK_PREVIEW__?.currentRender?.story;
   const parameters = story?.parameters ?? {};
   const widths = parameters.designKit?.widths ?? null;
-  const viewport = parameters.viewport ?? {};
-  let declared = null;
-  const name = viewport.defaultViewport;
-  if (name && name !== "responsive") {
-    const custom = viewport.viewports?.[name]?.styles;
-    declared = custom
-      ? {
-          name,
-          width: parseInt(custom.width, 10),
-          height: parseInt(custom.height, 10),
-        }
-      : { name };
-  }
+  // What declaredViewport reads: the story's globals, then the project's
+  // initial ones (where the store keeps them varies by version), and the
+  // viewport parameter.
+  const store =
+    window.__STORYBOOK_PREVIEW__?.storyStoreValue ??
+    window.__STORYBOOK_PREVIEW__?.storyStore;
+  const initialGlobals =
+    store?.userGlobals?.initialGlobals ??
+    store?.globals?.initialGlobals ??
+    store?.projectAnnotations?.initialGlobals;
+  const viewport = {
+    globals: [
+      story?.globals?.viewport,
+      story?.storyGlobals?.viewport,
+      initialGlobals?.viewport,
+    ],
+    parameter: parameters.viewport ?? null,
+  };
 
   const sheets = [];
   for (const sheet of document.styleSheets) {
@@ -668,7 +673,7 @@ async function extract() {
   return {
     html,
     sheets,
-    declared,
+    viewport,
     widths,
     bodyClass,
     empty: !rootHasContent && !portalHasContent,
@@ -983,10 +988,57 @@ async function pool(items, limit, work) {
   await Promise.all(runners);
 }
 
+/**
+ * The viewport a story asks to be captured at, from what extract read in the
+ * page. `globals.viewport` wins when it names one (`{value}`, Storybook 8.3
+ * and later, and the only form 11 has): the story's own globals first, then
+ * the project's initialGlobals. Otherwise `parameters.viewport.defaultViewport`
+ * (Storybook 7 to 9). A name found in the story's custom list
+ * (`parameters.viewport.options` in 9+, `.viewports` in 7 and 8) comes back
+ * with its size; any other name comes back bare for viewportFor to look up.
+ * Null, and "responsive", mean the default viewport.
+ */
+function declaredViewport({ globals = [], parameter = null } = {}) {
+  const nameOf = (value) => {
+    const name = typeof value === "string" ? value : value?.value;
+    return typeof name === "string" && name ? name : null;
+  };
+  const fromGlobals = globals.map(nameOf).find(Boolean);
+  const name = fromGlobals ?? nameOf(parameter?.defaultViewport);
+  if (!name || name === "responsive") return null;
+  const custom = (parameter?.options?.[name] ?? parameter?.viewports?.[name])
+    ?.styles;
+  return custom
+    ? {
+        name,
+        width: parseInt(custom.width, 10),
+        height: parseInt(custom.height, 10),
+      }
+    : { name };
+}
+
 function viewportFor(declared) {
   if (!declared) return null;
   if (declared.width && declared.height) return declared;
   return NAMED_VIEWPORTS[declared.name] ?? null;
+}
+
+/**
+ * The size a story's first capture uses, from what extract read in the page:
+ * null for the default viewport, and a warning when the story names a
+ * viewport that is neither built in nor one of its custom ones (it is then
+ * captured at the default, as before).
+ */
+export function storyViewport(input) {
+  const asked = declaredViewport(input);
+  const size = viewportFor(asked);
+  return {
+    size,
+    warning:
+      asked && !size
+        ? `asks for viewport "${asked.name}", which is neither a built-in nor one of its custom viewports; capturing it at the default`
+        : null,
+  };
 }
 
 /**
@@ -1243,7 +1295,10 @@ export async function captureStories(config, options = {}) {
       // The story's declared viewport and own widths are known once it has
       // loaded at the default one; that first capture is kept only when the
       // plan still has the default viewport in it.
-      const declared = first.result ? viewportFor(first.result.declared) : null;
+      const { size: declared, warning } = first.result
+        ? storyViewport(first.result.viewport)
+        : { size: null, warning: null };
+      if (warning) log(`warning: ${story.id} ${warning}`);
       const viewports = plannedViewports(
         story.title,
         declared,

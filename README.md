@@ -326,8 +326,12 @@ build comes from `--storybook-dir`, `storybookDir`, or `buildCommand`, which
 writes `staticDir`; without `staticDir`, `{out}` in the command names a
 temporary folder that is removed afterwards.
 
-- `viewport`: each story's first capture, unless the story sets
-  `parameters.viewport.defaultViewport` (default 1280×800).
+- `viewport`: each story's first capture (default 1280×800), unless the
+  story names a viewport: `globals.viewport.value` (the story's globals, then
+  the project's `initialGlobals`) wins, else
+  `parameters.viewport.defaultViewport`. A custom name resolves through
+  `parameters.viewport.options` (Storybook 9+) or `.viewports` (7 and 8); an
+  unknown name is captured at the default with a warning.
 - `widths`: more captures for stories whose title matches the `titles`
   regular expression. A story that only works at some widths (a phone-only
   drawer whose `play` opens what the desktop layout never shows) lists its
