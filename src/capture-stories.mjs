@@ -530,7 +530,7 @@ function settle({ frames, quietMs, timeout }) {
  */
 async function extract() {
   const SCAFFOLD =
-    ".sb-preparing-story,.sb-preparing-docs,.sb-nopreview,.sb-errordisplay,#storybook-docs,script,noscript,template,link,[data-kit-inject]";
+    ".sb-preparing-story,.sb-preparing-docs,.sb-nopreview,.sb-errordisplay,#storybook-docs,#storybook-highlights-root,#storybook-a11y-vision-filters,script,noscript,template,link,[data-kit-inject]";
   const story = window.__STORYBOOK_PREVIEW__?.currentRender?.story;
   const parameters = story?.parameters ?? {};
   const widths = parameters.designKit?.widths ?? null;

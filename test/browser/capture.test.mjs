@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import {
+  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -55,6 +56,20 @@ async function cli(args) {
 
 test("a Storybook built from a plain React + Vite project captures, and compose sets data-theme", async () => {
   const out = join(scratch, "stories-kit");
+  // Storybook 10 and later put a hidden #storybook-highlights-root in every
+  // preview body, and addon-a11y a zero-size #storybook-a11y-vision-filters
+  // SVG. The fixture is an 8.6 build, so a copy of it gets both, and no
+  // capture may keep either.
+  const build = join(scratch, "storybook-react-build");
+  cpSync(join(fixture("storybook-react"), "build"), build, { recursive: true });
+  const iframe = join(build, "iframe.html");
+  writeFileSync(
+    iframe,
+    readFileSync(iframe, "utf8").replace(
+      "<body>",
+      '<body>\n    <div id="storybook-highlights-root" style="display: none"><span>highlight</span></div>\n    <svg id="storybook-a11y-vision-filters" style="position:absolute;width:0;height:0;overflow:hidden"><defs><filter id="storybook-a11y-vision-blurred-vision"><feGaussianBlur stdDeviation="2"></feGaussianBlur></filter></defs></svg>',
+    ),
+  );
   const config = writeConfig("stories", {
     version: 1,
     theme: {
@@ -65,7 +80,7 @@ test("a Storybook built from a plain React + Vite project captures, and compose 
     },
     stories: {
       root: fixture("storybook-react"),
-      storybookDir: join(fixture("storybook-react"), "build"),
+      storybookDir: build,
       widths: [{ titles: "^Pages/", width: 390, height: 844 }],
       gaps: { componentGlob: "src/**/[A-Z]*.jsx" },
     },
@@ -110,6 +125,13 @@ test("a Storybook built from a plain React + Vite project captures, and compose 
     /storybook-react\/src\/Button\.stories\.jsx$/,
   );
   assert.match(readFileSync(join(out, button.file), "utf8"), /Save changes/);
+  for (const row of rows) {
+    assert.doesNotMatch(
+      readFileSync(join(out, row.file), "utf8"),
+      /storybook-highlights-root|storybook-a11y-vision/,
+      row.id,
+    );
+  }
 
   // No configured fonts: the preview's own face travels in the kit.
   const css = readFileSync(join(out, "css/stories.css"), "utf8");
