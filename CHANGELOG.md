@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.20.1
+
+### Patch Changes
+
+- c5c2e64: `capture stories` captures a story at the viewport its `globals.viewport` names (the story's own globals, then the project's `initialGlobals`), the form Storybook 9 and later use and the only one Storybook 11 keeps. A story that sets only `parameters.viewport.defaultViewport`, as Storybook 7 and 8 builds do, is captured exactly as before. When both are set, the globals win. A viewport name that is neither built in nor one of the story's custom viewports is still captured at the default size, now with a warning in the log.
+
 ## 0.20.0
 
 ### Minor Changes
