@@ -212,6 +212,48 @@ const OVERLAY_CSS = `
   padding: 0;
   line-height: 1;
 }
+.dk-hover,
+.dk-target-outline {
+  position: fixed;
+  pointer-events: none;
+  border-radius: 4px;
+  z-index: 2;
+}
+.dk-hover {
+  border: 2px solid #2563eb;
+  background: rgba(37, 99, 235, 0.08);
+}
+.dk-hover[hidden] {
+  display: none;
+}
+.dk-hover-label {
+  position: absolute;
+  left: -2px;
+  bottom: 100%;
+  margin-bottom: 2px;
+  max-width: 320px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dk-hover-label[data-below] {
+  bottom: auto;
+  top: 100%;
+  margin: 2px 0 0;
+}
+.dk-target-outline {
+  border: 1.5px dashed #ef4444;
+}
+.dk-dock {
+  transition: transform 140ms ease-out;
+}
 .dk-dock {
   position: fixed;
   right: 8px;
@@ -875,6 +917,132 @@ function findOverlapsInRegion(doc, regionRect, ignoreHost) {
 /**
  * Mount the live-app `<design-kit-annotator>` overlay into a browser document.
  */
+// The App build stamps host elements with `data-cp="<id>"` (org-pages element
+// map); the backend resolves the id to a file and line.
+const CP_ID_RE = /^[0-9a-z]{1,32}$/;
+// The smallest box Pin targets; a smaller hit (an icon glyph, a hairline)
+// gives way to the next element under the pointer.
+const MIN_TARGET_PX = 8;
+// How long the pointer rests on an element the docked toolbar covers before
+// the toolbar moves to the other edge.
+const DEFAULT_DOCK_DODGE_DWELL_MS = 250;
+
+/**
+ * The `data-cp` id on `el` or its nearest tagged ancestor, or "".
+ */
+export function cpIdOf(el) {
+  let cur = el;
+  for (let steps = 0; cur && steps < 64; steps += 1) {
+    const value =
+      typeof cur.getAttribute === "function"
+        ? cur.getAttribute("data-cp")
+        : null;
+    if (value && CP_ID_RE.test(value)) return value;
+    cur = cur.parentElement || null;
+  }
+  return "";
+}
+
+function isRootElement(el) {
+  const tag = String(el?.tagName || "").toLowerCase();
+  return tag === "html" || tag === "body";
+}
+
+function isTransparentColor(value) {
+  const v = String(value || "").replace(/\s+/g, "");
+  return !v || v === "transparent" || /^rgba\([^)]*,0(\.0+)?\)$/.test(v);
+}
+
+// A positioned layer over (nearly) the whole viewport that paints nothing:
+// a click-catcher, a portal root, a gradient-free overlay. It sits above the
+// page in hit-testing but is not what anyone points at.
+function isTransparentPageLayer(el, win, vw, vh) {
+  if (isRootElement(el)) return false;
+  const r = el.getBoundingClientRect();
+  if (r.width < vw * 0.9 || r.height < vh * 0.9) return false;
+  let cs;
+  try {
+    cs = win.getComputedStyle(el);
+  } catch {
+    return false;
+  }
+  if (cs.position !== "fixed" && cs.position !== "absolute") return false;
+  if (!isTransparentColor(cs.backgroundColor)) return false;
+  return !cs.backgroundImage || cs.backgroundImage === "none";
+}
+
+/**
+ * Pick the page element a pointer at a point means, from the
+ * `elementsFromPoint` stack (topmost first): skip the overlay's own nodes and
+ * transparent full-page layers, then take the innermost element with a box
+ * at least 8x8.
+ */
+export function pickPageTarget(stack, { isOwn, win, viewport }) {
+  const candidates = [];
+  for (const el of stack || []) {
+    if (!el || el.nodeType !== 1 || isOwn(el)) continue;
+    candidates.push(el);
+  }
+  const vw = viewport?.width || 0;
+  const vh = viewport?.height || 0;
+  const real = candidates.filter(
+    (el) => !isTransparentPageLayer(el, win, vw, vh),
+  );
+  const pool = real.length > 0 ? real : candidates;
+  for (const el of pool) {
+    const r = el.getBoundingClientRect();
+    if (r.width >= MIN_TARGET_PX && r.height >= MIN_TARGET_PX) return el;
+  }
+  return pool[0] || null;
+}
+
+/**
+ * A short label for a target: tag, then its id or first class.
+ */
+export function describeTarget(el) {
+  if (!el) return "";
+  const tag = String(el.tagName || "").toLowerCase();
+  if (el.id && typeof el.id === "string") return `${tag}#${el.id}`.slice(0, 60);
+  const className = typeof el.className === "string" ? el.className : "";
+  const classes = className
+    .trim()
+    .split(/\s+/)
+    .filter((c) => c && !c.includes(":"))
+    .slice(0, 2);
+  return (classes.length ? `${tag}.${classes.join(".")}` : tag).slice(0, 60);
+}
+
+// The nearest ancestor of `el` that can scroll further in the wheel's
+// direction, or null when only the document can.
+function scrollableAncestor(el, dx, dy, win, doc) {
+  const docScroller = doc.scrollingElement || doc.documentElement;
+  for (let cur = el; cur && cur !== docScroller && !isRootElement(cur); ) {
+    let cs = null;
+    try {
+      cs = win.getComputedStyle(cur);
+    } catch {
+      cs = null;
+    }
+    if (cs) {
+      const canY =
+        /(auto|scroll|overlay)/.test(cs.overflowY) &&
+        cur.scrollHeight > cur.clientHeight + 1 &&
+        (dy > 0
+          ? cur.scrollTop + cur.clientHeight < cur.scrollHeight - 1
+          : dy < 0 && cur.scrollTop > 0);
+      const canX =
+        /(auto|scroll|overlay)/.test(cs.overflowX) &&
+        cur.scrollWidth > cur.clientWidth + 1 &&
+        (dx > 0
+          ? cur.scrollLeft + cur.clientWidth < cur.scrollWidth - 1
+          : dx < 0 && cur.scrollLeft > 0);
+      if (canY || canX) return cur;
+    }
+    cur = cur.parentElement || (cur.getRootNode?.()?.host ?? null);
+  }
+  return null;
+}
+
 export function mountAnnotator(options = {}) {
   const doc =
     options.document ||
@@ -897,6 +1065,8 @@ export function mountAnnotator(options = {}) {
   const snapshotTimeoutMs = options.snapshotTimeoutMs;
   const captureScreenshotTimeoutMs =
     options.captureScreenshotTimeoutMs ?? DEFAULT_HOST_CAPTURE_TIMEOUT_MS;
+  const dockDodgeDwellMs =
+    options.dockDodgeDwellMs ?? DEFAULT_DOCK_DODGE_DWELL_MS;
 
   let mode = options.initialMode === "annotate" ? "annotate" : "browse";
   let tool =
@@ -917,6 +1087,10 @@ export function mountAnnotator(options = {}) {
   let redoStack = [];
   // Shape being drawn (pointer down, not yet released) in Annotate mode.
   let draft = null;
+  // Pinned elements still on the page, by item id, with the pin's offset
+  // inside each, so markers follow their element when it scrolls. In memory
+  // only: a queue restored from storage keeps its marks at their points.
+  const liveTargets = new Map();
   const applePlatform = isApplePlatform(win);
 
   // Restore persisted queue from sessionStorage
@@ -1029,6 +1203,16 @@ export function mountAnnotator(options = {}) {
   const markersLayer = doc.createElement("div");
   markersLayer.className = "dk-markers";
   root.appendChild(markersLayer);
+
+  // Outline of the element a Pin would select, shown in Annotate mode while
+  // a mouse or pen hovers the page.
+  const hoverBox = doc.createElement("div");
+  hoverBox.className = "dk-hover";
+  hoverBox.hidden = true;
+  const hoverLabel = doc.createElement("span");
+  hoverLabel.className = "dk-hover-label";
+  hoverBox.appendChild(hoverLabel);
+  root.appendChild(hoverBox);
 
   // Note popover
   const popover = doc.createElement("div");
@@ -1503,30 +1687,162 @@ export function mountAnnotator(options = {}) {
     return true;
   }
 
-  // Hit-test underlying page element ignoring the annotator host
+  // Hit-test the page element under a point, ignoring the annotator and
+  // transparent full-page layers (see pickPageTarget).
   function hitTestElement(x, y) {
     const prevCapture = captureLayer.style.pointerEvents;
     captureLayer.style.pointerEvents = "none";
+    const isOwn = (el) => el === host || host.contains(el);
     let found = null;
     try {
-      const list =
+      const stack =
         typeof doc.elementsFromPoint === "function"
           ? doc.elementsFromPoint(x, y)
           : [];
-      for (const el of list) {
-        if (el && el !== host && !host.contains(el)) {
-          found = el;
-          break;
-        }
-      }
+      found = pickPageTarget(stack, {
+        isOwn,
+        win,
+        viewport: currentViewport(win, doc),
+      });
       if (!found && typeof doc.elementFromPoint === "function") {
         const single = doc.elementFromPoint(x, y);
-        if (single && single !== host && !host.contains(single)) found = single;
+        if (single && !isOwn(single)) found = single;
       }
     } finally {
       captureLayer.style.pointerEvents = prevCapture;
     }
     return found;
+  }
+
+  // `base` stepped up `depth` parents (Alt+wheel, Alt+click), stopping
+  // below <body>.
+  function ancestorAt(base, depth) {
+    let el = base;
+    for (let i = 0; el && i < depth; i += 1) {
+      const parent = el.parentElement;
+      if (!parent || isRootElement(parent)) break;
+      el = parent;
+    }
+    return el;
+  }
+
+  // Hover state for Pin: the element hit at the pointer (`base`), how many
+  // parents up the person stepped, and the element that gives (`el`).
+  let hover = null;
+  function updateHover(x, y) {
+    const base = hitTestElement(x, y);
+    if (!base) {
+      hover = null;
+    } else if (!hover || hover.base !== base) {
+      hover = { base, depth: 0, el: base, x, y };
+    } else {
+      hover.x = x;
+      hover.y = y;
+    }
+    drawHover();
+  }
+  function stepHover(delta) {
+    if (!hover) return;
+    const nextDepth = Math.max(0, hover.depth + delta);
+    // Stop counting once the walk reaches the top: Alt+wheel down then
+    // comes straight back.
+    if (delta > 0 && ancestorAt(hover.base, nextDepth) === hover.el) return;
+    hover.depth = nextDepth;
+    drawHover();
+  }
+  function clearHover() {
+    hover = null;
+    hoverBox.hidden = true;
+  }
+  function drawHover() {
+    if (!hover || !open || mode !== "annotate" || tool !== "pin" || draft) {
+      hoverBox.hidden = true;
+      maybeDodgeDock(null);
+      return;
+    }
+    hover.el = ancestorAt(hover.base, hover.depth);
+    const r = hover.el.getBoundingClientRect();
+    hoverBox.style.left = `${Math.round(r.left)}px`;
+    hoverBox.style.top = `${Math.round(r.top)}px`;
+    hoverBox.style.width = `${Math.max(0, Math.round(r.width))}px`;
+    hoverBox.style.height = `${Math.max(0, Math.round(r.height))}px`;
+    hoverLabel.textContent = describeTarget(hover.el);
+    hoverLabel.toggleAttribute("data-below", r.top < 22);
+    hoverBox.hidden = false;
+    maybeDodgeDock(hover.el);
+  }
+
+  // The docked toolbar moves to the other edge while the pointer rests on an
+  // element it covers, so nothing under it is out of reach in Annotate mode.
+  // It comes back once the pointer is on something it does not cover. Not on
+  // phones (the dock stays on the bottom edge there; the page gets scroll
+  // room instead) or when popped out.
+  let dockDodge = null; // { home: DOMRect, offset }
+  let dockDodgeTimer = null;
+  function clearDockDodgeTimer() {
+    if (dockDodgeTimer !== null) win.clearTimeout(dockDodgeTimer);
+    dockDodgeTimer = null;
+  }
+  function undodgeDock() {
+    clearDockDodgeTimer();
+    if (!dockDodge) return;
+    dockDodge = null;
+    dock.style.removeProperty("transform");
+    dock.removeAttribute("data-dodged");
+  }
+  function dockCovers(el, home) {
+    const r = el.getBoundingClientRect();
+    const vp = currentViewport(win, doc);
+    const left = Math.max(0, r.left);
+    const top = Math.max(0, r.top);
+    const right = Math.min(vp.width, r.right);
+    const bottom = Math.min(vp.height, r.bottom);
+    const visible = Math.max(0, right - left) * Math.max(0, bottom - top);
+    if (visible <= 0) return false;
+    const ix = Math.max(
+      0,
+      Math.min(right, home.right) - Math.max(left, home.left),
+    );
+    const iy = Math.max(
+      0,
+      Math.min(bottom, home.bottom) - Math.max(top, home.top),
+    );
+    return (ix * iy) / visible >= 0.25;
+  }
+  function maybeDodgeDock(el) {
+    if (
+      !el ||
+      pipWindow ||
+      dockHidden ||
+      bar.hidden ||
+      dock.ownerDocument !== doc ||
+      isCoarseOrNarrowViewport()
+    ) {
+      if (!el) clearDockDodgeTimer();
+      else undodgeDock();
+      return;
+    }
+    const home = dockDodge ? dockDodge.home : dock.getBoundingClientRect();
+    if (home.width <= 0 || home.height <= 0) return;
+    if (!dockCovers(el, home)) {
+      undodgeDock();
+      return;
+    }
+    if (dockDodge || dockDodgeTimer !== null) return;
+    dockDodgeTimer = win.setTimeout(() => {
+      dockDodgeTimer = null;
+      if (destroyed || dockDodge || !hover?.el) return;
+      const now = dock.getBoundingClientRect();
+      if (!dockCovers(hover.el, now)) return;
+      const vp = currentViewport(win, doc);
+      const offset =
+        now.top + now.height / 2 > vp.height / 2
+          ? 8 - now.top
+          : vp.height - 8 - now.bottom;
+      dockDodge = { home: now, offset };
+      dock.style.transform = `translateY(${Math.round(offset)}px)`;
+      dock.setAttribute("data-dodged", "1");
+    }, dockDodgeDwellMs);
   }
 
   function clearDraftSvg() {
@@ -1694,7 +2010,34 @@ export function mountAnnotator(options = {}) {
       if (item.route !== routeNow) continue;
       let ax = 20;
       let ay = 20;
-      if (item.point) {
+      // A pin whose element is still on the page follows it as the page or
+      // an inner container scrolls; its marker hides while the element is
+      // out of view, so it never sits on something else.
+      const live = liveTargets.get(item.id);
+      if (live && !live.el.isConnected) liveTargets.delete(item.id);
+      if (live && live.el.isConnected) {
+        const r = live.el.getBoundingClientRect();
+        ax = r.left + live.dx;
+        ay = r.top + live.dy;
+        if (
+          r.bottom <= 0 ||
+          r.right <= 0 ||
+          r.top >= vp.height ||
+          r.left >= vp.width
+        ) {
+          continue;
+        }
+        // Clipped to the viewport, so a large target never spills past it.
+        const left = Math.max(0, r.left);
+        const top = Math.max(0, r.top);
+        const outline = doc.createElement("div");
+        outline.className = "dk-target-outline";
+        outline.style.left = `${Math.round(left)}px`;
+        outline.style.top = `${Math.round(top)}px`;
+        outline.style.width = `${Math.round(Math.min(vp.width, r.right) - left)}px`;
+        outline.style.height = `${Math.round(Math.min(vp.height, r.bottom) - top)}px`;
+        markersLayer.appendChild(outline);
+      } else if (item.point) {
         ax = item.point.x;
         ay = item.point.y;
       } else if (item.rect) {
@@ -1735,6 +2078,10 @@ export function mountAnnotator(options = {}) {
     launcher.hidden = open || options.showLauncher === false;
     captureLayer.hidden = !annotateActive;
     captureLayer.setAttribute("data-tool", tool);
+    if (!annotateActive || tool !== "pin") {
+      clearHover();
+      undodgeDock();
+    }
     modeBanner.hidden = !annotateActive;
 
     btnBrowse.setAttribute("aria-selected", String(mode === "browse"));
@@ -1766,7 +2113,7 @@ export function mountAnnotator(options = {}) {
       const label = doc.createElement("span");
       const summary = item.note
         ? `${item.route} — ${item.note}`
-        : `${item.route} · ${item.selector || item.kind}`;
+        : `${item.route} · ${chipTargetLabel(item)}`;
       label.textContent = summary.slice(0, 64);
       const del = doc.createElement("button");
       del.type = "button";
@@ -1782,6 +2129,14 @@ export function mountAnnotator(options = {}) {
     renderMarkers();
     publishInsets();
     options.onStateChange?.(getStateSnapshot());
+  }
+
+  // The chip names the target itself: the last segment of its selector (the
+  // full selector starts at an ancestor and would be cut off first).
+  function chipTargetLabel(item) {
+    const selector = String(item.selector || "");
+    const own = selector.split(" > ").pop() || "";
+    return own || item.kind;
   }
 
   // How much of the viewport's top and bottom edges the overlay's own chrome
@@ -1845,9 +2200,13 @@ export function mountAnnotator(options = {}) {
           reservedTop = Math.max(reservedTop, Math.ceil(r.bottom));
         }
       }
-      const cover = dockCover(vh);
-      reservedBottom = cover === 0 ? 0 : Math.max(reservedBottom, cover);
+      // A dock moved out of the pointer's way keeps its home edge's inset.
+      if (!dockDodge) {
+        const cover = dockCover(vh);
+        reservedBottom = cover === 0 ? 0 : Math.max(reservedBottom, cover);
+      }
     }
+    syncScrollRoom(destroyed || !open ? 0 : reservedBottom);
     const key = destroyed ? "" : `${reservedTop}:${reservedBottom}`;
     if (key === publishedInsets) return;
     publishedInsets = key;
@@ -1859,6 +2218,27 @@ export function mountAnnotator(options = {}) {
     rootStyle.setProperty(INSET_TOP_VAR, `${reservedTop}px`);
     rootStyle.setProperty(INSET_BOTTOM_VAR, `${reservedBottom}px`);
   }
+  // Bottom scroll room equal to the dock's cover while the overlay is open, so
+  // the last element on a scrolling page can be brought out from under the
+  // toolbar. An empty block appended to <body>; removed on close and destroy.
+  let scrollRoom = null;
+  function syncScrollRoom(height) {
+    const body = doc.body;
+    if (!body || height <= 0) {
+      scrollRoom?.remove();
+      return;
+    }
+    if (!scrollRoom) {
+      scrollRoom = doc.createElement("div");
+      scrollRoom.setAttribute("data-design-kit-scroll-room", "");
+      scrollRoom.setAttribute("aria-hidden", "true");
+      scrollRoom.style.cssText =
+        "display:block;flex:none;margin:0;padding:0;border:0;pointer-events:none;";
+    }
+    scrollRoom.style.height = `${height}px`;
+    if (scrollRoom.parentNode !== body) body.appendChild(scrollRoom);
+  }
+
   const insetObserver =
     typeof win.ResizeObserver === "function"
       ? new win.ResizeObserver(() => publishInsets())
@@ -1910,6 +2290,24 @@ export function mountAnnotator(options = {}) {
 
   let historyKeydownAttached = false;
   let pipKeydownDoc = null;
+  // Any scroll (the page or an inner container; scroll does not bubble, so
+  // listen in the capture phase) moves pinned markers with their elements and
+  // re-reads what is under a resting pointer, once per frame.
+  let scrollAttached = false;
+  let scrollFrame = null;
+  function onAnyScroll() {
+    if (scrollFrame !== null) return;
+    const raf =
+      typeof win.requestAnimationFrame === "function"
+        ? win.requestAnimationFrame.bind(win)
+        : (fn) => win.setTimeout(fn, 16);
+    scrollFrame = raf(() => {
+      scrollFrame = null;
+      if (destroyed || !open) return;
+      renderMarkers();
+      if (hover && mode === "annotate") updateHover(hover.x, hover.y);
+    });
+  }
   function syncListeners() {
     const shouldAttach = open && mode === "annotate" && !destroyed;
     if (shouldAttach && !keydownAttached) {
@@ -1918,6 +2316,17 @@ export function mountAnnotator(options = {}) {
     } else if (!shouldAttach && keydownAttached) {
       doc.removeEventListener("keydown", handleAnnotateKeydown, true);
       keydownAttached = false;
+    }
+    const shouldTrackScroll = open && !destroyed;
+    if (shouldTrackScroll && !scrollAttached) {
+      doc.addEventListener("scroll", onAnyScroll, {
+        capture: true,
+        passive: true,
+      });
+      scrollAttached = true;
+    } else if (!shouldTrackScroll && scrollAttached) {
+      doc.removeEventListener("scroll", onAnyScroll, { capture: true });
+      scrollAttached = false;
     }
     const shouldAttachHistory = open && !destroyed;
     if (shouldAttachHistory && !historyKeydownAttached) {
@@ -1953,7 +2362,16 @@ export function mountAnnotator(options = {}) {
 
     const x = Math.round(e.clientX);
     const y = Math.round(e.clientY);
-    const startEl = hitTestElement(x, y);
+    let startEl = hitTestElement(x, y);
+    if (tool === "pin" && startEl) {
+      // Click selects exactly the outlined element: the hit itself, or the
+      // ancestor Alt+wheel stepped to. Alt/Option+click takes one more step.
+      const depth =
+        (hover && hover.base === startEl ? hover.depth : 0) +
+        (e.altKey ? 1 : 0);
+      startEl = ancestorAt(startEl, depth);
+    }
+    hoverBox.hidden = true;
 
     draft = {
       kind: tool,
@@ -1977,7 +2395,12 @@ export function mountAnnotator(options = {}) {
   });
 
   captureLayer.addEventListener("pointermove", (e) => {
-    if (!draft) return;
+    if (!draft) {
+      if (e.pointerType !== "touch" && tool === "pin") {
+        updateHover(Math.round(e.clientX), Math.round(e.clientY));
+      }
+      return;
+    }
     if (!(draft.kind === "pin" && e.pointerType === "touch")) {
       e.preventDefault();
     }
@@ -2035,6 +2458,11 @@ export function mountAnnotator(options = {}) {
       item.point = { x: d.startX, y: d.startY };
       if (primaryEl && typeof primaryEl.getBoundingClientRect === "function") {
         const r = primaryEl.getBoundingClientRect();
+        liveTargets.set(id, {
+          el: primaryEl,
+          dx: d.startX - r.left,
+          dy: d.startY - r.top,
+        });
         item.rect = {
           x: Math.round(r.left),
           y: Math.round(r.top),
@@ -2062,8 +2490,11 @@ export function mountAnnotator(options = {}) {
       const toRect = endEl?.getBoundingClientRect?.();
       item.point = { x: d.startX, y: d.startY };
       item.toPoint = { x: d.curX, y: d.curY };
+      const fromCp = cpIdOf(d.startEl);
+      const toCp = cpIdOf(endEl);
       item.from = {
         selector: "",
+        ...(fromCp ? { cp: fromCp } : {}),
         tag: d.startEl?.tagName?.toLowerCase?.() || "",
         rect: fromRect
           ? {
@@ -2078,6 +2509,7 @@ export function mountAnnotator(options = {}) {
       };
       item.to = {
         selector: "",
+        ...(toCp ? { cp: toCp } : {}),
         tag: endEl?.tagName?.toLowerCase?.() || "",
         rect: toRect
           ? {
@@ -2138,6 +2570,9 @@ export function mountAnnotator(options = {}) {
       anchorX = d.curX;
       anchorY = d.curY;
     }
+
+    const cp = cpIdOf(primaryEl);
+    if (cp) item.cp = cp;
 
     // Start the host's screenshot before the note sheet opens. The overlay
     // hides itself until the image arrives, so the base holds the page only
@@ -2364,6 +2799,47 @@ export function mountAnnotator(options = {}) {
     }
     finalizeDraft(completed);
   });
+
+  captureLayer.addEventListener("pointerleave", () => {
+    if (!draft) clearHover();
+  });
+
+  // The capture layer sits over the page, so a wheel would only ever scroll
+  // the document. Scroll the container under the pointer instead, so a page
+  // whose content scrolls in an inner element scrolls in Annotate mode too.
+  // Alt/Option+wheel steps the Pin outline to the parent (up) or back toward
+  // the element under the pointer (down).
+  captureLayer.addEventListener(
+    "wheel",
+    (e) => {
+      if (mode !== "annotate" || !open || draft) return;
+      const x = Math.round(e.clientX);
+      const y = Math.round(e.clientY);
+      if (e.altKey && tool === "pin") {
+        e.preventDefault();
+        if (!hover) updateHover(x, y);
+        if (e.deltaY < 0) stepHover(1);
+        else if (e.deltaY > 0) stepHover(-1);
+        return;
+      }
+      const unit =
+        e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? win.innerHeight || 800 : 1;
+      const dx = e.deltaX * unit;
+      const dy = e.deltaY * unit;
+      const scroller = scrollableAncestor(
+        hitTestElement(x, y),
+        dx,
+        dy,
+        win,
+        doc,
+      );
+      if (!scroller) return; // the document scrolls natively
+      e.preventDefault();
+      scroller.scrollLeft += dx;
+      scroller.scrollTop += dy;
+    },
+    { passive: false },
+  );
 
   captureLayer.addEventListener("pointercancel", () => {
     draft = null;
@@ -2974,6 +3450,12 @@ export function mountAnnotator(options = {}) {
     win.visualViewport?.removeEventListener("resize", onVisualViewportChange);
     win.visualViewport?.removeEventListener("scroll", onVisualViewportChange);
     insetObserver?.disconnect();
+    undodgeDock();
+    if (scrollFrame !== null) {
+      win.cancelAnimationFrame?.(scrollFrame);
+      win.clearTimeout(scrollFrame);
+      scrollFrame = null;
+    }
     if (toastTimer !== null) win.clearTimeout(toastTimer);
     toastTimer = null;
     host.remove();
@@ -3020,6 +3502,11 @@ export function mountAnnotator(options = {}) {
     getUiBounds,
     getControlRect,
     getCommittedShapeCount: () => committedSvgGroup.childNodes.length,
+    getHoverTarget: () =>
+      hover && !hoverBox.hidden
+        ? { element: hover.el, label: hoverLabel.textContent || "" }
+        : null,
+    isDockDodged: () => dockDodge !== null,
     getToastText: () =>
       toast.hidden
         ? ""

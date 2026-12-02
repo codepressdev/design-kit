@@ -267,10 +267,16 @@ function sanitizeComputedStyle(style) {
   return count > 0 ? out : undefined;
 }
 
+// An App build's element id (`data-cp`, see the org-pages element map): the
+// backend resolves it to a file and line, so only that shape is kept.
+const REDLINE_CP_ID_RE = /^[0-9a-z]{1,32}$/;
+
 function sanitizeTargetMeta(target) {
   if (!target || typeof target !== "object") return undefined;
   const out = {};
   if (target.selector) out.selector = String(target.selector).slice(0, 512);
+  if (typeof target.cp === "string" && REDLINE_CP_ID_RE.test(target.cp))
+    out.cp = target.cp;
   if (target.tag) out.tag = String(target.tag).slice(0, 48);
   if (target.text)
     out.text = String(target.text)
@@ -372,6 +378,8 @@ export function sanitizeRedlinePacket(rawPacket) {
     }
 
     if (item.selector) clean.selector = String(item.selector).slice(0, 512);
+    if (typeof item.cp === "string" && REDLINE_CP_ID_RE.test(item.cp))
+      clean.cp = item.cp;
     if (item.outerHtml) {
       clean.outerHtml = String(item.outerHtml)
         .replace(INVALID_XML_CHARS_RE, "")

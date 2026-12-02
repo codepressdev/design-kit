@@ -115,6 +115,47 @@ before(async () => {
 </html>`);
       return;
     }
+    if (url.pathname === "/select") {
+      // A Funnel QA-shaped App: content scrolls in an inner <main>, a
+      // transparent full-page click-catcher sits above it, and the build's
+      // data-cp ids are on the chips and cards.
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    html, body { height: 100%; margin: 0; overflow: hidden; font: 14px system-ui, sans-serif; }
+    main { height: 100%; overflow: auto; }
+    .catcher { position: fixed; inset: 0; background: transparent; }
+    .hero { padding: 16px; }
+    ul { list-style: none; margin: 0; padding: 0 16px; }
+    .chips { display: flex; gap: 8px; }
+    .chip { padding: 6px 10px; border: 1px solid #888; border-radius: 999px; }
+    .is-card { height: 120px; margin: 8px 0; border: 1px solid #ccc; }
+    .dot { display: inline-block; width: 4px; height: 4px; background: #111; }
+  </style>
+</head>
+<body>
+  <div class="catcher"></div>
+  <main class="scroller" data-cp="m0">
+    <section class="hero" data-cp="m1">
+      <ul class="chips" data-cp="m2">
+        <li class="chip" data-cp="m3">Images<span class="dot"></span></li>
+        <li class="chip" data-cp="m4">Video</li>
+      </ul>
+    </section>
+    <ul class="cards">
+      ${Array.from({ length: 10 }, (_, i) => `<li class="is-card is-minor" data-card="${i}" data-cp="c${i}"><span>Issue ${i}</span></li>`).join("")}
+    </ul>
+  </main>
+  <button id="browse-btn" style="position:fixed;left:400px;top:20px;z-index:1" onclick="window.__browseClicks=(window.__browseClicks||0)+1">Browse click</button>
+  <script src="/annotator.js"></script>
+</body>
+</html>`);
+      return;
+    }
     if (url.pathname === "/corner") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(`<!doctype html>
@@ -2359,3 +2400,236 @@ for (const [engineName, engine] of [
     }
   });
 }
+
+async function mountSelectPage(viewport, opts = {}) {
+  const context = await browser.newContext({ viewport, ...opts });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(err));
+  await page.goto(`${appServer.url}/select`);
+  await page.evaluate(() => {
+    window.__annotator = window.__designKitAnnotate.mountAnnotator({
+      initialMode: "annotate",
+      initialTool: "pin",
+      storageKey: false,
+      snapshotTimeoutMs: 0,
+      dockDodgeDwellMs: 0,
+    });
+  });
+  return { context, page, pageErrors };
+}
+
+const hoverOf = (page) =>
+  page.evaluate(() => {
+    const h = window.__annotator.getHoverTarget();
+    return h ? { cp: h.element.getAttribute("data-cp"), label: h.label } : null;
+  });
+
+test("Pin selects the element under the pointer: hover outline, Alt steps to the parent, transparent layers skipped, pins follow their element", async () => {
+  const { context, page, pageErrors } = await mountSelectPage({
+    width: 1280,
+    height: 800,
+  });
+  try {
+    const chip = await page.locator('[data-cp="m3"]').boundingBox();
+    const cx = chip.x + 20;
+    const cy = chip.y + chip.height / 2;
+
+    // Hover outlines the chip, not the transparent full-page layer above it
+    // and not the 4px dot inside it.
+    await page.mouse.move(chip.x + chip.width - 14, cy);
+    await page.mouse.move(cx, cy);
+    assert.deepEqual(await hoverOf(page), { cp: "m3", label: "li.chip" });
+
+    // Alt+wheel up steps to the parent and back down again.
+    await page.keyboard.down("Alt");
+    await page.mouse.wheel(0, -100);
+    assert.equal((await hoverOf(page)).cp, "m2");
+    await page.mouse.wheel(0, 100);
+    assert.equal((await hoverOf(page)).cp, "m3");
+    await page.keyboard.up("Alt");
+
+    // Click selects exactly the outlined chip; its id and label go with it.
+    await page.mouse.click(cx, cy);
+    await page.waitForFunction(
+      () => window.__annotator.getItems().length === 1,
+    );
+    await page.keyboard.press("Escape");
+    const first = await page.evaluate(() => window.__annotator.getItems()[0]);
+    assert.equal(first.cp, "m3");
+    assert.match(first.selector, /li\.chip$/);
+    assert.notEqual(first.selector.includes("catcher"), true);
+    assert.equal(
+      await page.evaluate(() => window.__annotator.getPacket().items[0].cp),
+      "m3",
+    );
+
+    // Alt/Option+click pins the parent of the outlined element.
+    const video = await page.locator('[data-cp="m4"]').boundingBox();
+    await page.keyboard.down("Alt");
+    await page.mouse.click(video.x + 10, video.y + video.height / 2);
+    await page.keyboard.up("Alt");
+    await page.waitForFunction(
+      () => window.__annotator.getItems().length === 2,
+    );
+    await page.keyboard.press("Escape");
+    assert.equal(
+      await page.evaluate(() => window.__annotator.getItems()[1].cp),
+      "m2",
+    );
+
+    // The wheel scrolls the inner <main> in Annotate mode, and pin 1 moves
+    // with its chip instead of staying on the screen point (the reported
+    // bug: pin on one element, label naming another).
+    await page.mouse.move(640, 400);
+    await page.mouse.wheel(0, 200);
+    await page.waitForFunction(
+      () => document.querySelector("main").scrollTop >= 200,
+    );
+    await page.waitForFunction(() => {
+      const chipNow = document
+        .querySelector('[data-cp="m3"]')
+        .getBoundingClientRect();
+      return chipNow.top < 0;
+    });
+    const markerShown = await page.evaluate(() =>
+      window.__annotator
+        .getUiBounds()
+        .filter((b) => b.name === "dk-marker")
+        .map((b) => b.top),
+    );
+    // Pin 1's chip is scrolled out of view, so its marker is hidden rather
+    // than sitting on a card; pin 2's chips row is out of view as well.
+    assert.deepEqual(markerShown, []);
+    await page.mouse.wheel(0, -200);
+    await page.waitForFunction(
+      () => document.querySelector("main").scrollTop === 0,
+    );
+    await page.waitForFunction(
+      () =>
+        window.__annotator.getUiBounds().filter((b) => b.name === "dk-marker")
+          .length === 2,
+    );
+    const pin1 = await page.evaluate(() =>
+      window.__annotator.getUiBounds().find((b) => b.name === "dk-marker"),
+    );
+    const chipNow = await page.locator('[data-cp="m3"]').boundingBox();
+    assert.ok(
+      pin1.left + pin1.width / 2 >= chipNow.x &&
+        pin1.left + pin1.width / 2 <= chipNow.x + chipNow.width &&
+        pin1.top + pin1.height / 2 >= chipNow.y &&
+        pin1.top + pin1.height / 2 <= chipNow.y + chipNow.height,
+      `pin 1 ${JSON.stringify(pin1)} is on its chip ${JSON.stringify(chipNow)}`,
+    );
+
+    // Browse: nothing is outlined and the page takes clicks as before.
+    await page.evaluate(() => window.__annotator.setMode("browse"));
+    const btn = await page.locator("#browse-btn").boundingBox();
+    await page.mouse.move(cx, cy);
+    assert.equal(await hoverOf(page), null);
+    await page.mouse.click(btn.x + 5, btn.y + 5);
+    assert.equal(await page.evaluate(() => window.__browseClicks), 1);
+    assert.equal(
+      await page.evaluate(() => window.__annotator.getItems().length),
+      2,
+    );
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("The element under the docked toolbar stays reachable: the bar moves to the other edge and the page gets scroll room", async () => {
+  const { context, page, pageErrors } = await mountSelectPage({
+    width: 1280,
+    height: 800,
+  });
+  try {
+    await page.evaluate(() => {
+      document.querySelector("main").scrollTop = 1e6;
+    });
+    const dock = await page.evaluate(() => window.__annotator.getDockRect());
+    // A point inside the toolbar's box, on the last card under it.
+    const px = Math.round(dock.x + dock.width / 2);
+    const py = Math.round(dock.y + dock.height / 2);
+    const last = await page.locator('[data-card="9"]').boundingBox();
+    assert.ok(
+      py > last.y && py < last.y + last.height,
+      "last card is under the bar",
+    );
+
+    // Approach from just above the bar, on the same card.
+    await page.mouse.move(px, Math.round(dock.y) - 4);
+    await page.waitForFunction(() => window.__annotator.isDockDodged());
+    // The bar slides to the top edge (a short transition).
+    await page.waitForFunction(() => window.__annotator.getDockRect().y < 100);
+
+    await page.mouse.move(px, py);
+    assert.equal((await hoverOf(page)).cp, "c9");
+    await page.mouse.click(px, py);
+    await page.waitForFunction(
+      () => window.__annotator.getItems().length === 1,
+    );
+    assert.equal(
+      await page.evaluate(() => window.__annotator.getItems()[0].cp),
+      "c9",
+    );
+    await page.keyboard.press("Escape");
+
+    // Back on the page away from the bar's edge, it returns.
+    await page.mouse.move(400, 300);
+    await page.waitForFunction(() => !window.__annotator.isDockDodged());
+
+    // Bottom scroll room the size of the dock's cover while open, gone on close.
+    const room = await page.evaluate(() => {
+      const el = document.querySelector("[data-design-kit-scroll-room]");
+      return el ? el.getBoundingClientRect().height : 0;
+    });
+    assert.ok(room >= dock.height, `scroll room ${room} >= bar ${dock.height}`);
+    await page.evaluate(() => window.__annotator.setOpen(false));
+    assert.equal(
+      await page.evaluate(
+        () => document.querySelector("[data-design-kit-scroll-room]") === null,
+      ),
+      true,
+    );
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("Phone 390x844: a tap pins the chip under the finger, the toolbar stays docked at the bottom, no sideways scroll", async () => {
+  const { context, page, pageErrors } = await mountSelectPage(
+    { width: 390, height: 844 },
+    { hasTouch: true, isMobile: true },
+  );
+  try {
+    // The left chip: the top-center "Annotating · Tap to Browse" banner
+    // covers the middle of the top edge on phones.
+    const chip = await page.locator('[data-cp="m3"]').boundingBox();
+    await page.touchscreen.tap(chip.x + 20, chip.y + chip.height / 2);
+    await page.waitForFunction(
+      () => window.__annotator.getItems().length === 1,
+    );
+    assert.equal(
+      await page.evaluate(() => window.__annotator.getItems()[0].cp),
+      "m3",
+    );
+    const dock = await page.evaluate(() => window.__annotator.getDockRect());
+    assert.ok(dock.y + dock.height >= 844 - 24, "dock on the bottom edge");
+    assert.equal(
+      await page.evaluate(() => window.__annotator.isDockDodged()),
+      false,
+    );
+    assert.equal(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+      true,
+    );
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+  }
+});

@@ -88,6 +88,8 @@ export interface CaptureScreenshotContext {
 
 export interface TargetMetadata {
   selector?: string;
+  /** The App build's `data-cp` id on the target or its nearest tagged ancestor. */
+  cp?: string;
   tag?: string;
   text?: string;
   rect?: Rect;
@@ -112,6 +114,8 @@ export interface RedlineItem {
   to?: TargetMetadata;
   points?: Point[];
   selector?: string;
+  /** The App build's `data-cp` id on the target or its nearest tagged ancestor. */
+  cp?: string;
   outerHtml?: string;
   computedStyle?: Record<string, string>;
   sourceHints: SourceHint[];
@@ -191,6 +195,11 @@ export interface AnnotatorOptions {
    * is ignored.
    */
   captureScreenshotTimeoutMs?: number;
+  /**
+   * How long (ms) the pointer rests in Annotate mode on an element the docked
+   * toolbar covers before the toolbar moves to the other edge. Default 250.
+   */
+  dockDodgeDwellMs?: number;
   /**
    * Milliseconds the browser-rendered DOM capture may take (default 1500)
    * before the overlay falls back to its hand painter. 0 always uses the
@@ -281,6 +290,10 @@ export interface AnnotatorController {
   getControlRect(name: string): ControlRect | null;
   getToastText(): string;
   getToastHref(): string;
+  /** The element the Pin outline is on in Annotate mode, with its label; null when none is outlined. */
+  getHoverTarget(): { element: Element; label: string } | null;
+  /** True while the docked toolbar has moved out of the pointer's way. */
+  isDockDodged(): boolean;
   destroy(): void;
 }
 
