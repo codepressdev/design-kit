@@ -380,9 +380,13 @@ test("the sanitizer reads URLs as the browser does: entities, CSS escapes and ev
 test("sanitizeCss reads an escaped quote in a selector as part of the name, even megabytes from the next quote", () => {
   // The q5 App kit's shape: a Tailwind class with `\'` in it, then over
   // 8 MB of CSS before the next quote. The old regex took `\'` for the
-  // start of a string and overflowed the stack matching it.
+  // start of a string and overflowed the stack matching it. The 8 MB is
+  // one long run of base64-like letters and digits, as an inlined asset
+  // holds: the scanner still reads it character by character and the old
+  // regex still overflows on it, but it costs one identifier run instead of
+  // millions of short rules, so the test stays fast on a loaded runner.
   const selector = `.a\\[stroke\\=\\'\\#ccc\\'\\]\\:stroke-border{stroke:red}`;
-  const filler = ".f{color:red}\n".repeat(600_000);
+  const filler = `.f{--asset:${"A1b2".repeat(2_100_000)}}\n`;
   const css = `${selector}\n.r{background:url(https://evil.example/r.png)}\n${filler}.b{content:'x'}`;
   const out = sanitizeCss(css);
   assert.ok(out.startsWith(selector), out.slice(0, 200));
