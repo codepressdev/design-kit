@@ -660,29 +660,59 @@ function unescapeCss(value) {
 }
 
 /**
- * An identifier run, escapes included (`u\\72l`, `\\75rl`, `@\\69mport`).
- * Each run is matched once, first character to last; a run without an
- * escape is left as it is. A regex that demanded the escape itself retried
- * a long run (base64 in an inlined image) from every start, which is
- * quadratic and stalled compose for minutes.
+ * An identifier run, escapes included (`u\\72l`, `\\75rl`, `@\\69mport`),
+ * matched from a given start (sticky) to its last character. A regex that
+ * demanded the escape itself retried a long run (base64 in an inlined
+ * image) from every start, which is quadratic and stalled compose for
+ * minutes.
  */
 const ESCAPED_NAME =
-  /(@?)((?:[a-z0-9_-]+|\\[0-9a-f]{1,6}\s?|\\[^\n\r\f0-9a-f])+)(?=(\()?)/gi;
+  /(@?)((?:[a-z0-9_-]+|\\[0-9a-f]{1,6}\s?|\\[^\n\r\f0-9a-f])+)(?=(\()?)/iy;
+
+const NAME_CHAR = /[a-z0-9_-]/i;
 
 /**
  * A function name or at-keyword can be written with escapes and still work
  * (`u\\72l(https://…)` is a url()), so an escaped `url`/`src` before `(`
  * and an escaped `@import` are written plainly first, for the checks below
  * to see. Other escaped identifiers are left alone.
+ *
+ * Only runs that hold a backslash can change, so the pass jumps from one
+ * backslash to the next and matches just the run around it. Matching every
+ * identifier instead called back once per name: about 1.8 million times
+ * for 8 MB of short rules, most of sanitizeCss's time on a large kit.
  */
 function unescapeFetchingNames(css) {
-  return css.replace(ESCAPED_NAME, (whole, at, name, paren) => {
-    if (!name.includes("\\")) return whole;
-    const plain = unescapeCss(name).toLowerCase();
-    if (at && plain === "import") return "@import";
-    if (!at && paren && (plain === "url" || plain === "src")) return plain;
-    return whole;
-  });
+  let out = "";
+  let copied = 0;
+  let cursor = 0;
+  for (;;) {
+    const slash = css.indexOf("\\", cursor);
+    if (slash < 0) break;
+    // The run holding this backslash starts at the first name character
+    // after the previous run, with an `@` just before it if there is one.
+    let start = slash;
+    while (start > cursor && NAME_CHAR.test(css[start - 1])) start -= 1;
+    if (start > cursor && css[start - 1] === "@") start -= 1;
+    ESCAPED_NAME.lastIndex = start;
+    const match = ESCAPED_NAME.exec(css);
+    const end = match ? match.index + match[0].length : start;
+    if (match && end > slash) {
+      const [whole, at, name, paren] = match;
+      const plain = unescapeCss(name).toLowerCase();
+      let text = whole;
+      if (at && plain === "import") text = "@import";
+      else if (!at && paren && (plain === "url" || plain === "src"))
+        text = plain;
+      if (text !== whole) {
+        out += css.slice(copied, start) + text;
+        copied = end;
+      }
+    }
+    // A backslash that starts no escape (before a newline) is skipped.
+    cursor = Math.max(end, slash + 1);
+  }
+  return out + css.slice(copied);
 }
 
 /**
