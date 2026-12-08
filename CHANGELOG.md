@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.21.0
+
+### Minor Changes
+
+- 41e8bec: `mountAnnotator` from `@codepress/design-kit/annotate` takes a new `listTargets` option. When a host passes it (along with `onSubmit`), a ▾ button sits next to Send to Fix. It opens a menu, titled "Send N marks to", of places the host can send the marks: `new` rows first, then projects and chats in the order the host gave. The menu has a filter, works with the arrow keys and Enter, and Escape closes only the menu. Picking a row sends the marks at once, calling `onSubmit(packet, { target })`. The optional `searchTargets(query, { signal })` finds targets beyond the listed ones: after 250 ms without typing it runs one search, cancels the previous request through the abort signal, and ignores answers for older queries. `getState()` reports `menuOpen` and `targets`, and the controller adds `openTargets()`, `closeTargets()` and `submitTo(id)`, so a popped-out toolbar can mirror the menu. A host that does not pass `listTargets` sees no change: Send to Fix still calls `onSubmit(packet)` with the packet alone.
+
 ## 0.20.1
 
 ### Patch Changes
