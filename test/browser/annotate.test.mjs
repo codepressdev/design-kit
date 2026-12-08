@@ -1802,7 +1802,9 @@ test("Phone: the overlay publishes steady insets for its banner and whole dock, 
 test("Phone: Undo and Copy toasts hide on their own and when a new mark starts, so they never sit over the page's bottom edge for long", async () => {
   const { context, page } = await openTouchAnnotator();
   try {
-    await page.clock.install();
+    // Paused, so "still shown at 3.9 s" is not at the mercy of real time.
+    await page.clock.install({ time: 1000 });
+    await page.clock.pauseAt(1000);
     const toastHidden = () =>
       page.evaluate(
         () => window.__testShadowRoot.querySelector(".dk-toast").hidden,
@@ -2948,7 +2950,11 @@ test("Target menu: searchTargets is debounced, merges after local matches withou
           window.__searches.push({ query, signal, resolve, reject });
         });
     });
-    await page.clock.install();
+    // Pause the fake clock: after a bare install() it keeps ticking with real
+    // time, so the 250 ms debounce expires during the test's own round trips
+    // and "nothing asked for yet at 249 ms" cannot hold.
+    await page.clock.install({ time: 1000 });
+    await page.clock.pauseAt(1000);
     await menu.toggle();
     await page.waitForFunction(() => window.__ctrl.getState().targets);
     const queries = () =>
