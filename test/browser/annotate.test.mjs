@@ -2633,3 +2633,759 @@ test("Phone 390x844: a tap pins the chip under the finger, the toolbar stays doc
     await context.close();
   }
 });
+
+// --- Host target menu beside Send to Fix (listTargets / searchTargets) ---
+
+const FEED_TARGETS = [
+  {
+    id: "p1",
+    kind: "project",
+    label: "Settings redesign",
+    detail: "Orchestrator · Build",
+    badge: "Needs you",
+  },
+  {
+    id: "new",
+    kind: "new",
+    label: "New Orchestrator",
+    detail: "Opens prefilled; you press Start",
+    badge: "Default",
+  },
+  {
+    id: "c1",
+    kind: "chat",
+    label: "Fix the billing page copy",
+    detail: "Chat · Claude · this machine",
+  },
+  {
+    id: "p2",
+    kind: "project",
+    label: "Send annotations to an agent you pick",
+    detail: "Orchestrator · Design",
+  },
+  {
+    id: "c2",
+    kind: "chat",
+    label: "Why does the rail flicker on resize?",
+    detail: "Chat · Codex · cloud",
+  },
+];
+
+/**
+ * A /snap page with the overlay in Annotate mode and one Pin mark. The host
+ * functions read `window.__listImpl`, `__searchImpl` and `__submitImpl`, so a
+ * test can change them; `window.__sent` records every onSubmit call's
+ * arguments.
+ */
+async function openTargetMenuPage({
+  withList = true,
+  withSearch = false,
+  fakePip = false,
+  viewport = { width: 1280, height: 800 },
+} = {}) {
+  const context = await browser.newContext({ viewport });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(err));
+  await page.addInitScript(() => {
+    const origAttachShadow = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init) {
+      const sr = origAttachShadow.call(this, init);
+      if (this.tagName?.toLowerCase() === "design-kit-annotator") {
+        window.__testShadowRoot = sr;
+      }
+      return sr;
+    };
+  });
+  await page.goto(`${appServer.url}/snap`);
+  await page.evaluate(
+    ({ withList, withSearch, feed, fakePip }) => {
+      if (fakePip) {
+        // A popped-out window stand-in: a same-origin iframe's window.
+        // Replaces the browser's own API (a getter), whose real window a
+        // test cannot press into.
+        Object.defineProperty(window, "documentPictureInPicture", {
+          configurable: true,
+          value: {
+            requestWindow: async () => {
+              const frame = document.createElement("iframe");
+              frame.id = "fake-pip";
+              frame.style.cssText =
+                "position:fixed;left:0;top:0;width:600px;height:500px;border:0";
+              frame.srcdoc =
+                "<!doctype html><html><head></head><body></body></html>";
+              const loaded = new Promise((resolve) =>
+                frame.addEventListener("load", resolve, { once: true }),
+              );
+              document.documentElement.appendChild(frame);
+              await loaded;
+              return frame.contentWindow;
+            },
+          },
+        });
+      }
+      window.__sent = [];
+      window.__feed = feed;
+      window.__listCalls = 0;
+      window.__listImpl = async () => window.__feed;
+      window.__submitImpl = async () => ({ message: "Sent" });
+      window.__ctrl = window.__designKitAnnotate.mountAnnotator({
+        initialMode: "annotate",
+        initialTool: "pin",
+        storageKey: false,
+        snapshotTimeoutMs: 0,
+        onSubmit: (...args) => {
+          window.__sent.push(args);
+          return window.__submitImpl(...args);
+        },
+        ...(withList
+          ? {
+              listTargets: () => {
+                window.__listCalls += 1;
+                return window.__listImpl();
+              },
+            }
+          : {}),
+        ...(withSearch
+          ? { searchTargets: (q, opts) => window.__searchImpl(q, opts) }
+          : {}),
+      });
+    },
+    { withList, withSearch, feed: FEED_TARGETS, fakePip },
+  );
+  await page.mouse.click(120, 300);
+  await page.waitForFunction(() => window.__ctrl.getItems().length === 1);
+  await page.keyboard.press("Escape"); // closes the note, keeps Annotate
+  const shadowEval = (fn, arg) =>
+    page.evaluate(
+      ({ src, arg }) =>
+        // eslint-disable-next-line no-new-func
+        new Function("sr", "arg", `return (${src})(sr, arg);`)(
+          window.__testShadowRoot,
+          arg,
+        ),
+      { src: fn.toString(), arg },
+    );
+  const menu = {
+    rows: () =>
+      shadowEval((sr) =>
+        Array.from(sr.querySelectorAll(".dk-menu-item")).map((r) => ({
+          id: r.getAttribute("data-target-id"),
+          kind: r.getAttribute("data-kind"),
+          icon: r.querySelector(".dk-menu-icon")?.getAttribute("data-icon"),
+          svgPaths: r.querySelectorAll("svg path, svg rect").length,
+          active: r.getAttribute("data-active") === "true",
+        })),
+      ),
+    notes: () =>
+      shadowEval((sr) =>
+        Array.from(sr.querySelectorAll(".dk-menu-note")).map((n) => ({
+          note: n.getAttribute("data-note"),
+          text: n.textContent,
+        })),
+      ),
+    isOpen: () =>
+      shadowEval((sr) => {
+        const m = sr.querySelector(".dk-menu");
+        return Boolean(m && !m.hidden);
+      }),
+    async toggle() {
+      const r = await page.evaluate(() =>
+        window.__ctrl.getControlRect("send-target"),
+      );
+      await page.mouse.click(r.centerX, r.centerY);
+    },
+    async clickRow(id) {
+      const box = await shadowEval((sr, rowId) => {
+        const el = sr.querySelector(`.dk-menu-item[data-target-id="${rowId}"]`);
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      }, id);
+      await page.mouse.click(box.x, box.y);
+    },
+  };
+  return { context, page, pageErrors, shadowEval, menu };
+}
+
+test("Target menu: ▾ lists New first then the host's order with kind icons, and picking a chat sends to it once", async () => {
+  const { context, page, pageErrors, shadowEval, menu } =
+    await openTargetMenuPage();
+  try {
+    const chev = await shadowEval((sr) => {
+      const b = sr.querySelector(".dk-btn-chev");
+      return {
+        label: b.getAttribute("aria-label"),
+        popup: b.getAttribute("aria-haspopup"),
+        sibling: b.previousElementSibling?.classList.contains("dk-btn-send"),
+      };
+    });
+    assert.deepEqual(chev, {
+      label: "Choose where to send",
+      popup: "menu",
+      sibling: true,
+    });
+    // The ▾ reads after Send to Fix, on the same row.
+    const [sendRect, chevRect] = await page.evaluate(() => [
+      window.__ctrl.getControlRect("send-fix"),
+      window.__ctrl.getControlRect("send-target"),
+    ]);
+    assert.ok(
+      chevRect.x >= sendRect.x + sendRect.width - 1 &&
+        Math.abs(chevRect.centerY - sendRect.centerY) < 1,
+      `▾ follows Send to Fix: ${JSON.stringify({ sendRect, chevRect })}`,
+    );
+
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    assert.equal(await menu.isOpen(), true);
+    const rows = await menu.rows();
+    assert.deepEqual(
+      rows.map((r) => r.id),
+      ["new", "p1", "c1", "p2", "c2"],
+    );
+    // Each row's leading icon by kind: a dot, lucide Network, lucide MessageSquare.
+    assert.deepEqual(
+      rows.map((r) => [r.kind, r.icon, r.svgPaths]),
+      [
+        ["new", "dot", 0],
+        ["project", "network", 5],
+        ["chat", "message-square", 1],
+        ["project", "network", 5],
+        ["chat", "message-square", 1],
+      ],
+    );
+    const head = await shadowEval((sr) => ({
+      title: sr.querySelector(".dk-menu-title").textContent,
+      focused: sr.activeElement?.className,
+    }));
+    assert.deepEqual(head, {
+      title: "Send 1 mark to",
+      focused: "dk-menu-filter",
+    });
+    const state = await page.evaluate(() => window.__ctrl.getState());
+    assert.equal(state.menuOpen, true);
+    assert.deepEqual(
+      state.targets.map((t) => t.id),
+      ["new", "p1", "c1", "p2", "c2"],
+    );
+
+    await menu.clickRow("c2");
+    await page.waitForFunction(() => window.__ctrl.getItems().length === 0);
+    const sent = await page.evaluate(() => window.__sent);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].length, 2);
+    assert.deepEqual(sent[0][1], {
+      target: {
+        id: "c2",
+        kind: "chat",
+        label: "Why does the rail flicker on resize?",
+        detail: "Chat · Codex · cloud",
+      },
+    });
+    assert.equal(sent[0][0].items.length, 1);
+    assert.equal(await menu.isOpen(), false);
+    assert.equal(
+      await page.evaluate(() => window.__ctrl.getToastText()),
+      "Sent",
+    );
+    assert.equal(
+      await page.evaluate(() => window.__ctrl.getState().canUndo),
+      false,
+      "a successful send clears history",
+    );
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("Target menu: the filter narrows by label or detail, keeps New, and says when nothing matches", async () => {
+  const { context, page, menu } = await openTargetMenuPage();
+  try {
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    await page.keyboard.type("BILLING");
+    assert.deepEqual(
+      (await menu.rows()).map((r) => r.id),
+      ["new", "c1"],
+      "label match, case-insensitive",
+    );
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.type("codex");
+    assert.deepEqual(
+      (await menu.rows()).map((r) => r.id),
+      ["new", "c2"],
+      "detail match",
+    );
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.type("billing v2");
+    assert.deepEqual(
+      (await menu.rows()).map((r) => r.id),
+      ["new"],
+    );
+    assert.deepEqual(await menu.notes(), [
+      { note: "no-match", text: "No chats or projects match “billing v2”" },
+    ]);
+    assert.equal(
+      await page.evaluate(() => window.__ctrl.getState().mode),
+      "annotate",
+      "typing in the filter does not change the overlay",
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("Target menu: searchTargets is debounced, merges after local matches without duplicates, and drops an older answer", async () => {
+  const { context, page, menu } = await openTargetMenuPage({
+    withSearch: true,
+  });
+  try {
+    await page.evaluate(() => {
+      window.__searches = [];
+      window.__searchImpl = (query, { signal }) =>
+        new Promise((resolve, reject) => {
+          window.__searches.push({ query, signal, resolve, reject });
+        });
+    });
+    await page.clock.install();
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    const queries = () =>
+      page.evaluate(() => window.__searches.map((s) => s.query));
+
+    // "bi" rests 250 ms and is asked for; it stays slow.
+    await page.keyboard.type("bi");
+    await page.clock.runFor(249);
+    assert.deepEqual(await queries(), []);
+    await page.clock.runFor(1);
+    assert.deepEqual(await queries(), ["bi"]);
+    assert.deepEqual(await menu.notes(), [
+      { note: "searching", text: "Searching…" },
+    ]);
+
+    // "ll" typed quickly: one request for "bill", and "bi"'s is aborted.
+    await page.keyboard.type("ll");
+    assert.equal(
+      await page.evaluate(() => window.__searches[0].signal.aborted),
+      true,
+    );
+    // Local matches show at once.
+    assert.deepEqual(
+      (await menu.rows()).map((r) => r.id),
+      ["new", "c1"],
+    );
+    await page.clock.runFor(250);
+    assert.deepEqual(await queries(), ["bi", "bill"]);
+
+    await page.evaluate(() =>
+      window.__searches[1].resolve([
+        { id: "c1", kind: "chat", label: "Fix the billing page copy" },
+        { id: "c9", kind: "chat", label: "Old billing export", detail: "Chat" },
+        { id: "p9", kind: "project", label: "Billing v1 cleanup" },
+      ]),
+    );
+    await page.waitForFunction(
+      () =>
+        window.__testShadowRoot.querySelectorAll(".dk-menu-item").length === 4,
+    );
+    assert.deepEqual(
+      (await menu.rows()).map((r) => r.id),
+      ["new", "c1", "c9", "p9"],
+    );
+    assert.deepEqual(await menu.notes(), []);
+
+    // The late answer for "bi" changes nothing.
+    await page.evaluate(() =>
+      window.__searches[0].resolve([
+        { id: "zz", kind: "chat", label: "bi only" },
+      ]),
+    );
+    await page.evaluate(() => new Promise((r) => queueMicrotask(r)));
+    assert.deepEqual(
+      (await menu.rows()).map((r) => r.id),
+      ["new", "c1", "c9", "p9"],
+    );
+    assert.deepEqual(await queries(), ["bi", "bill"]);
+
+    // A searched row can be picked.
+    await menu.clickRow("c9");
+    await page.waitForFunction(() => window.__sent.length === 1);
+    assert.equal(
+      await page.evaluate(() => window.__sent[0][1].target.id),
+      "c9",
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("Negative: a failed search keeps the loaded matches with an error line, and New still sends", async () => {
+  const { context, page, menu } = await openTargetMenuPage({
+    withSearch: true,
+  });
+  try {
+    await page.evaluate(() => {
+      window.__searchImpl = async () => {
+        throw new Error("search down");
+      };
+    });
+    await page.clock.install();
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    await page.keyboard.type("bill");
+    await page.clock.runFor(250);
+    await page.waitForFunction(() =>
+      window.__testShadowRoot.querySelector('[data-note="search-error"]'),
+    );
+    assert.deepEqual(
+      (await menu.rows()).map((r) => r.id),
+      ["new", "c1"],
+    );
+    assert.deepEqual(await menu.notes(), [
+      {
+        note: "search-error",
+        text: "Couldn't search; showing loaded matches",
+      },
+    ]);
+    await menu.clickRow("new");
+    await page.waitForFunction(() => window.__sent.length === 1);
+    assert.deepEqual(await page.evaluate(() => window.__sent[0][1].target), {
+      id: "new",
+      kind: "new",
+      label: "New Orchestrator",
+      detail: "Opens prefilled; you press Start",
+      badge: "Default",
+    });
+  } finally {
+    await context.close();
+  }
+});
+
+test("Negative: without listTargets there is no ▾ and Send to Fix calls onSubmit with the packet alone", async () => {
+  const { context, page, shadowEval } = await openTargetMenuPage({
+    withList: false,
+  });
+  try {
+    const dom = await shadowEval((sr) => ({
+      chev: sr.querySelectorAll(".dk-btn-chev").length,
+      split: sr.querySelectorAll(".dk-split").length,
+      menu: sr.querySelectorAll(".dk-menu").length,
+      sendParent: sr.querySelector(".dk-bar .dk-btn-send").parentElement
+        .className,
+    }));
+    assert.deepEqual(dom, {
+      chev: 0,
+      split: 0,
+      menu: 0,
+      sendParent: "dk-bar-primary",
+    });
+    const state = await page.evaluate(() => window.__ctrl.getState());
+    assert.equal("menuOpen" in state, false);
+    assert.equal("targets" in state, false);
+    assert.equal(
+      await page.evaluate(() => typeof window.__ctrl.submitTo),
+      "undefined",
+    );
+    const send = await page.evaluate(() =>
+      window.__ctrl.getControlRect("send-fix"),
+    );
+    await page.mouse.click(send.centerX, send.centerY);
+    await page.waitForFunction(() => window.__sent.length === 1);
+    assert.equal(await page.evaluate(() => window.__sent[0].length), 1);
+  } finally {
+    await context.close();
+  }
+});
+
+test("Send to Fix beside a target menu still calls onSubmit with the packet alone", async () => {
+  const { context, page } = await openTargetMenuPage();
+  try {
+    const send = await page.evaluate(() =>
+      window.__ctrl.getControlRect("send-fix"),
+    );
+    await page.mouse.click(send.centerX, send.centerY);
+    await page.waitForFunction(() => window.__sent.length === 1);
+    assert.equal(await page.evaluate(() => window.__sent[0].length), 1);
+    assert.equal(await page.evaluate(() => window.__listCalls), 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test("Negative: a picked target whose onSubmit rejects keeps the marks and history and shows the error", async () => {
+  const { context, page, menu } = await openTargetMenuPage();
+  try {
+    await page.evaluate(() => {
+      window.__submitImpl = async () => {
+        throw new Error("Settings redesign has an unsent message.");
+      };
+    });
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    await menu.clickRow("p1");
+    await page.waitForFunction(
+      () => window.__ctrl.getState().toastKind === "error",
+    );
+    const state = await page.evaluate(() => window.__ctrl.getState());
+    assert.equal(state.count, 1);
+    assert.equal(state.canUndo, true);
+    assert.equal(state.sending, false);
+    assert.equal(state.toastText, "Settings redesign has an unsent message.");
+    assert.equal(await page.evaluate(() => window.__sent.length), 1);
+  } finally {
+    await context.close();
+  }
+});
+
+test("Negative: listTargets rejecting shows Couldn't load your feed, and New still sends", async () => {
+  const { context, page, menu } = await openTargetMenuPage();
+  try {
+    // First open ever fails: a plain New row sends like Send to Fix.
+    await page.evaluate(() => {
+      window.__listImpl = async () => {
+        throw new Error("feed down");
+      };
+    });
+    await menu.toggle();
+    await page.waitForFunction(() =>
+      window.__testShadowRoot.querySelector('[data-note="error"]'),
+    );
+    assert.deepEqual(await menu.notes(), [
+      { note: "error", text: "Couldn't load your feed" },
+    ]);
+    assert.deepEqual(
+      (await menu.rows()).map((r) => r.kind),
+      ["new"],
+    );
+    await menu.clickRow("");
+    await page.waitForFunction(() => window.__sent.length === 1);
+    assert.equal(await page.evaluate(() => window.__sent[0].length), 1);
+
+    // After a list has arrived, a failure keeps its New rows.
+    await page.mouse.click(200, 300);
+    await page.waitForFunction(() => window.__ctrl.getItems().length === 1);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      window.__listImpl = async () => window.__feed;
+    });
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    await menu.toggle(); // close
+    await page.evaluate(() => {
+      window.__listImpl = async () => {
+        throw new Error("feed down");
+      };
+    });
+    await menu.toggle();
+    await page.waitForFunction(() =>
+      window.__testShadowRoot.querySelector('[data-note="error"]'),
+    );
+    assert.deepEqual(
+      (await menu.rows()).map((r) => r.id),
+      ["new"],
+    );
+    await menu.clickRow("new");
+    await page.waitForFunction(() => window.__sent.length === 2);
+    assert.equal(
+      await page.evaluate(() => window.__sent[1][1].target.id),
+      "new",
+    );
+    assert.equal(await page.evaluate(() => window.__listCalls), 3);
+  } finally {
+    await context.close();
+  }
+});
+
+test("Target menu keyboard: ↓ ↓ Enter picks the second row, Escape closes only the menu, a press outside closes it without a mark", async () => {
+  const { context, page, shadowEval, menu } = await openTargetMenuPage();
+  try {
+    // Escape closes the menu, not Annotate, and focus returns to ▾.
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    await page.keyboard.press("Escape");
+    assert.equal(await menu.isOpen(), false);
+    const after = await page.evaluate(() => window.__ctrl.getState());
+    assert.equal(after.mode, "annotate");
+    assert.equal(after.open, true);
+    assert.equal(after.menuOpen, false);
+    assert.equal(
+      await shadowEval((sr) => sr.activeElement?.className),
+      "dk-btn-chev",
+    );
+
+    // A press on the page closes it and makes no mark.
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().menuOpen);
+    await page.mouse.click(300, 200);
+    assert.equal(await menu.isOpen(), false);
+    assert.equal(await page.evaluate(() => window.__ctrl.getItems().length), 1);
+
+    // ↓ ↓ Enter picks the second row.
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    await page.waitForFunction(
+      () => window.__testShadowRoot.querySelectorAll(".dk-menu-item").length,
+    );
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    assert.deepEqual(
+      (await menu.rows()).filter((r) => r.active).map((r) => r.id),
+      ["p1"],
+    );
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => window.__sent.length === 1);
+    assert.equal(
+      await page.evaluate(() => window.__sent[0][1].target.id),
+      "p1",
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("Target menu: Enter twice fast sends once; controller openTargets and submitTo mirror the menu", async () => {
+  const { context, page, menu } = await openTargetMenuPage();
+  try {
+    await page.evaluate(() => {
+      window.__submitImpl = () =>
+        new Promise((resolve) => {
+          window.__releaseSubmit = () => resolve({ message: "Sent" });
+        });
+    });
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => window.__ctrl.getState().sending);
+    assert.equal(await page.evaluate(() => window.__sent.length), 1);
+    // While that send is in flight, neither submitTo nor Send to Fix starts
+    // another.
+    const sentDuringFlight = await page.evaluate(async () => {
+      window.__extra = [
+        window.__ctrl.submitTo("p2"),
+        window.__ctrl.submitTo("c1"),
+        window.__ctrl.submitFix(),
+      ];
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+      return window.__sent.length;
+    });
+    assert.equal(sentDuringFlight, 1);
+    assert.equal(await page.evaluate(() => window.__sent.length), 1);
+    await page.evaluate(() => window.__releaseSubmit());
+    await page.waitForFunction(() => !window.__ctrl.getState().sending);
+    assert.equal(await page.evaluate(() => window.__sent.length), 1);
+    assert.deepEqual(await page.evaluate(() => Promise.all(window.__extra)), [
+      null,
+      null,
+      null,
+    ]);
+
+    // A popped-out toolbar's mirror: list, then send by id.
+    await page.mouse.click(200, 300);
+    await page.waitForFunction(() => window.__ctrl.getItems().length === 1);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      window.__submitImpl = async () => ({ message: "Sent" });
+    });
+    const listed = await page.evaluate(() => window.__ctrl.openTargets());
+    assert.equal(listed.length, 5);
+    assert.equal(
+      await page.evaluate(() => window.__ctrl.getState().menuOpen),
+      true,
+    );
+    await page.evaluate(() => window.__ctrl.submitTo("p2"));
+    const last = await page.evaluate(() => window.__sent.at(-1)[1].target.id);
+    assert.equal(last, "p2");
+    assert.equal(
+      await page.evaluate(() => window.__ctrl.getState().menuOpen),
+      false,
+    );
+    await assert.rejects(
+      page.evaluate(() => window.__ctrl.submitTo("nope")),
+      /No target with id/,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("Target menu: a list answer from an earlier open never replaces a later one", async () => {
+  const { context, page } = await openTargetMenuPage();
+  try {
+    await page.evaluate(() => {
+      window.__pendingLists = [];
+      window.__listImpl = () =>
+        new Promise((resolve) => window.__pendingLists.push(resolve));
+    });
+    await page.evaluate(() => {
+      void window.__ctrl.openTargets();
+    });
+    await page.evaluate(() => window.__ctrl.closeTargets());
+    const second = page.evaluate(() => window.__ctrl.openTargets());
+    await page.waitForFunction(() => window.__pendingLists.length === 2);
+    await page.evaluate(() =>
+      window.__pendingLists[1]([
+        { id: "fresh", kind: "chat", label: "Fresh list" },
+      ]),
+    );
+    await second;
+    await page.evaluate(() =>
+      window.__pendingLists[0]([
+        { id: "stale", kind: "chat", label: "Stale list" },
+      ]),
+    );
+    assert.deepEqual(
+      await page.evaluate(() => window.__ctrl.getState().targets),
+      [{ id: "fresh", kind: "chat", label: "Fresh list" }],
+    );
+    assert.deepEqual(
+      await page.evaluate(() =>
+        Array.from(
+          window.__testShadowRoot.querySelectorAll(".dk-menu-item"),
+        ).map((r) => r.getAttribute("data-target-id")),
+      ),
+      ["fresh"],
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("Target menu: popping the toolbar out while the menu is open, a press in the popped-out window outside the menu closes it", async () => {
+  const { context, page, menu, pageErrors } = await openTargetMenuPage({
+    fakePip: true,
+  });
+  try {
+    await page.evaluate(() => window.__ctrl.setMode("browse"));
+    await menu.toggle();
+    await page.waitForFunction(() => window.__ctrl.getState().targets);
+    // Pop out by keyboard, so no press closes the menu on the way.
+    await page.evaluate(() =>
+      window.__testShadowRoot.querySelector(".dk-btn-popout").focus(),
+    );
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => {
+      const d = document.getElementById("fake-pip")?.contentDocument;
+      return Boolean(d?.querySelector(".dk-pip-dock .dk-menu"));
+    });
+    assert.equal(
+      await page.evaluate(() => window.__ctrl.getState().menuOpen),
+      true,
+    );
+    const outside = await page.evaluate(() => {
+      const d = document.getElementById("fake-pip").contentDocument;
+      const dock = d.querySelector(".dk-pip-dock").getBoundingClientRect();
+      // Below everything the dock holds, still inside the frame.
+      return { x: 300, y: Math.min(490, Math.ceil(dock.bottom) + 8) };
+    });
+    await page.mouse.click(outside.x, outside.y);
+    assert.equal(
+      await page.evaluate(() => window.__ctrl.getState().menuOpen),
+      false,
+    );
+  } finally {
+    await context.close();
+  }
+});

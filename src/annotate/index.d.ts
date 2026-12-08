@@ -166,6 +166,26 @@ export interface SubmitResult {
   packet: RedlinePacket;
 }
 
+/**
+ * A place the host can send the marks to, listed in the menu beside Send to
+ * Fix. `new` rows come first (with a red dot); `project` rows show a network
+ * icon and `chat` rows a speech bubble.
+ */
+export interface AnnotateTarget {
+  id: string;
+  kind: "new" | "project" | "chat";
+  label: string;
+  /** A second, muted line under the label. Matched by the filter too. */
+  detail?: string;
+  /** A small pill at the row's end, e.g. "Default" or "Needs you". */
+  badge?: string;
+}
+
+/** What `onSubmit` receives as its second argument when a target was picked. */
+export interface AnnotateSubmitMeta {
+  target: AnnotateTarget;
+}
+
 export interface AnnotatorOptions {
   initialMode?: AnnotatorMode;
   initialTool?: AnnotatorTool;
@@ -221,9 +241,38 @@ export interface AnnotatorOptions {
    * address (never a popped-out toolbar's `about:blank` document).
    */
   runUrlBase?: string;
+  /**
+   * Sends the marks. Send to Fix calls it with the packet alone; picking a
+   * row in the target menu (see `listTargets`) calls it with
+   * `{ target }` as a second argument. A rejection keeps the marks and shows
+   * its message in the toast.
+   */
   onSubmit?: (
     packet: RedlinePacket,
+    meta?: AnnotateSubmitMeta,
   ) => Promise<{ message?: string; runUrl?: string } | void>;
+  /**
+   * Lists where the marks can go. With it (and `onSubmit`) a ▾ joins Send to
+   * Fix and opens a menu of these targets above the toolbar, with a filter.
+   * Called on every open. Picking a row sends at once through
+   * `onSubmit(packet, { target })`. When it rejects, the menu shows
+   * "Couldn't load your feed" and keeps the `new` rows it listed last (or a
+   * plain New row that sends like Send to Fix). Without it the toolbar has no
+   * ▾.
+   */
+  listTargets?: () => Promise<AnnotateTarget[]> | AnnotateTarget[];
+  /**
+   * Finds targets beyond the listed ones. With it, a filter of 2 or more
+   * characters first narrows the listed rows, then after 250 ms without
+   * typing calls this once and adds its results after the local matches
+   * (de-duplicated by `id`). Each new keystroke aborts the previous request
+   * through `signal`; an answer for an older query is dropped. Keep it a
+   * bounded request. Without it the filter is local only.
+   */
+  searchTargets?: (
+    query: string,
+    opts: { signal: AbortSignal },
+  ) => Promise<AnnotateTarget[]>;
   storageKey?: string | false;
   theme?: "auto" | "dark" | "light";
   sourceMapTimeoutMs?: number;
@@ -245,6 +294,13 @@ export interface AnnotatorState {
   toastUrl: string;
   canUndo: boolean;
   canRedo: boolean;
+  /** Whether the target menu is open. Present only with `listTargets`. */
+  menuOpen?: boolean;
+  /**
+   * The targets `listTargets` returned last, `new` rows first. Present only
+   * with `listTargets`, once a list has arrived.
+   */
+  targets?: AnnotateTarget[];
 }
 
 export interface UiBound {
@@ -284,7 +340,22 @@ export interface AnnotatorController {
   setDockHidden(hidden: boolean): void;
   getState(): AnnotatorState;
   getPacket(): RedlinePacket;
+  /** Send to Fix: `onSubmit(packet)`, with no target. */
   submitFix(): Promise<SubmitResult | null>;
+  /**
+   * Open the target menu and list targets afresh; resolves with them and
+   * rejects when `listTargets` does. Present only with `listTargets`.
+   */
+  openTargets?(): Promise<AnnotateTarget[]>;
+  /** Close the target menu. Present only with `listTargets`. */
+  closeTargets?(): void;
+  /**
+   * Send to a target the menu listed (from `getState().targets` or the
+   * current search), as picking its row does. Rejects for an unknown id.
+   * Present only with `listTargets`; lets a popped-out toolbar mirror the
+   * menu.
+   */
+  submitTo?(targetId: string): Promise<SubmitResult | null>;
   copyPacket(): Promise<SubmitResult>;
   getUiBounds(): UiBound[];
   getControlRect(name: string): ControlRect | null;
@@ -302,7 +373,13 @@ export interface RuntimeScriptOptions {
     | boolean
     | Omit<
         AnnotatorOptions,
-        "onSubmit" | "onModeChange" | "onItemsChange" | "container" | "document"
+        | "onSubmit"
+        | "onModeChange"
+        | "onItemsChange"
+        | "container"
+        | "document"
+        | "listTargets"
+        | "searchTargets"
       >;
 }
 
@@ -415,6 +492,8 @@ export function dispatchRedlinePacket(
   rawPacket: unknown,
   options?: {
     onSubmit?: AnnotatorOptions["onSubmit"];
+    /** Passed to `onSubmit` as its second argument when given. */
+    submitMeta?: AnnotateSubmitMeta;
     transport?: AnnotatorTransport;
     document?: Document;
   },

@@ -102,6 +102,69 @@ function historyShortcutOf(event) {
   return null;
 }
 
+// The host target menu beside Send to Fix (see `listTargets`).
+const TARGET_KINDS = new Set(["new", "project", "chat"]);
+const TARGET_SEARCH_DEBOUNCE_MS = 250;
+const TARGET_SEARCH_MIN_CHARS = 2;
+const TARGET_MENU_MAX_HEIGHT = 380;
+const TARGET_MENU_WIDTH = 340;
+// lucide icons (ISC licence), 24x24, stroke 2, currentColor.
+const LUCIDE_NETWORK = [
+  ["rect", { x: "16", y: "16", width: "6", height: "6", rx: "1" }],
+  ["rect", { x: "2", y: "16", width: "6", height: "6", rx: "1" }],
+  ["rect", { x: "9", y: "2", width: "6", height: "6", rx: "1" }],
+  ["path", { d: "M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3" }],
+  ["path", { d: "M12 12V8" }],
+];
+const LUCIDE_MESSAGE_SQUARE = [
+  [
+    "path",
+    {
+      d: "M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z",
+    },
+  ],
+];
+
+/**
+ * Keep the well-formed targets a host listed, as fresh plain objects:
+ * `{ id, kind, label, detail?, badge? }`. Anything else is dropped.
+ */
+function normalizeAnnotateTargets(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const id = typeof entry.id === "string" ? entry.id : "";
+    const label = typeof entry.label === "string" ? entry.label : "";
+    if (!id || !label || seen.has(id) || !TARGET_KINDS.has(entry.kind)) {
+      continue;
+    }
+    seen.add(id);
+    const target = { id, kind: entry.kind, label };
+    if (typeof entry.detail === "string" && entry.detail) {
+      target.detail = entry.detail;
+    }
+    if (typeof entry.badge === "string" && entry.badge) {
+      target.badge = entry.badge;
+    }
+    out.push(target);
+  }
+  return out;
+}
+
+/** Case-insensitive match of a filter on a target's label and detail. */
+function annotateTargetMatches(target, query) {
+  const q = String(query || "")
+    .trim()
+    .toLowerCase();
+  if (!q) return true;
+  return (
+    target.label.toLowerCase().includes(q) ||
+    (target.detail || "").toLowerCase().includes(q)
+  );
+}
+
 const OVERLAY_CSS = `
 :host {
   all: initial;
@@ -436,6 +499,192 @@ const OVERLAY_CSS = `
   border-color: #3f3f46;
   color: #e4e4e7;
 }
+/* Send to Fix with a host target menu: the main button and its ▾ as one
+   split button. Only built when the host passes listTargets. */
+.dk-split {
+  order: 8;
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+}
+.dk-split .dk-btn-send {
+  order: 0;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.dk-btn-chev {
+  appearance: none;
+  background: #ef4444;
+  color: #ffffff;
+  border: 1px solid #ef4444;
+  border-left-color: rgba(252, 165, 165, 0.5);
+  border-radius: 0 6px 6px 0;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+  padding: 5px 7px;
+  cursor: pointer;
+}
+.dk-btn-chev:hover:not(:disabled),
+.dk-btn-chev[aria-expanded="true"] {
+  background: #dc2626;
+}
+.dk-btn-chev:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.dk-menu {
+  position: absolute;
+  z-index: 1;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  max-height: 380px;
+  padding: 6px;
+  border-radius: 12px;
+  background: #18181b;
+  border: 1px solid #3f3f46;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  color: #f4f4f5;
+  font-size: 12px;
+  text-align: left;
+}
+.dk-menu[hidden] {
+  display: none;
+}
+.dk-menu-title {
+  margin: 8px 8px 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #a1a1aa;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dk-menu-title,
+.dk-menu-filter-wrap {
+  flex-shrink: 0;
+}
+.dk-menu-filter-wrap {
+  padding: 2px 4px 6px;
+}
+.dk-menu-filter {
+  display: block;
+  width: 100%;
+  background: #09090b;
+  border: 1px solid #3f3f46;
+  border-radius: 7px;
+  color: #f4f4f5;
+  font-family: inherit;
+  font-size: 12px;
+  padding: 6px 8px;
+  outline: none;
+}
+.dk-menu-filter:focus {
+  border-color: #71717a;
+}
+.dk-menu-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.dk-menu-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+}
+.dk-menu-item:hover,
+.dk-menu-item[data-active="true"] {
+  background: #27272a;
+}
+.dk-menu-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: #a1a1aa;
+}
+.dk-menu-item[data-kind="project"] .dk-menu-icon {
+  color: #60a5fa;
+}
+.dk-menu-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #ef4444;
+}
+.dk-menu-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dk-menu-sub {
+  display: block;
+  color: #a1a1aa;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dk-menu-badge {
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid #3f3f46;
+  color: #d4d4d8;
+}
+.dk-menu-item:not([data-kind="new"]) .dk-menu-badge {
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fcd34d;
+}
+.dk-menu-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: #27272a;
+}
+.dk-menu-note {
+  padding: 8px;
+  color: #a1a1aa;
+  overflow-wrap: anywhere;
+}
+.dk-menu-note[data-tone="error"] {
+  color: #fca5a5;
+}
+.dk-dock.dk-pip-dock .dk-menu {
+  position: static;
+  width: 100%;
+  max-width: 100%;
+  max-height: none;
+}
 .dk-chips {
   pointer-events: auto;
   display: flex;
@@ -606,6 +855,9 @@ const OVERLAY_CSS = `
   }
 }
 @media (max-width: 767px), (pointer: coarse) {
+  .dk-menu-filter {
+    font-size: 16px;
+  }
   .dk-popover textarea {
     font-size: 16px;
     line-height: 1.4;
@@ -650,6 +902,21 @@ const OVERLAY_CSS = `
   }
   .dk-dock:not(.dk-pip-dock) .dk-bar-primary .dk-btn-send {
     margin-left: auto;
+  }
+  .dk-dock:not(.dk-pip-dock) .dk-bar-primary .dk-split {
+    margin-left: auto;
+  }
+  .dk-dock:not(.dk-pip-dock) .dk-bar-primary .dk-split .dk-btn-send {
+    margin-left: 0;
+    border-radius: 7px 0 0 7px;
+  }
+  .dk-dock:not(.dk-pip-dock) .dk-bar-primary .dk-btn-chev {
+    min-height: 36px;
+    padding: 6px 9px;
+    border-radius: 0 7px 7px 0;
+  }
+  .dk-dock:not(.dk-pip-dock) .dk-menu-item {
+    min-height: 40px;
   }
   .dk-dock:not(.dk-pip-dock) .dk-count-unit {
     display: none;
@@ -1360,6 +1627,74 @@ export function mountAnnotator(options = {}) {
   btnSend.className = "dk-btn dk-btn-send";
   btnSend.textContent = "Send to Fix";
 
+  // Host target menu: a ▾ joined to Send to Fix that lists where to send.
+  // Built only when the host passes listTargets (and an onSubmit to send
+  // with); without them the toolbar's DOM is exactly as before.
+  const hasTargetMenu =
+    typeof options.listTargets === "function" &&
+    typeof options.onSubmit === "function";
+  const hasTargetSearch =
+    hasTargetMenu && typeof options.searchTargets === "function";
+  let menuOpen = false;
+  // The last list listTargets gave (normalized); undefined until one arrives.
+  let listedTargets;
+  // "loading" | "ready" | "error"
+  let menuLoad = "ready";
+  let menuQuery = "";
+  let menuActive = -1;
+  let menuRows = [];
+  let menuListSeq = 0;
+  let menuSearch = { status: "idle", query: "", results: [] };
+  let menuSearchSeq = 0;
+  let menuSearchTimer = null;
+  let menuSearchAbort = null;
+  let menuDocs = [];
+  let splitWrap = null;
+  let btnChevron = null;
+  let targetMenu = null;
+  let menuTitle = null;
+  let menuFilter = null;
+  let menuList = null;
+  if (hasTargetMenu) {
+    splitWrap = doc.createElement("span");
+    splitWrap.className = "dk-split";
+    btnChevron = doc.createElement("button");
+    btnChevron.type = "button";
+    btnChevron.className = "dk-btn-chev";
+    btnChevron.textContent = "▾";
+    btnChevron.setAttribute("aria-label", "Choose where to send");
+    btnChevron.setAttribute("aria-haspopup", "menu");
+    btnChevron.setAttribute("aria-expanded", "false");
+    btnChevron.title = "Choose where to send";
+    splitWrap.append(btnSend, btnChevron);
+
+    targetMenu = doc.createElement("div");
+    targetMenu.className = "dk-menu";
+    targetMenu.hidden = true;
+    targetMenu.setAttribute("role", "dialog");
+    targetMenu.setAttribute("aria-label", "Choose where to send");
+    menuTitle = doc.createElement("div");
+    menuTitle.className = "dk-menu-title";
+    const filterWrap = doc.createElement("div");
+    filterWrap.className = "dk-menu-filter-wrap";
+    menuFilter = doc.createElement("input");
+    menuFilter.type = "text";
+    menuFilter.className = "dk-menu-filter";
+    menuFilter.placeholder = "Filter chats and projects";
+    menuFilter.autocomplete = "off";
+    menuFilter.spellcheck = false;
+    menuFilter.setAttribute("aria-label", "Filter chats and projects");
+    menuFilter.setAttribute("aria-autocomplete", "list");
+    filterWrap.appendChild(menuFilter);
+    menuList = doc.createElement("div");
+    menuList.className = "dk-menu-list";
+    menuList.setAttribute("role", "menu");
+    menuList.setAttribute("aria-label", "Where to send");
+    menuList.id = "dk-target-menu-list";
+    menuFilter.setAttribute("aria-controls", menuList.id);
+    targetMenu.append(menuTitle, filterWrap, menuList);
+  }
+
   const canDocPip =
     typeof win.documentPictureInPicture?.requestWindow === "function";
   const hasHostPopOut = typeof options.onPopOut === "function";
@@ -1383,7 +1718,7 @@ export function mountAnnotator(options = {}) {
     dragHandle,
     modeSeg,
     countBadge,
-    btnSend,
+    splitWrap || btnSend,
     btnPopOut,
     btnCollapse,
   );
@@ -1393,6 +1728,7 @@ export function mountAnnotator(options = {}) {
   barSecondary.append(toolsWrap, btnUndo, btnRedo, btnCopy);
 
   bar.append(barPrimary, barSecondary);
+  if (targetMenu) dock.insertBefore(targetMenu, bar);
 
   const launcher = doc.createElement("button");
   launcher.type = "button";
@@ -1411,6 +1747,9 @@ export function mountAnnotator(options = {}) {
     "tool-arrow": toolButtons.arrow,
     "tool-freehand": toolButtons.freehand,
     "send-fix": btnSend,
+    ...(btnChevron
+      ? { "send-target": btnChevron, "target-menu": targetMenu }
+      : {}),
     undo: btnUndo,
     redo: btnRedo,
     "copy-packet": btnCopy,
@@ -2098,6 +2437,11 @@ export function mountAnnotator(options = {}) {
     btnSend.disabled = sending || n === 0;
     btnCopy.disabled = n === 0;
     btnSend.textContent = sending ? "Sending…" : "Send to Fix";
+    if (btnChevron) {
+      btnChevron.disabled = sending || n === 0;
+      if (menuOpen && (sending || n === 0 || !open)) closeTargetMenu();
+      else if (menuOpen) renderTargetMenu();
+    }
     btnUndo.disabled = sending || undoStack.length === 0;
     btnRedo.disabled = sending || redoStack.length === 0;
 
@@ -2167,7 +2511,7 @@ export function mountAnnotator(options = {}) {
       // The toast (Undo, Copy, Send to Fix) is brief: it floats over the page
       // rather than counting toward the held inset, which would move the
       // drawer for the rest of the session.
-      if (child.hidden || child === toast) continue;
+      if (child.hidden || child === toast || child === targetMenu) continue;
       const r = child.getBoundingClientRect();
       if (r.height <= 0) continue;
       // Margins count: the toolbar's margin reserves the chips row on phones.
@@ -2248,7 +2592,10 @@ export function mountAnnotator(options = {}) {
   let keydownAttached = false;
   function handleAnnotateKeydown(event) {
     if (event.key === "Escape") {
-      if (!popover.hidden) {
+      if (menuOpen) {
+        event.preventDefault();
+        closeTargetMenu({ refocus: true });
+      } else if (!popover.hidden) {
         event.preventDefault();
         closePopover();
       } else if (draft) {
@@ -2966,6 +3313,10 @@ export function mountAnnotator(options = {}) {
       root.appendChild(dock);
     }
     if (dockPos) applyDockPosition(dockPos, false);
+    // An open target menu came back with the dock: press-outside listens on
+    // the host page again, and the menu sits over the bar again.
+    syncMenuDocListeners();
+    positionTargetMenu();
     try {
       if (!oldPip.closed) oldPip.close();
     } catch {
@@ -3011,6 +3362,8 @@ export function mountAnnotator(options = {}) {
         if (pipWindow === pip) dockBackFromPip();
       });
       syncListeners();
+      syncMenuDocListeners();
+      positionTargetMenu();
     } catch {
       // User cancelled or PiP unavailable; stay docked
     }
@@ -3174,6 +3527,14 @@ export function mountAnnotator(options = {}) {
       toastUrl: currentRunUrl(),
       canUndo: undoStack.length > 0,
       canRedo: redoStack.length > 0,
+      ...(hasTargetMenu
+        ? {
+            menuOpen,
+            ...(listedTargets
+              ? { targets: listedTargets.map((t) => ({ ...t })) }
+              : {}),
+          }
+        : {}),
       toastKind: toast.classList.contains("dk-toast-err")
         ? "error"
         : toast.classList.contains("dk-toast-ok")
@@ -3200,6 +3561,38 @@ export function mountAnnotator(options = {}) {
   btnSend.addEventListener("click", () => {
     void submitFix();
   });
+  if (btnChevron) {
+    btnChevron.addEventListener("click", () => {
+      if (menuOpen) closeTargetMenu();
+      else openTargets().catch(() => {});
+    });
+    menuFilter.addEventListener("input", () => onMenuFilterInput());
+    menuFilter.addEventListener("keydown", onMenuKeydown);
+    targetMenu.addEventListener("keydown", (event) => {
+      // Escape anywhere in the menu (Browse mode has no document listener).
+      if (event.key === "Escape" && menuOpen && !event.defaultPrevented) {
+        event.preventDefault();
+        closeTargetMenu({ refocus: true });
+      }
+    });
+    // A press outside the menu and its ▾ closes the menu. On the page in
+    // Annotate mode it only closes the menu, and makes no mark.
+    shadow.addEventListener(
+      "pointerdown",
+      (event) => {
+        if (!menuOpen) return;
+        const path =
+          typeof event.composedPath === "function" ? event.composedPath() : [];
+        if (path.includes(targetMenu) || path.includes(btnChevron)) return;
+        closeTargetMenu();
+        if (path.includes(captureLayer)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      },
+      true,
+    );
+  }
   btnCopy.addEventListener("click", () => {
     void copyPacket();
   });
@@ -3221,6 +3614,7 @@ export function mountAnnotator(options = {}) {
     if (!popover.hidden && activePopoverItemId) {
       clampPopover(lastPopoverAnchor.x, lastPopoverAnchor.y);
     }
+    positionTargetMenu();
     publishInsets();
   };
   const onVisualViewportChange = () => {
@@ -3347,7 +3741,449 @@ export function mountAnnotator(options = {}) {
     return res;
   }
 
-  async function submitFix() {
+  // --- Host target menu (listTargets / searchTargets) ---------------------
+
+  function svgIcon(shapes) {
+    const svg = doc.createElementNS(svgNs, "svg");
+    svg.setAttribute("width", "14");
+    svg.setAttribute("height", "14");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const [tag, attrs] of shapes) {
+      const el = doc.createElementNS(svgNs, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      svg.appendChild(el);
+    }
+    return svg;
+  }
+
+  // The rows the menu shows now, in order, each { target, local }.
+  function visibleTargetRows() {
+    const listed = listedTargets || [];
+    const newRows = listed.filter((t) => t.kind === "new");
+    if (menuLoad === "error" && newRows.length === 0) {
+      // No list has ever arrived: a New row that sends like Send to Fix.
+      newRows.push({ id: "", kind: "new", label: "New", fallback: true });
+    }
+    if (menuLoad !== "ready" && menuLoad !== "error")
+      return { newRows, rest: [] };
+    const rest =
+      menuLoad === "error"
+        ? []
+        : listed.filter(
+            (t) => t.kind !== "new" && annotateTargetMatches(t, menuQuery),
+          );
+    if (menuSearch.status === "done" && menuSearch.query === menuQuery.trim()) {
+      const shown = new Set([...newRows, ...rest].map((t) => t.id));
+      for (const t of menuSearch.results) {
+        if (shown.has(t.id) || t.kind === "new") continue;
+        shown.add(t.id);
+        rest.push(t);
+      }
+    }
+    return { newRows, rest };
+  }
+
+  function menuNote(kind, text, tone) {
+    const note = doc.createElement("div");
+    note.className = "dk-menu-note";
+    note.setAttribute("data-note", kind);
+    if (tone) note.setAttribute("data-tone", tone);
+    note.setAttribute("role", "status");
+    note.textContent = text;
+    return note;
+  }
+
+  function menuRow(target, index) {
+    const row = doc.createElement("button");
+    row.type = "button";
+    row.className = "dk-menu-item";
+    row.id = `dk-target-${index}`;
+    row.tabIndex = -1;
+    row.setAttribute("role", "menuitem");
+    row.setAttribute("data-kind", target.kind);
+    row.setAttribute("data-target-id", target.id);
+    row.setAttribute("data-active", String(index === menuActive));
+    const icon = doc.createElement("span");
+    icon.className = "dk-menu-icon";
+    if (target.kind === "new") {
+      const dot = doc.createElement("span");
+      dot.className = "dk-menu-dot";
+      icon.appendChild(dot);
+    } else {
+      icon.appendChild(
+        svgIcon(
+          target.kind === "project" ? LUCIDE_NETWORK : LUCIDE_MESSAGE_SQUARE,
+        ),
+      );
+    }
+    icon.setAttribute(
+      "data-icon",
+      target.kind === "new"
+        ? "dot"
+        : target.kind === "project"
+          ? "network"
+          : "message-square",
+    );
+    const name = doc.createElement("span");
+    name.className = "dk-menu-name";
+    name.textContent = target.label;
+    name.title = target.label;
+    if (target.detail) {
+      const sub = doc.createElement("span");
+      sub.className = "dk-menu-sub";
+      sub.textContent = target.detail;
+      name.appendChild(sub);
+    }
+    row.append(icon, name);
+    if (target.badge) {
+      const badge = doc.createElement("span");
+      badge.className = "dk-menu-badge";
+      badge.textContent = target.badge;
+      row.appendChild(badge);
+    }
+    row.addEventListener("click", () => pickTargetRow(target));
+    row.addEventListener("pointermove", () => {
+      if (menuActive === index) return;
+      menuActive = index;
+      syncActiveRow();
+    });
+    return row;
+  }
+
+  function syncActiveRow() {
+    if (!menuList) return;
+    let activeId = "";
+    for (const el of menuList.querySelectorAll(".dk-menu-item")) {
+      const on = el.id === `dk-target-${menuActive}`;
+      el.setAttribute("data-active", String(on));
+      if (on) {
+        activeId = el.id;
+        el.scrollIntoView?.({ block: "nearest" });
+      }
+    }
+    if (activeId) menuFilter.setAttribute("aria-activedescendant", activeId);
+    else menuFilter.removeAttribute("aria-activedescendant");
+  }
+
+  function renderTargetMenu() {
+    if (!targetMenu || !menuOpen) return;
+    const n = items.length;
+    menuTitle.textContent = `Send ${n} ${n === 1 ? "mark" : "marks"} to`;
+    const { newRows, rest } = visibleTargetRows();
+    menuRows = [...newRows, ...rest];
+    if (menuActive >= menuRows.length) menuActive = menuRows.length - 1;
+    const scrollTop = menuList.scrollTop;
+    while (menuList.firstChild) menuList.removeChild(menuList.firstChild);
+    let index = 0;
+    for (const t of newRows) menuList.appendChild(menuRow(t, index++));
+    if (newRows.length > 0) {
+      const divider = doc.createElement("div");
+      divider.className = "dk-menu-divider";
+      divider.setAttribute("role", "separator");
+      menuList.appendChild(divider);
+    }
+    const query = menuQuery.trim();
+    if (menuLoad === "loading") {
+      menuList.appendChild(menuNote("loading", "Loading…"));
+    } else if (menuLoad === "error") {
+      menuList.appendChild(
+        menuNote("error", "Couldn't load your feed", "error"),
+      );
+    } else {
+      for (const t of rest) menuList.appendChild(menuRow(t, index++));
+      const searching =
+        menuSearch.query === query &&
+        (menuSearch.status === "pending" || menuSearch.status === "searching");
+      if (menuSearch.status === "searching" && menuSearch.query === query) {
+        menuList.appendChild(menuNote("searching", "Searching…"));
+      } else if (menuSearch.status === "error" && menuSearch.query === query) {
+        menuList.appendChild(
+          menuNote(
+            "search-error",
+            "Couldn't search; showing loaded matches",
+            "error",
+          ),
+        );
+      }
+      if (rest.length === 0 && !searching) {
+        menuList.appendChild(
+          query
+            ? menuNote("no-match", `No chats or projects match “${query}”`)
+            : menuNote("empty", "No chats or projects in your feed"),
+        );
+      }
+    }
+    menuList.scrollTop = scrollTop;
+    syncActiveRow();
+    positionTargetMenu();
+  }
+
+  function positionTargetMenu() {
+    if (!targetMenu || !menuOpen) return;
+    const st = targetMenu.style;
+    if (pipWindow) {
+      st.left = st.top = st.bottom = st.width = st.maxHeight = "";
+      return;
+    }
+    const vp = currentViewport(win, doc);
+    const pad = 8;
+    const gap = 6;
+    const barRect = bar.getBoundingClientRect();
+    const dockRect = dock.getBoundingClientRect();
+    const width = Math.max(0, Math.min(TARGET_MENU_WIDTH, vp.width - pad * 2));
+    const spaceAbove = barRect.top - gap - pad;
+    const spaceBelow = vp.height - barRect.bottom - gap - pad;
+    const above =
+      spaceAbove >= TARGET_MENU_MAX_HEIGHT || spaceAbove >= spaceBelow;
+    const room = Math.max(0, above ? spaceAbove : spaceBelow);
+    st.width = `${Math.round(width)}px`;
+    st.maxHeight = `${Math.floor(Math.min(TARGET_MENU_MAX_HEIGHT, room))}px`;
+    if (above) {
+      st.top = "auto";
+      st.bottom = `${Math.round(dockRect.bottom - barRect.top + gap)}px`;
+    } else {
+      st.bottom = "auto";
+      st.top = `${Math.round(barRect.bottom - dockRect.top + gap)}px`;
+    }
+    // Right edges meet the bar's (a dock dragged to the left keeps the
+    // menu's left edge on the bar's), always inside the viewport.
+    const alignLeft =
+      dockPos && barRect.left + barRect.width / 2 < vp.width / 2;
+    const desired = alignLeft ? barRect.left : barRect.right - width;
+    const left = Math.max(pad, Math.min(desired, vp.width - pad - width));
+    st.left = `${Math.round(left - dockRect.left)}px`;
+  }
+
+  function onMenuOutsidePointer(event) {
+    if (!menuOpen) return;
+    const path =
+      typeof event.composedPath === "function" ? event.composedPath() : [];
+    // Presses inside the closed shadow root are handled by its own listener.
+    if (path.includes(host)) return;
+    if (path.includes(targetMenu) || path.includes(btnChevron)) return;
+    closeTargetMenu();
+  }
+
+  function syncMenuDocListeners() {
+    const want = [];
+    if (menuOpen && !destroyed) {
+      want.push(doc);
+      const owner = dock.ownerDocument;
+      if (owner && owner !== doc) want.push(owner);
+    }
+    for (const d of menuDocs) {
+      if (!want.includes(d)) {
+        d.removeEventListener("pointerdown", onMenuOutsidePointer, true);
+      }
+    }
+    for (const d of want) {
+      if (!menuDocs.includes(d)) {
+        d.addEventListener("pointerdown", onMenuOutsidePointer, true);
+      }
+    }
+    menuDocs = want;
+  }
+
+  function cancelTargetSearch() {
+    if (menuSearchTimer !== null) win.clearTimeout(menuSearchTimer);
+    menuSearchTimer = null;
+    if (menuSearchAbort) {
+      try {
+        menuSearchAbort.abort();
+      } catch {
+        // ignore
+      }
+    }
+    menuSearchAbort = null;
+    menuSearchSeq += 1;
+  }
+
+  /**
+   * Open the target menu and list targets afresh (listTargets is called on
+   * every open). Resolves with the listed targets; rejects when listTargets
+   * fails (the menu then shows its error row and keeps New).
+   */
+  async function openTargets() {
+    if (!hasTargetMenu || destroyed) return [];
+    const wasOpen = menuOpen;
+    menuOpen = true;
+    if (!wasOpen) {
+      menuQuery = "";
+      menuFilter.value = "";
+      menuActive = -1;
+      cancelTargetSearch();
+      menuSearch = { status: "idle", query: "", results: [] };
+      menuList.scrollTop = 0;
+    }
+    menuLoad = "loading";
+    targetMenu.hidden = false;
+    btnChevron.setAttribute("aria-expanded", "true");
+    syncMenuDocListeners();
+    renderTargetMenu();
+    if (!wasOpen) {
+      try {
+        menuFilter.focus({ preventScroll: true });
+      } catch {
+        menuFilter.focus();
+      }
+    }
+    render();
+    const seq = ++menuListSeq;
+    let listed;
+    try {
+      listed = normalizeAnnotateTargets(await options.listTargets());
+    } catch (err) {
+      if (seq === menuListSeq && !destroyed) {
+        menuLoad = "error";
+        menuActive = -1;
+        renderTargetMenu();
+        render();
+      }
+      throw err;
+    }
+    if (seq === menuListSeq && !destroyed) {
+      listedTargets = [
+        ...listed.filter((t) => t.kind === "new"),
+        ...listed.filter((t) => t.kind !== "new"),
+      ];
+      menuLoad = "ready";
+      if (menuOpen) renderTargetMenu();
+      render();
+    }
+    return listed;
+  }
+
+  function closeTargetMenu({ refocus = false } = {}) {
+    if (!targetMenu || !menuOpen) return;
+    menuOpen = false;
+    menuListSeq += 1;
+    cancelTargetSearch();
+    menuSearch = { status: "idle", query: "", results: [] };
+    if (menuLoad === "loading") menuLoad = "ready";
+    const focused = shadow.activeElement || dock.ownerDocument?.activeElement;
+    targetMenu.hidden = true;
+    btnChevron.setAttribute("aria-expanded", "false");
+    syncMenuDocListeners();
+    if (refocus) {
+      try {
+        btnChevron.focus({ preventScroll: true });
+      } catch {
+        btnChevron.focus();
+      }
+    } else if (focused && targetMenu.contains(focused)) {
+      focused.blur?.();
+    }
+    if (!destroyed) render();
+  }
+
+  function onMenuFilterInput() {
+    menuQuery = menuFilter.value;
+    menuActive = -1;
+    cancelTargetSearch();
+    const query = menuQuery.trim();
+    if (
+      hasTargetSearch &&
+      menuLoad === "ready" &&
+      query.length >= TARGET_SEARCH_MIN_CHARS
+    ) {
+      const seq = menuSearchSeq;
+      menuSearch = { status: "pending", query, results: [] };
+      menuSearchTimer = win.setTimeout(() => {
+        menuSearchTimer = null;
+        if (seq !== menuSearchSeq || !menuOpen) return;
+        const controller =
+          typeof win.AbortController === "function"
+            ? new win.AbortController()
+            : new AbortController();
+        menuSearchAbort = controller;
+        menuSearch = { status: "searching", query, results: [] };
+        renderTargetMenu();
+        let request;
+        try {
+          request = Promise.resolve(
+            options.searchTargets(query, { signal: controller.signal }),
+          );
+        } catch (err) {
+          request = Promise.reject(err);
+        }
+        request.then(
+          (results) => {
+            if (seq !== menuSearchSeq || !menuOpen) return;
+            menuSearchAbort = null;
+            menuSearch = {
+              status: "done",
+              query,
+              results: normalizeAnnotateTargets(results),
+            };
+            renderTargetMenu();
+          },
+          () => {
+            if (seq !== menuSearchSeq || !menuOpen) return;
+            menuSearchAbort = null;
+            menuSearch = { status: "error", query, results: [] };
+            renderTargetMenu();
+          },
+        );
+      }, TARGET_SEARCH_DEBOUNCE_MS);
+    } else {
+      menuSearch = { status: "idle", query: "", results: [] };
+    }
+    renderTargetMenu();
+  }
+
+  function onMenuKeydown(event) {
+    if (!menuOpen || event.isComposing) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (menuRows.length === 0) return;
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      menuActive =
+        menuActive < 0
+          ? step > 0
+            ? 0
+            : menuRows.length - 1
+          : (menuActive + step + menuRows.length) % menuRows.length;
+      syncActiveRow();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const target = menuRows[menuActive];
+      if (target) pickTargetRow(target);
+    }
+  }
+
+  function pickTargetRow(target) {
+    if (!menuOpen || sending) return;
+    closeTargetMenu();
+    const run = target.fallback
+      ? submitFix()
+      : submitFix({ target: { ...target } });
+    // The toast reports a failure; the marks stay for another try.
+    run.catch(() => {});
+  }
+
+  /**
+   * Send to a target the menu listed (by id), as picking its row does. A
+   * popped-out toolbar calls this to mirror the menu.
+   */
+  function submitTo(targetId) {
+    if (!hasTargetMenu) return Promise.resolve(null);
+    const id = String(targetId ?? "");
+    const pool = [...(listedTargets || []), ...menuSearch.results];
+    const target = pool.find((t) => t.id === id);
+    if (!target) {
+      return Promise.reject(new Error(`No target with id "${id}"`));
+    }
+    if (menuOpen) closeTargetMenu();
+    return submitFix({ target: { ...target } });
+  }
+
+  async function submitFix(submitMeta) {
     if (sending || items.length === 0) return null;
     if (!popover.hidden) saveActiveNote();
 
@@ -3371,6 +4207,7 @@ export function mountAnnotator(options = {}) {
         onSubmit: options.onSubmit,
         transport: options.transport,
         document: doc,
+        ...(submitMeta ? { submitMeta } : {}),
       });
       sending = false;
       clearItems();
@@ -3399,6 +4236,7 @@ export function mountAnnotator(options = {}) {
       toast,
       popover,
       launcher,
+      ...(targetMenu ? [targetMenu] : []),
       ...Array.from(markersLayer.children),
     ];
     for (const el of nodes) {
@@ -3441,6 +4279,7 @@ export function mountAnnotator(options = {}) {
     ) {
       liveOverlaysByStorageKey.delete(storageKey);
     }
+    if (menuOpen) closeTargetMenu();
     dockBackFromPip();
     syncListeners();
     controlBridge?.destroy();
@@ -3497,7 +4336,14 @@ export function mountAnnotator(options = {}) {
     openRun,
     clearItems,
     getPacket,
-    submitFix,
+    submitFix: () => submitFix(),
+    ...(hasTargetMenu
+      ? {
+          openTargets,
+          closeTargets: () => closeTargetMenu(),
+          submitTo,
+        }
+      : {}),
     copyPacket,
     getUiBounds,
     getControlRect,

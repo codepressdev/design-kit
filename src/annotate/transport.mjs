@@ -157,7 +157,12 @@ export async function dispatchRedlinePacket(rawPacket, options = {}) {
 
   // 1. Custom callback
   if (typeof options.onSubmit === "function") {
-    const res = (await options.onSubmit(packet)) || {};
+    // A picked target rides as a second argument; the plain Send to Fix keeps
+    // the one-argument call hosts already rely on.
+    const res =
+      (await (options.submitMeta
+        ? options.onSubmit(packet, options.submitMeta)
+        : options.onSubmit(packet))) || {};
     return {
       ok: true,
       mode: "callback",
