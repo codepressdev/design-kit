@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.1
+
+### Patch Changes
+
+- cf152cf: JSX and TSX pages now render in the canvas's MCP App, the inline canvas apps such as Claude's desktop app show in the conversation, where they used to fail. `design-kit canvas build` and the App compile each JSX page in Node and put its code in the page as a script, so the page runs under a Content-Security-Policy that does not allow eval. A syntax error and an unsupported import still show their cards there. The JSX compiler ships prebuilt in the package, so it still has no runtime dependencies. The live `design-kit canvas` is unchanged.
+
 ## 0.26.0
 
 ### Minor Changes
