@@ -2731,11 +2731,13 @@ async function openTargetMenuPage({
       window.__listCalls = 0;
       window.__listImpl = async () => window.__feed;
       window.__submitImpl = async () => ({ message: "Sent" });
+      window.__states = [];
       window.__ctrl = window.__designKitAnnotate.mountAnnotator({
         initialMode: "annotate",
         initialTool: "pin",
         storageKey: false,
         snapshotTimeoutMs: 0,
+        onStateChange: (state) => window.__states.push(state),
         onSubmit: (...args) => {
           window.__sent.push(args);
           return window.__submitImpl(...args);
@@ -3312,6 +3314,47 @@ test("Target menu: Enter twice fast sends once; controller openTargets and submi
       page.evaluate(() => window.__ctrl.submitTo("nope")),
       /No target with id/,
     );
+  } finally {
+    await context.close();
+  }
+});
+
+test("Target menu: a refused pick publishes its error last, so a popped-out toolbar can say why (#28970)", async () => {
+  const { context, page } = await openTargetMenuPage();
+  try {
+    const refusal =
+      "Settings redesign has an unsent message. Send or clear it, then Send to Fix again. Your marks are still here.";
+    await page.evaluate((message) => {
+      window.__submitImpl = async () => {
+        throw new Error(message);
+      };
+    }, refusal);
+    await page.evaluate(() => window.__ctrl.openTargets());
+    await page.evaluate(() => {
+      window.__states.length = 0;
+    });
+    await assert.rejects(
+      page.evaluate(() => window.__ctrl.submitTo("p2")),
+      /unsent message/,
+    );
+    const published = await page.evaluate(() =>
+      window.__states.map((state) => ({
+        sending: state.sending,
+        toastKind: state.toastKind,
+        toastText: state.toastText,
+      })),
+    );
+    // The send's own toast goes out with it, and the refusal is the last word.
+    assert.ok(
+      published.some((state) => state.sending && state.toastKind === "pending"),
+      JSON.stringify(published),
+    );
+    assert.deepEqual(published.at(-1), {
+      sending: false,
+      toastKind: "error",
+      toastText: refusal,
+    });
+    assert.equal(await page.evaluate(() => window.__ctrl.getItems().length), 1);
   } finally {
     await context.close();
   }

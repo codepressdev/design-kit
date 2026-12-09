@@ -4188,8 +4188,10 @@ export function mountAnnotator(options = {}) {
     if (!popover.hidden) saveActiveNote();
 
     sending = true;
-    render();
+    // The toast is set before render(), which publishes the state a
+    // popped-out toolbar draws from, so it sees this send's toast.
     showToast("pending", "Sending…");
+    render();
 
     // A mark made just before Send still gets its snapshot in the packet.
     // A mark made while waiting adds its own enrichment; wait for it too.
@@ -4221,8 +4223,8 @@ export function mountAnnotator(options = {}) {
       return res;
     } catch (err) {
       sending = false;
-      render();
       showToast("error", err?.message || "Send to Fix failed");
+      render();
       throw err;
     }
   }
