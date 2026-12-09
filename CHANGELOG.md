@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.24.0
+
+### Minor Changes
+
+- 568c45a: `design-kit canvas` shows Claude-style React artifacts, Mermaid diagrams and framed URLs. A `.jsx` or `.tsx` file with a default-exported component renders offline in its sandboxed frame, with React, react-dom, lucide-react, recharts and Tailwind classes bundled in the package; an import of anything else is an "Unsupported import" card naming it, and a syntax error is a card with its line. A `.mmd` file is drawn with the bundled Mermaid. A URL page is framed when its site allows framing, and is otherwise a link card with Open in browser; a claude.ai artifact link says to save or paste the artifact's code instead. **+ Add → Paste code** saves pasted HTML, JSX or Mermaid as a new file in the folder. `design-kit canvas build` puts each runtime in the exported file once. The runtimes load only in the pages that use them, from the local server, never from a CDN.
+
 ## 0.23.0
 
 ### Minor Changes
