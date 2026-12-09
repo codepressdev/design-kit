@@ -1,0 +1,533 @@
+/**
+ * The local canvas server (`design-kit canvas`): Node built-ins only.
+ *
+ * - Listens on 127.0.0.1 alone, at `port` or the next free one, and answers
+ *   only requests addressed to it by that name (`Host`), so a page on another
+ *   site cannot reach it through a rebound DNS name.
+ * - Serves the viewer, the canvas's state (`/_canvas/state`, and each change
+ *   over server-sent events at `/_canvas/events`), each page's document
+ *   (`/_canvas/doc`), and the roots' files under `/f/<token>/<root>/<path>`,
+ *   where the token is random per run. Nothing outside a root is served: a
+ *   `..`, a malformed path or a symlink out of the root is a 404.
+ * - Every document it serves for a page carries `Content-Security-Policy:
+ *   sandbox allow-scripts`, so a page opened on its own still runs with an
+ *   opaque origin, as it does in its frame on the canvas.
+ * - Writes (a page's move into `canvas.json`, a dropped file, a pasted URL)
+ *   take a JSON or file body and the per-run write token, which only the
+ *   viewer's own page carries.
+ * - Watches the roots (`fs.watch`) and, after a short quiet spell, reads them
+ *   again and tells the viewer what changed.
+ */
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  createReadStream,
+  existsSync,
+  openSync,
+  realpathSync,
+  statSync,
+  watch,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import nodePath from "node:path";
+import { pipeline } from "node:stream";
+
+import { LAYOUT_FILE, httpUrl, pageKind, urlFileText } from "./discover.mjs";
+import { mimeType, pageDocument } from "./documents.mjs";
+import { CanvasModel } from "./model.mjs";
+import { isInside, keyToUrlPath, resolveUnder } from "./paths.mjs";
+import { viewerAssets, viewerHtml } from "./viewer-shell.mjs";
+
+export const DEFAULT_PORT = 4747;
+/** How many ports after the asked one are tried. */
+export const PORT_ATTEMPTS = 20;
+/** The quiet spell after a file event before the roots are read again. */
+export const WATCH_DEBOUNCE_MS = 150;
+/** The biggest file a drop may add. */
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_JSON_BYTES = 64 * 1024;
+
+/** Where a page's frame points the people who want the real thing. */
+export const SHARE_URL = "https://codepress.dev";
+
+const SANDBOX_CSP = "sandbox allow-scripts";
+
+/**
+ * Listens on `host` at `port`, or the next free port up to `attempts`
+ * tries; resolves the port it got. `port` 0 takes any free port.
+ */
+export function listen(
+  server,
+  { port, host = "127.0.0.1", attempts = PORT_ATTEMPTS },
+) {
+  return new Promise((resolve, reject) => {
+    let tried = 0;
+    const attempt = (at) => {
+      const onError = (error) => {
+        server.off("listening", onListening);
+        tried += 1;
+        if (error?.code === "EADDRINUSE" && at !== 0 && tried < attempts)
+          attempt(at + 1);
+        else reject(error);
+      };
+      const onListening = () => {
+        server.off("error", onError);
+        resolve(server.address().port);
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(at, host);
+    };
+    attempt(port);
+  });
+}
+
+/** A file name a drop may add: its base name, without characters no OS
+ *  allows in one, of a page type; or null. */
+export function uploadName(raw) {
+  if (typeof raw !== "string") return null;
+  const base = raw.split(/[\\/]/).pop() ?? "";
+  // eslint-disable-next-line no-control-regex
+  const clean = base
+    .replace(/[<>:"|?*\u0000-\u001f]/g, "-")
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+  if (!clean || clean.length > 200 || !pageKind(clean)) return null;
+  return clean;
+}
+
+/** `dir/name`, or `dir/name (2).ext` and so on when it is taken. */
+export function freeName(dir, name) {
+  const ext = nodePath.extname(name);
+  const stem = name.slice(0, name.length - ext.length);
+  for (let n = 1; n < 1000; n += 1) {
+    const candidate = nodePath.join(
+      dir,
+      n === 1 ? name : `${stem} (${n})${ext}`,
+    );
+    if (!existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/** A `.url` file's name for `url`: its host and path, as a file name. */
+export function linkFileName(url) {
+  const parsed = new URL(url);
+  const words = `${parsed.hostname}${parsed.pathname}`
+    .replace(/\/+$/, "")
+    .replace(/[^\w.-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  return `${words || "link"}.url`;
+}
+
+function readBody(request, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    request.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(Object.assign(new Error("too large"), { status: 413 }));
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => resolve(Buffer.concat(chunks)));
+    request.on("error", reject);
+  });
+}
+
+/**
+ * Starts the canvas server. Resolves `{ url, port, host, model, close }`.
+ *
+ * @param {{ roots: object[], urls?: string[], layoutFile: string,
+ *   title?: string, port?: number, host?: string, viewerDir?: string,
+ *   cwd?: string, debounceMs?: number, log?: (line: string) => void,
+ *   onShareUrl?: string }} options
+ */
+export async function startCanvasServer({
+  roots,
+  urls = [],
+  layoutFile,
+  title,
+  port = DEFAULT_PORT,
+  host = "127.0.0.1",
+  viewerDir,
+  cwd = process.cwd(),
+  debounceMs = WATCH_DEBOUNCE_MS,
+  log = () => {},
+}) {
+  const assets = await viewerAssets(viewerDir);
+  const model = new CanvasModel({ roots, urls, layoutFile, title, cwd });
+  model.scan();
+  const fileToken = randomBytes(12).toString("hex");
+  const writeToken = randomBytes(24).toString("hex");
+  const uploadDir = roots.find((root) => root.type === "dir")?.path ?? null;
+  const clients = new Set();
+  let boundPort = 0;
+
+  const allowedHosts = () =>
+    new Set([`127.0.0.1:${boundPort}`, `localhost:${boundPort}`]);
+
+  const broadcast = () => {
+    const data = `event: state\ndata: ${JSON.stringify(model.state())}\n\n`;
+    for (const client of clients) client.write(data);
+  };
+
+  const rescan = () => {
+    try {
+      if (model.scan()) broadcast();
+    } catch (error) {
+      log(`could not read the canvas again: ${error?.message ?? error}`);
+    }
+  };
+
+  let timer = null;
+  const schedule = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      rescan();
+    }, debounceMs);
+  };
+
+  // Watching: each folder root recursively, each file root's folder, and the
+  // layout file's folder. A folder fs.watch cannot watch is read every
+  // second instead.
+  const watchers = [];
+  const watched = new Set();
+  let polling = null;
+  const watchDir = (dir, recursive, filter) => {
+    const id = `${dir}|${recursive}`;
+    if (watched.has(id)) return;
+    watched.add(id);
+    try {
+      const watcher = watch(dir, { recursive }, (_event, name) => {
+        if (filter && name && !filter(String(name))) return;
+        schedule();
+      });
+      watcher.on("error", () => startPolling());
+      watchers.push(watcher);
+    } catch {
+      startPolling();
+    }
+  };
+  const startPolling = () => {
+    if (polling) return;
+    polling = setInterval(rescan, 1_000);
+    polling.unref?.();
+  };
+  for (const root of roots) {
+    if (root.type === "dir") watchDir(root.path, true);
+    else {
+      const base = nodePath.basename(root.path);
+      watchDir(nodePath.dirname(root.path), false, (name) => name === base);
+    }
+  }
+  if (
+    !roots.some(
+      (root) => root.type === "dir" && isInside(root.path, layoutFile),
+    )
+  )
+    watchDir(
+      nodePath.dirname(layoutFile),
+      false,
+      (name) => name === LAYOUT_FILE,
+    );
+
+  const send = (response, status, body, headers = {}) => {
+    response.writeHead(status, {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...headers,
+    });
+    response.end(body);
+  };
+  const json = (response, status, value) =>
+    send(response, status, JSON.stringify(value), {
+      "Content-Type": "application/json; charset=utf-8",
+    });
+  const notFound = (response) =>
+    send(response, 404, "Not found", {
+      "Content-Type": "text/plain; charset=utf-8",
+    });
+
+  /** The URL path a page's root is served at. */
+  const rootHref = (index) => `/f/${fileToken}/${index}/`;
+
+  const pageDocFor = (page) => {
+    const root = roots[page.root];
+    const prefix = rootHref(page.root);
+    if (root.type === "file")
+      return pageDocument(page, {
+        baseHref: prefix,
+        fileHref: prefix + encodeURIComponent(nodePath.basename(root.path)),
+      });
+    const cut = page.rel.lastIndexOf("/");
+    const dirRel = cut === -1 ? "" : page.rel.slice(0, cut);
+    return pageDocument(page, {
+      baseHref: prefix + (dirRel ? `${keyToUrlPath(dirRel)}/` : ""),
+      fileHref: prefix + keyToUrlPath(page.rel),
+    });
+  };
+
+  /** The real file a `/f/<token>/<root>/<path>` names, or null. */
+  const servedFile = (rest) => {
+    const slash = rest.indexOf("/");
+    if (slash < 1) return null;
+    const index = Number(rest.slice(0, slash));
+    const root = Number.isInteger(index) ? roots[index] : undefined;
+    if (!root) return null;
+    const urlPath = rest.slice(slash + 1);
+    let target;
+    if (root.type === "file") {
+      // A file root serves that one file, by its name.
+      if (decodeURIComponentSafe(urlPath) !== nodePath.basename(root.path))
+        return null;
+      target = root.path;
+    } else {
+      target = resolveUnder(root.path, urlPath);
+      if (!target) return null;
+    }
+    try {
+      const real = realpathSync(target);
+      const inside =
+        root.type === "file" ? real === root.real : isInside(root.real, real);
+      if (!inside) return null;
+      const stat = statSync(real);
+      return stat.isFile() ? { real, stat } : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const handle = async (request, response) => {
+    if (!allowedHosts().has(String(request.headers.host ?? "").toLowerCase()))
+      return send(response, 421, "Wrong host", {
+        "Content-Type": "text/plain; charset=utf-8",
+      });
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    const path = url.pathname;
+    const method = request.method ?? "GET";
+
+    if (method === "GET" || method === "HEAD") {
+      if (path === "/" || path === "/index.html") {
+        const state = model.state();
+        return send(
+          response,
+          200,
+          viewerHtml({
+            title: state.title,
+            config: {
+              mode: "live",
+              writeToken,
+              shareUrl: SHARE_URL,
+              canAdd: uploadDir !== null,
+            },
+          }),
+          {
+            "Content-Type": "text/html; charset=utf-8",
+            "Referrer-Policy": "no-referrer",
+            // The viewer's own page: never framed by another site.
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": "frame-ancestors 'none'",
+          },
+        );
+      }
+      if (path === "/_canvas/viewer.js")
+        return send(response, 200, assets.js, {
+          "Content-Type": "text/javascript; charset=utf-8",
+        });
+      if (path === "/_canvas/viewer.css")
+        return send(response, 200, assets.css, {
+          "Content-Type": "text/css; charset=utf-8",
+        });
+      if (path === "/_canvas/state") return json(response, 200, model.state());
+      if (path === "/_canvas/events") {
+        response.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-store",
+          Connection: "keep-alive",
+          "X-Content-Type-Options": "nosniff",
+        });
+        response.write(
+          `retry: 1000\nevent: state\ndata: ${JSON.stringify(model.state())}\n\n`,
+        );
+        clients.add(response);
+        request.on("close", () => clients.delete(response));
+        return undefined;
+      }
+      if (path === "/_canvas/doc") {
+        const page = model.page(url.searchParams.get("key") ?? "");
+        if (!page || page.kind === "link") return notFound(response);
+        let doc;
+        try {
+          doc = pageDocFor(page);
+        } catch {
+          return notFound(response);
+        }
+        return send(response, 200, doc, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": SANDBOX_CSP,
+          "Referrer-Policy": "no-referrer",
+        });
+      }
+      const prefix = `/f/${fileToken}/`;
+      if (path.startsWith(prefix)) {
+        const found = servedFile(path.slice(prefix.length));
+        if (!found) return notFound(response);
+        // Opened before answering: a file removed meanwhile, without
+        // permission or held by another process on Windows is a 404.
+        let fd;
+        try {
+          fd = openSync(found.real, "r");
+        } catch {
+          return notFound(response);
+        }
+        response.writeHead(200, {
+          "Content-Type": mimeType(found.real),
+          "Content-Length": found.stat.size,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          // Pages run with an opaque origin; they may read their own folder
+          // (a module script, a fetch), which only they know the path of.
+          "Access-Control-Allow-Origin": "*",
+          "Content-Security-Policy": SANDBOX_CSP,
+          "Referrer-Policy": "no-referrer",
+        });
+        if (method === "HEAD") {
+          closeSync(fd);
+          return response.end();
+        }
+        // A read that fails ends this response, not the server; a client
+        // that goes away closes the file.
+        pipeline(createReadStream(null, { fd }), response, () => {});
+        return undefined;
+      }
+      return notFound(response);
+    }
+
+    if (method === "POST") {
+      // Only the viewer's own page knows the token; a header also keeps
+      // a plain cross-site form from ever reaching here.
+      if (request.headers["x-canvas-token"] !== writeToken)
+        return send(response, 403, "Forbidden");
+      try {
+        if (path === "/_canvas/move") {
+          const body = JSON.parse(
+            (await readBody(request, MAX_JSON_BYTES)).toString("utf8"),
+          );
+          const point = (value) =>
+            value && Number.isFinite(value.x) && Number.isFinite(value.y);
+          if (typeof body?.key !== "string" || !point(body.placement))
+            return json(response, 400, { error: "bad move" });
+          const carried = Array.isArray(body.carried)
+            ? body.carried.filter(
+                (each) => typeof each?.id === "string" && point(each.placement),
+              )
+            : [];
+          const result = model.move(body.key, body.placement, carried);
+          broadcast();
+          return json(response, 200, result);
+        }
+        if (path === "/_canvas/upload") {
+          if (!uploadDir)
+            return json(response, 409, {
+              error: "This canvas has no folder to add files to.",
+            });
+          const name = uploadName(url.searchParams.get("name"));
+          if (!name)
+            return json(response, 400, {
+              error:
+                "Only .html, .svg, image, .md and .url files can be added.",
+            });
+          const bytes = await readBody(request, MAX_UPLOAD_BYTES);
+          const target = freeName(uploadDir, name);
+          if (!target)
+            return json(response, 409, { error: "That name is taken." });
+          writeFileSync(target, bytes, { flag: "wx" });
+          log(`added ${nodePath.basename(target)}`);
+          rescan();
+          return json(response, 200, { name: nodePath.basename(target) });
+        }
+        if (path === "/_canvas/link") {
+          if (!uploadDir)
+            return json(response, 409, {
+              error: "This canvas has no folder to add links to.",
+            });
+          const body = JSON.parse(
+            (await readBody(request, MAX_JSON_BYTES)).toString("utf8"),
+          );
+          const link = httpUrl(body?.url);
+          if (!link)
+            return json(response, 400, {
+              error: "Paste an http or https URL.",
+            });
+          const target = freeName(uploadDir, linkFileName(link));
+          if (!target)
+            return json(response, 409, { error: "That name is taken." });
+          writeFileSync(target, urlFileText(link), { flag: "wx" });
+          log(`added ${nodePath.basename(target)}`);
+          rescan();
+          return json(response, 200, { name: nodePath.basename(target) });
+        }
+      } catch (error) {
+        if (error?.status === 413)
+          return json(response, 413, { error: "That file is too large." });
+        if (error instanceof SyntaxError)
+          return json(response, 400, { error: "bad request" });
+        return json(response, 500, { error: String(error?.message ?? error) });
+      }
+      return notFound(response);
+    }
+    return send(response, 405, "Method not allowed", {
+      Allow: "GET, HEAD, POST",
+    });
+  };
+
+  const server = createServer((request, response) => {
+    handle(request, response).catch((error) => {
+      if (!response.headersSent)
+        send(response, 500, String(error?.message ?? error));
+      else response.destroy();
+    });
+  });
+  const heartbeat = setInterval(() => {
+    for (const client of clients) client.write(": keep-alive\n\n");
+  }, 25_000);
+  heartbeat.unref?.();
+
+  boundPort = await listen(server, { port, host });
+  const close = () =>
+    new Promise((resolve) => {
+      if (timer) clearTimeout(timer);
+      clearInterval(heartbeat);
+      if (polling) clearInterval(polling);
+      for (const watcher of watchers) watcher.close();
+      for (const client of clients) client.end();
+      clients.clear();
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+  return {
+    url: `http://127.0.0.1:${boundPort}`,
+    port: boundPort,
+    host,
+    model,
+    server,
+    fileToken,
+    writeToken,
+    rescan,
+    close,
+  };
+}
+
+function decodeURIComponentSafe(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return null;
+  }
+}

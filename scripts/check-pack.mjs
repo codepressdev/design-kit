@@ -3,7 +3,8 @@
  * Checks what `npm publish` would ship: the CLI, the kit tool, the schema,
  * the README and the plan canvas (its source, and `dist/canvas`, which
  * `pnpm run build:canvas` must have written first), and none of the tests or
- * fixtures. It packs the package for
+ * fixtures, and the local canvas (its server and the prebuilt viewer
+ * bundle, `dist/canvas/viewer.js`), within a size budget. It packs the package for
  * real and reads the packed package.json, which must keep the `design-kit`
  * bin, and it fails when `npm publish --dry-run` auto-corrects package.json
  * (publish rewrites what it corrects in the manifest it sends to the
@@ -24,6 +25,10 @@ const npm = process.env.NPM_SPEC
   : ["npm", []];
 const run = (args) =>
   spawnSync(npm[0], [...npm[1], ...args], { cwd: root, encoding: "utf8" });
+
+/** The most the unpacked package may weigh: the canvas viewer is prebuilt
+ *  into it, and a kit-only user still installs it. */
+export const MAX_UNPACKED_BYTES = 6 * 1024 * 1024;
 
 const problems = [];
 const out = mkdtempSync(
@@ -70,6 +75,18 @@ try {
     "dist/canvas/react.mjs",
     "dist/canvas/react.d.ts",
     "dist/canvas/canvas.css",
+    "dist/canvas/viewer.js",
+    "dist/canvas/viewer.css",
+    "src/canvas/cli.mjs",
+    "src/canvas/server.mjs",
+    "src/canvas/build.mjs",
+    "src/canvas/discover.mjs",
+    "src/canvas/documents.mjs",
+    "src/canvas/layout.mjs",
+    "src/canvas/markdown.mjs",
+    "src/canvas/model.mjs",
+    "src/canvas/paths.mjs",
+    "src/canvas/viewer-shell.mjs",
     "schema/design-kit.config.schema.json",
     "skills/design-kit-setup/SKILL.md",
     "skills/storybook-setup/SKILL.md",
@@ -79,6 +96,10 @@ try {
   ];
   const missing = required.filter((file) => !files.includes(file));
   if (missing.length) problems.push(`missing: ${missing.join(", ")}`);
+  if (pack.unpackedSize > MAX_UNPACKED_BYTES)
+    problems.push(
+      `the package unpacks to ${pack.unpackedSize} bytes, over the ${MAX_UNPACKED_BYTES}-byte budget`,
+    );
   const unexpected = files.filter((file) => /^(test|scripts)\//.test(file));
   if (unexpected.length)
     problems.push(`should not ship: ${unexpected.join(", ")}`);
@@ -125,7 +146,7 @@ try {
     );
 
   console.log(
-    `${pack.name}@${pack.version} (npm ${npmVersion}): ${files.length} files, ${pack.size} bytes packed, bin.design-kit ${bin ?? "missing"}`,
+    `${pack.name}@${pack.version} (npm ${npmVersion}): ${files.length} files, ${pack.size} bytes packed, ${pack.unpackedSize} unpacked (budget ${MAX_UNPACKED_BYTES}), bin.design-kit ${bin ?? "missing"}`,
   );
   for (const file of files) console.log(`  ${file}`);
 } finally {

@@ -56,6 +56,13 @@ const USAGE = `usage: design-kit <command> [options]
                     and optionally spawns a local coding agent
       [--agent claude|codex|agy|<cmd>] [--agent-arg <arg>]
       [--port <n>] [--root <dir>] [--endpoint <url>] [--no-open]
+  canvas [paths|urls…]
+                    serve a live canvas of a folder's pages (.html, .svg,
+                    images, .md, .url) on 127.0.0.1:4747, saving where you
+                    drag each page in canvas.json (\`design-kit canvas --help\`)
+      [--port <n>] [--open] [--title <text>]
+  canvas build [paths|urls…] --out <file.html>
+                    write the canvas as one HTML file that opens offline
   kit <info|find|show|compose> ...
                     look up and compose from a kit (\`design-kit kit --help\`)
       [--kit <dir>]   default: DESIGN_KIT_DIR, the config's "out", ./design-kit
@@ -191,6 +198,15 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     if (!command) {
       console.log(USAGE);
       return 2;
+    }
+    if (command === "canvas") {
+      if (argv.some((arg) => arg === "--help" || arg === "-h")) {
+        const { CANVAS_USAGE } = await import("./canvas/cli.mjs");
+        console.log(CANVAS_USAGE);
+        return 0;
+      }
+      const { canvasCommand } = await import("./canvas/cli.mjs");
+      return await canvasCommand(argv.slice(1));
     }
     // `kit --help` is the kit tool's own usage; anywhere else, this one.
     if (

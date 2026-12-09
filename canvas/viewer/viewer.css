@@ -1,0 +1,745 @@
+/*
+ * The local canvas viewer (`design-kit canvas`). Its colours are CodePress's
+ * own tokens, light and dark by the system's setting, and the plan canvas is
+ * themed from them through its `--cpc-*` variables exactly as CodePress's
+ * `planCanvasTheme.css` maps the app's tokens.
+ */
+
+:root {
+  --cpv-background: oklch(1 0 0);
+  --cpv-foreground: oklch(0.129 0.042 264.695);
+  --cpv-card: oklch(1 0 0);
+  --cpv-popover: oklch(1 0 0);
+  --cpv-primary: oklch(0.208 0.042 265.755);
+  --cpv-primary-foreground: oklch(0.984 0.003 247.858);
+  --cpv-muted: oklch(0.968 0.007 247.896);
+  --cpv-muted-foreground: oklch(0.554 0.046 257.417);
+  --cpv-accent: oklch(0.968 0.007 247.896);
+  --cpv-destructive: oklch(0.577 0.245 27.325);
+  --cpv-warning: oklch(0.666 0.179 58.318);
+  --cpv-border: oklch(0.929 0.013 255.508);
+  --cpv-ring: oklch(0.704 0.04 256.788);
+  --cpv-radius: 0.625rem;
+  --cpv-shadow: 0 8px 24px rgb(0 0 0 / 0.12);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --cpv-background: oklch(0.205 0 0);
+    --cpv-foreground: oklch(0.93 0 0);
+    --cpv-card: oklch(0.245 0 0);
+    --cpv-popover: oklch(0.245 0 0);
+    --cpv-primary: oklch(0.93 0 0);
+    --cpv-primary-foreground: oklch(0.2 0 0);
+    --cpv-muted: oklch(0.27 0 0);
+    --cpv-muted-foreground: oklch(0.68 0 0);
+    --cpv-accent: oklch(0.295 0 0);
+    --cpv-destructive: oklch(0.7 0.16 22);
+    --cpv-warning: oklch(0.82 0.15 80);
+    --cpv-border: oklch(1 0 0 / 10%);
+    --cpv-ring: oklch(0.6 0 0);
+    --cpv-shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+    color-scheme: dark;
+  }
+}
+
+/* The plan canvas, from the tokens above (as planCanvasTheme.css does). */
+.cpc-canvas {
+  --cpc-background: var(--cpv-background);
+  --cpc-foreground: var(--cpv-foreground);
+  --cpc-muted: var(--cpv-muted);
+  --cpc-muted-foreground: var(--cpv-muted-foreground);
+  --cpc-primary: var(--cpv-primary);
+  --cpc-primary-foreground: var(--cpv-primary-foreground);
+  --cpc-accent: var(--cpv-accent);
+  --cpc-border: var(--cpv-border);
+  --cpc-ring: var(--cpv-ring);
+  --cpc-radius-md: calc(var(--cpv-radius) - 2px);
+  --cpc-linked-glow: color-mix(in oklab, var(--cpv-primary) 16%, transparent);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--cpv-background);
+  color: var(--cpv-foreground);
+  font:
+    13px/1.4 ui-sans-serif,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    "Helvetica Neue",
+    Arial,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+#cpv-root {
+  height: 100%;
+}
+
+.cpv-app {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  width: 100%;
+  max-width: 100vw;
+  overflow: hidden;
+}
+
+.cpv-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.cpv-invisible {
+  visibility: hidden;
+}
+
+.cpv-spacer {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.cpv-muted {
+  color: var(--cpv-muted-foreground);
+}
+
+.cpv-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.cpv-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Words for a wide screen and their short form under 640px. */
+.cpv-narrow {
+  display: none;
+}
+
+@media (max-width: 639.98px) {
+  .cpv-wide {
+    display: none;
+  }
+  .cpv-narrow {
+    display: inline;
+  }
+}
+
+/* ── The bar ──────────────────────────────────────────────────────────── */
+
+.cpv-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  flex-shrink: 0;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--cpv-border);
+  background: var(--cpv-card);
+  position: relative;
+  z-index: 30;
+  min-width: 0;
+}
+
+.cpv-mark {
+  flex-shrink: 0;
+}
+
+.cpv-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cpv-status {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--cpv-muted-foreground);
+}
+
+.cpv-status[data-connection="lost"] {
+  color: var(--cpv-warning);
+}
+
+/* The chips: as many as fit on one line; the rest wrap out of sight. */
+.cpv-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  height: 20px;
+  overflow: hidden;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.cpv-chip {
+  border: 1px solid var(--cpv-border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--cpv-muted-foreground);
+  white-space: nowrap;
+}
+
+@media (max-width: 639.98px) {
+  .cpv-chips {
+    display: none;
+  }
+}
+
+/* ── Buttons ──────────────────────────────────────────────────────────── */
+
+.cpv-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--cpv-border);
+  background: var(--cpv-background);
+  color: var(--cpv-foreground);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: none;
+  flex-shrink: 0;
+}
+
+.cpv-button:hover:not(:disabled) {
+  background: var(--cpv-accent);
+}
+
+.cpv-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.cpv-button--primary {
+  border-color: transparent;
+  background: var(--cpv-primary);
+  color: var(--cpv-primary-foreground);
+}
+
+.cpv-button--primary:hover:not(:disabled) {
+  background: color-mix(
+    in oklab,
+    var(--cpv-primary) 88%,
+    var(--cpv-background)
+  );
+}
+
+.cpv-button--small {
+  height: 26px;
+  padding: 0 8px;
+}
+
+.cpv-action,
+.cpv-icon-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--cpv-muted-foreground);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: none;
+  flex-shrink: 0;
+}
+
+.cpv-icon-button {
+  justify-content: center;
+  width: 24px;
+  padding: 0;
+}
+
+.cpv-action--strong {
+  color: var(--cpv-foreground);
+  min-width: 0;
+}
+
+.cpv-action:hover:not(:disabled),
+.cpv-icon-button:hover:not(:disabled) {
+  background: var(--cpv-accent);
+  color: var(--cpv-foreground);
+}
+
+.cpv-action:disabled,
+.cpv-icon-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.cpv-button:focus-visible,
+.cpv-action:focus-visible,
+.cpv-icon-button:focus-visible,
+.cpv-menu-item:focus-visible,
+.cpv-input:focus-visible {
+  outline: 2px solid var(--cpv-ring);
+  outline-offset: 1px;
+}
+
+/* Bigger targets for a finger. */
+@media (pointer: coarse) {
+  .cpv-bar .cpv-button {
+    height: 32px;
+  }
+  .cpv-icon-button {
+    width: 32px;
+    height: 32px;
+  }
+  .cpv-action {
+    height: 32px;
+  }
+}
+
+/* ── Popovers ─────────────────────────────────────────────────────────── */
+
+.cpv-popover {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  min-width: 0;
+}
+
+.cpv-panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  width: max-content;
+  min-width: 220px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 120px);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--cpv-border);
+  border-radius: 8px;
+  background: var(--cpv-popover);
+  color: var(--cpv-foreground);
+  box-shadow: var(--cpv-shadow);
+  font-size: 12px;
+}
+
+.cpv-panel--start {
+  right: auto;
+  left: 0;
+}
+
+.cpv-panel-title {
+  margin: 6px 8px 4px;
+  font-weight: 600;
+}
+
+.cpv-panel p {
+  margin: 4px 8px;
+}
+
+.cpv-plain-list {
+  list-style: none;
+  margin: 0 0 4px;
+  padding: 0 8px;
+}
+
+.cpv-plain-list li {
+  padding: 2px 0;
+}
+
+.cpv-info {
+  width: 320px;
+}
+
+.cpv-skipped {
+  max-height: 240px;
+  overflow: auto;
+}
+
+.cpv-add {
+  width: 300px;
+}
+
+.cpv-add-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 8px;
+}
+
+.cpv-add-row + .cpv-add-row {
+  border-top: 1px solid var(--cpv-border);
+}
+
+.cpv-add-row p {
+  margin: 0;
+}
+
+.cpv-panel .cpv-add-note {
+  display: block;
+  margin: 0;
+}
+
+.cpv-add-field {
+  display: flex;
+  gap: 6px;
+  width: 100%;
+}
+
+.cpv-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--cpv-border);
+  border-radius: 6px;
+  background: var(--cpv-background);
+  color: var(--cpv-foreground);
+  font: inherit;
+  font-size: 12px;
+}
+
+/* The Pages menu. */
+.cpv-menu {
+  width: 300px;
+}
+
+.cpv-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--cpv-foreground);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cpv-menu-item:hover {
+  background: var(--cpv-accent);
+}
+
+.cpv-menu-item .cpv-icon:first-child {
+  color: var(--cpv-muted-foreground);
+}
+
+.cpv-menu-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cpv-separator {
+  height: 1px;
+  margin: 4px -4px;
+  background: var(--cpv-border);
+}
+
+/* ── The toolbar ──────────────────────────────────────────────────────── */
+
+.cpv-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  flex-shrink: 0;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--cpv-border);
+  background: var(--cpv-background);
+  position: relative;
+  z-index: 20;
+  min-width: 0;
+}
+
+.cpv-title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* Under 640px the title would crowd the zoom; the labels name the pages. */
+@media (max-width: 639.98px) {
+  .cpv-title:not(.cpv-title--keep) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+.cpv-pages-label {
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cpv-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--cpv-border);
+  flex-shrink: 0;
+}
+
+.cpv-zoom {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.cpv-zoom-level {
+  width: 40px;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cpv-muted-foreground);
+}
+
+/* ── The canvas and its pages ─────────────────────────────────────────── */
+
+.cpv-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.cpv-label-words {
+  white-space: nowrap;
+}
+
+.cpv-page-wait {
+  overflow: hidden;
+  background: var(--cpv-background);
+  padding: 24px 20px;
+}
+
+.cpv-page-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.cpv-page-error p {
+  margin: 0;
+}
+
+.cpv-link-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 8px;
+  overflow: hidden;
+  padding: 24px;
+  background: var(--cpv-background);
+  color: var(--cpv-foreground);
+}
+
+.cpv-link-card p {
+  margin: 0;
+}
+
+.cpv-link-card-icon {
+  color: var(--cpv-muted-foreground);
+}
+
+.cpv-link-card-icon .cpv-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.cpv-link-card-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.cpv-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 24px;
+  text-align: center;
+  background: var(--cpv-muted);
+}
+
+.cpv-empty p {
+  margin: 0;
+  max-width: 360px;
+}
+
+.cpv-notices {
+  position: absolute;
+  inset: 12px 16px auto;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+/* Notices float over the canvas for a moment. They take no pointer: a page
+   under one can still be pressed and dragged; only a Dismiss button can. */
+.cpv-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--cpv-border);
+  border-radius: 6px;
+  background: var(--cpv-background);
+  color: var(--cpv-foreground);
+  box-shadow: var(--cpv-shadow);
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.cpv-notice button {
+  pointer-events: auto;
+}
+
+.cpv-notice:not(:has(button)) {
+  padding-right: 12px;
+}
+
+.cpv-notice--warning {
+  border-color: color-mix(in oklab, var(--cpv-warning) 55%, var(--cpv-border));
+  background: color-mix(
+    in oklab,
+    var(--cpv-warning) 10%,
+    var(--cpv-background)
+  );
+}
+
+/* Lasting warnings: rows in the page's flow between the toolbar and the
+   canvas, which starts below them. */
+.cpv-banners {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cpv-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px 4px 16px;
+  border-bottom: 1px solid
+    color-mix(in oklab, var(--cpv-warning) 45%, var(--cpv-border));
+  background: color-mix(
+    in oklab,
+    var(--cpv-warning) 10%,
+    var(--cpv-background)
+  );
+  color: var(--cpv-foreground);
+  font-size: 13px;
+}
+
+.cpv-banner > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.cpv-notice--error {
+  color: var(--cpv-destructive);
+}
+
+.cpv-drop {
+  position: absolute;
+  inset: 8px;
+  z-index: 16;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--cpv-ring);
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--cpv-background) 80%, transparent);
+  font-size: 15px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+/* One page alone. */
+.cpv-alone {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  background: var(--cpv-background);
+}
+
+.cpv-alone-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+}
+
+.cpv-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* A narrow label keeps its actions' icons and tooltips, not their words. */
+@container label (width < 260px) {
+  .cpv-label-words {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .cpv-label-action {
+    padding: 0 4px;
+  }
+}

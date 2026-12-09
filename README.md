@@ -869,6 +869,47 @@ servers or builds before calling `capturePages` can call
 (`exitCode` 2) for a page another source already captured into `out`, before
 anything starts.
 
+## A canvas of a folder (`design-kit canvas`)
+
+```bash
+npx @codepress/design-kit canvas ./artifacts
+```
+
+`design-kit canvas [paths|urls…]` lays out every page in a folder (default `.`)
+on a canvas you can pan and zoom, at <http://127.0.0.1:4747> (or the next free
+port, which it prints). Pages are `.html`/`.htm`, `.svg`, `.png`, `.jpg`,
+`.webp`, `.gif`, `.md` (rendered), `.url` files and URLs given on the command
+line (link pages). Other files are listed as skipped in the terminal and in the
+canvas's info popover. A page's key is its path relative to the folder.
+
+- **Live reload.** Editing a file redraws its page in place; deleting it takes
+  it off the canvas. A page keeps its place across edits, and across a delete
+  and re-create.
+- **Saved layout.** Drag a page by its label and its place is saved in
+  `canvas.json` beside the pages:
+  `{ "version": 1, "title"?, "pages": [{ "key", "title"?, "viewport"?: { "width", "height"? }, "placement"?: { "x", "y" } }] }`.
+  Set `title` and a page's `title` or `viewport` there by hand. A
+  `canvas.json` that is not valid is read as no layout, with a warning, and is
+  kept as `canvas.json.bak` when the first move rewrites it; one with a newer
+  `version` is never overwritten.
+- **+ Add.** Drop files on the canvas (or choose them) to copy them into the
+  folder, or paste a URL to add a link page. An agent can write files into the
+  folder; they appear as they are saved.
+- **Pages menu, zoom, Fit, Open and page links.** `?node=<key>` opens the
+  canvas at that page; each page's label copies its link.
+- **One file to send.** `design-kit canvas build [paths] --out canvas.html`
+  writes the canvas as one self-contained HTML file, every page inlined, that
+  opens from `file://` with no server and no network.
+
+Options: `--port <n>` (the first port to try), `--open` (open your browser),
+`--title <text>`.
+
+The server listens on 127.0.0.1 only and serves nothing outside the folders
+you name. Every page runs in a sandboxed frame (`allow-scripts`, no
+same-origin), so a page's script cannot read the canvas's page or storage or
+change files. The viewer is prebuilt into the package (`dist/canvas/viewer.js`),
+so `npx` needs no build step.
+
 ## Canvas (`@codepress/design-kit/canvas`)
 
 The canvas lays HTML pages out side by side on a surface you can pan and zoom,
