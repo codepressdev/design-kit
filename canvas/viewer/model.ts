@@ -44,6 +44,46 @@ export interface ViewerState {
   warnings: string[];
 }
 
+/** Sharing's progress, as the server sends it (`ShareFlow` in
+ *  src/canvas/share.mjs). It never carries a token. */
+export type SharePrevious = { link: string; orgName: string };
+
+export type ShareStatus =
+  | {
+      phase: "idle";
+      note?: string;
+      /** The last good link, still on view after a share that stopped. */
+      previous?: SharePrevious;
+      signedIn?: boolean;
+    }
+  | { phase: "signin"; signInUrl: string; pages: number; signedIn?: boolean }
+  | { phase: "uploading"; pages: number; signedIn?: boolean }
+  | {
+      phase: "done";
+      link: string;
+      org: string;
+      orgName: string;
+      orgCount: number;
+      pages: number;
+      saved?: boolean;
+      signedIn?: boolean;
+      invite?: {
+        phase: "signin" | "sending" | "sent" | "error";
+        message: string;
+        signInUrl?: string;
+      };
+    }
+  | {
+      phase: "error";
+      code: string;
+      message: string;
+      /** Where in CodePress the person fixes it (a link turned off). */
+      actionUrl?: string;
+      /** The last good link, still on view beside what stopped this share. */
+      previous?: SharePrevious;
+      signedIn?: boolean;
+    };
+
 export interface ViewerConfig {
   mode: "live" | "static";
   /** Sent with every write; only the viewer's own page has it. */
@@ -51,6 +91,12 @@ export interface ViewerConfig {
   shareUrl: string;
   /** Whether files and links can be added (a folder is being watched). */
   canAdd: boolean;
+  /**
+   * `false` where Share can do nothing: the canvas inside an agent's chat
+   * (an MCP App), whose sandbox opens no tab. The agent shares it there,
+   * with canvas_share.
+   */
+  canShare?: boolean;
   /** An export's canvas, and each page's document by key. */
   state?: ViewerState;
   docs?: Record<string, string>;

@@ -17,7 +17,14 @@
  * folder this file sits in. Format: the @codepress/design-kit README.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -34,6 +41,50 @@ const SNIPPET_DEPTH = 8;
 export const COMPOSE_MAX_BYTES = 32 * 1024 * 1024;
 
 class KitError extends Error {}
+
+/**
+ * Whether `file` is the CodePress sign-in (`codepress/design-kit.json` in
+ * the user config folder), under any name or link, judged by device and
+ * inode. This file ships alone, so it keeps its own short list of where the
+ * sign-in lives; `design-kit` itself checks every store it knows.
+ */
+function isSignInFile(file) {
+  const id = (path) => {
+    try {
+      const stat = statSync(path);
+      return `${stat.dev}:${stat.ino}`;
+    } catch {
+      return null;
+    }
+  };
+  const target = id(file);
+  if (!target) return false;
+  let home = "";
+  try {
+    home = homedir();
+  } catch {
+    // No home folder: only the configured folders below.
+  }
+  const configs = [
+    process.env.XDG_CONFIG_HOME,
+    process.env.APPDATA,
+    home && join(home, ".config"),
+    home && join(home, "AppData", "Roaming"),
+  ];
+  return configs.some(
+    (dir) => dir && id(join(dir, "codepress", "design-kit.json")) === target,
+  );
+}
+
+/** A file named on the command line, read; never the CodePress sign-in. */
+function readNamedFile(flag, given, file, encoding) {
+  if (!existsSync(file)) throw new KitError(`${flag} ${given}: no such file`);
+  if (isSignInFile(file))
+    throw new KitError(
+      `${flag} ${given}: that is the CodePress sign-in file; it is never put on a page.`,
+    );
+  return readFileSync(file, encoding);
+}
 
 // ── kit loading ─────────────────────────────────────────────────────────────
 
@@ -108,11 +159,24 @@ function snippetPath(kit, row) {
   return join(kit.dir, row.file);
 }
 
+/**
+ * Whether `file` is in the kit, by its path and by its real path: a path out
+ * of it (`../`) or a link in it to a file elsewhere (a secret, the CodePress
+ * sign-in) is never read into a page.
+ */
+function inKit(kit, file) {
+  const root = resolve(kit.dir);
+  if (!resolve(file).startsWith(root + sep)) return false;
+  return realOrSame(file).startsWith(realOrSame(root) + sep);
+}
+
 function readSnippet(kit, row) {
   const file = snippetPath(kit, row);
   if (!existsSync(file)) {
     throw new KitError(`${row.id}: its markup ${file} is missing from the kit`);
   }
+  if (!inKit(kit, file))
+    throw new KitError(`${row.id}: its markup ${row.file} is not in the kit`);
   return readFileSync(file, "utf8");
 }
 
@@ -841,6 +905,14 @@ const ASSET_TYPES = {
   ".svg": "image/svg+xml",
 };
 
+function realOrSame(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
 /**
  * Every relative `url()` in a kit stylesheet that names a file inside the kit
  * (`../fonts/x.woff2`, `../assets/logo.svg`, …) becomes a data URI. One that
@@ -850,6 +922,7 @@ const ASSET_TYPES = {
  */
 export function inlineAssets(kit, css, cssDir = join(kit.dir, "css")) {
   const root = resolve(kit.dir);
+  const rootReal = realOrSame(root);
   return css.replace(
     /url\(\s*(["']?)([^"')]+)\1\s*\)/g,
     (whole, _quote, raw) => {
@@ -859,8 +932,12 @@ export function inlineAssets(kit, css, cssDir = join(kit.dir, "css")) {
       if (ref.startsWith("//") || ref.startsWith("/")) return whole;
       const path = ref.replace(/[?#].*$/, "");
       let file = resolve(cssDir, path);
+      // Inside the kit by its real path too: a link in the kit to a file
+      // outside it (a secret, the CodePress sign-in) is never inlined.
       const inside = (candidate) =>
-        candidate.startsWith(root + sep) && existsSync(candidate);
+        candidate.startsWith(root + sep) &&
+        existsSync(candidate) &&
+        realOrSame(candidate).startsWith(rootReal + sep);
       if (!inside(file) && /^(?:\.\.\/|\.\/)?fonts\//.test(path)) {
         file = join(root, "fonts", basename(path));
       }
@@ -1802,6 +1879,8 @@ export function compose(
       if (!existsSync(file)) {
         throw new KitError(`the kit has no ${name} for ${frame}`);
       }
+      if (!inKit(kit, file))
+        throw new KitError(`${name} for ${frame} is not in the kit`);
       return inlineAssets(kit, readFileSync(file, "utf8"), dirname(file));
     })
     .join("\n");
@@ -3056,16 +3135,17 @@ function figureCommand(options, io) {
   let html;
   if (options.page !== undefined) {
     const file = resolve(options.page);
-    if (!existsSync(file))
-      throw new KitError(`--page ${options.page}: no such file`);
-    const result = pageFigureHtml(readFileSync(file, "utf8"), {
-      href: options.href,
-      caption: options.caption,
-      alt: options.alt,
-      width: options.width,
-      fit: options.fit,
-      height: options.height,
-    });
+    const result = pageFigureHtml(
+      readNamedFile("--page", options.page, file, "utf8"),
+      {
+        href: options.href,
+        caption: options.caption,
+        alt: options.alt,
+        width: options.width,
+        fit: options.fit,
+        height: options.height,
+      },
+    );
     html = result.html;
     if (result.scripts)
       io.err(
@@ -3080,9 +3160,7 @@ function figureCommand(options, io) {
       throw new KitError(
         `--img ${options.img}: use a .png, .jpg or .webp file`,
       );
-    if (!existsSync(file))
-      throw new KitError(`--img ${options.img}: no such file`);
-    const image = readFileSync(file);
+    const image = readNamedFile("--img", options.img, file);
     html = figureHtml({
       image,
       type,
@@ -3198,7 +3276,10 @@ export function run(
         const file = resolve(spec.slice(at + 1));
         if (!existsSync(file))
           throw new KitError(`--slot ${spec}: no such file`);
-        return { name: spec.slice(0, at), content: readFileSync(file, "utf8") };
+        return {
+          name: spec.slice(0, at),
+          content: readNamedFile("--slot", spec, file, "utf8"),
+        };
       });
       const page = compose(kit, {
         frame: options.frame,

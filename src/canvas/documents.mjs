@@ -10,6 +10,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import nodePath from "node:path";
 
+import { isPrivatePath } from "./account.mjs";
 import { escapeHtml, renderMarkdown } from "./markdown.mjs";
 import { isInside } from "./paths.mjs";
 import { runtimeFor } from "./runtime.mjs";
@@ -141,7 +142,7 @@ export function inlineAssets(html, file, rootReal) {
     );
     try {
       const real = realpathSync(candidate);
-      if (!isInside(rootReal, real)) return null;
+      if (!isInside(rootReal, real) || isPrivatePath(real)) return null;
       const stat = statSync(real);
       if (!stat.isFile() || stat.size > MAX_INLINE_BYTES) return null;
       return real;
@@ -226,6 +227,9 @@ export function pageDocument(
   page,
   { baseHref, fileHref, inline = false, rootReal, runtimeSrc } = {},
 ) {
+  // A page that has become the sign-in file since it was found is never read.
+  if (page.file && isPrivatePath(page.file))
+    throw new Error("This file is not a page.");
   switch (page.kind) {
     case "html": {
       let html = readFileSync(page.file, "utf8");

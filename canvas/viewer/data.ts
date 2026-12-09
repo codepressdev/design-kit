@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   EMPTY_STATE,
+  type ShareStatus,
   type ViewerConfig,
   type ViewerPage,
   type ViewerState,
@@ -19,8 +20,10 @@ export function useViewerState(config: ViewerConfig): {
   state: ViewerState;
   connection: Connection;
   loaded: boolean;
+  share: ShareStatus;
 } {
   const [state, setState] = useState<ViewerState>(config.state ?? EMPTY_STATE);
+  const [share, setShare] = useState<ShareStatus>({ phase: "idle" });
   const [loaded, setLoaded] = useState(config.mode === "static");
   const [connection, setConnection] = useState<Connection>(
     config.mode === "static" ? "static" : "connecting",
@@ -39,11 +42,21 @@ export function useViewerState(config: ViewerConfig): {
         // A malformed event: the next one says the whole state again.
       }
     });
+    // Sharing's progress: signing in, uploading, the link.
+    source.addEventListener("share", (event) => {
+      try {
+        setShare(
+          JSON.parse((event as MessageEvent<string>).data) as ShareStatus,
+        );
+      } catch {
+        // The next event says it again.
+      }
+    });
     // EventSource reconnects by itself (the server asks for 1 s).
     source.addEventListener("error", () => setConnection("lost"));
     return () => source.close();
   }, [config.mode]);
-  return { state, connection, loaded };
+  return { state, connection, loaded, share };
 }
 
 export type DocLoad =

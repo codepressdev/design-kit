@@ -1,17 +1,24 @@
 /**
  * The local canvas's bar, above the canvas: its name, what it watches and
  * how many pages it has (the info popover lists the files it skipped), the
- * kinds of page on it, + Add, and Share with your team as the primary
+ * kinds of page on it (those with no room behind "+N", or "N kinds", which
+ * open a list of them), + Add, and Share with your team as the primary
  * button. Under 640px the chips go and the words shorten.
  */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { Connection } from "./data.ts";
 import { AlertIcon, CanvasMark, InfoIcon } from "./icons.tsx";
-import { sourceChips, type ViewerConfig, type ViewerState } from "./model.ts";
+import {
+  sourceChips,
+  type SharePrevious,
+  type ShareStatus,
+  type ViewerConfig,
+  type ViewerState,
+} from "./model.ts";
 import { PASTED_LABEL, pastedFileName, pastedKind } from "./paste.ts";
 import { Popover } from "./popover.tsx";
-import { shareCanvas } from "./share.ts";
+import { cancelShare, inviteToShare, shareCanvas } from "./share.ts";
 
 const plural = (count: number, word: string) =>
   `${count} ${word}${count === 1 ? "" : "s"}`;
@@ -88,7 +95,6 @@ function Chips({ chips }: { chips: Chip[] }) {
     return () => observer.disconnect();
   }, []);
   const rest = chips.slice(shown);
-  const restWords = `Also ${rest.map(chipWords).join(", ")}`;
   return (
     <span
       ref={row}
@@ -105,16 +111,66 @@ function Chips({ chips }: { chips: Chip[] }) {
         </span>
       ))}
       {rest.length ? (
-        <span
-          className="cpv-chip"
-          data-testid="canvas-chips-more"
-          title={restWords}
-          aria-label={restWords}
-        >
-          +{rest.length}
-        </span>
+        <KindsList
+          chips={rest}
+          label={
+            shown
+              ? `${rest.length} more kind${rest.length === 1 ? "" : "s"} of page`
+              : "Kinds of page"
+          }
+          words={shown ? `+${rest.length}` : plural(rest.length, "kind")}
+          testId={shown ? "canvas-chips-more" : "canvas-chips-kinds"}
+        />
       ) : null}
     </span>
+  );
+}
+
+/**
+ * The kinds the chips had no room for, as a list a click, a tap or the
+ * keyboard opens (Enter or Space; the arrow keys move along it; Escape
+ * closes it), never a tooltip alone.
+ */
+function KindsList({
+  chips,
+  label,
+  words,
+  testId,
+}: {
+  chips: Chip[];
+  label: string;
+  words: string;
+  testId: string;
+}) {
+  return (
+    <Popover
+      label={label}
+      testId={testId}
+      className="cpv-kinds"
+      triggerClassName="cpv-chip cpv-chip--button"
+      panelClassName="cpv-kinds-menu"
+      fixed
+      takeFocus
+      trigger={() => <>{words}</>}
+    >
+      {() => (
+        <>
+          <p className="cpv-panel-title">{label}</p>
+          <ul className="cpv-kinds-list">
+            {chips.map((chip) => (
+              <li
+                key={chip.kind}
+                className="cpv-kinds-item"
+                data-testid="canvas-kinds-item"
+                data-kind={chip.kind}
+              >
+                {chipWords(chip)}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </Popover>
   );
 }
 
@@ -445,30 +501,550 @@ function AddMenu({
   );
 }
 
-function ShareButton({
+/** Copies `text`; false when the page may not (not focused, no API). */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The codes a second try can fix: CodePress or the network failing. */
+const RETRYABLE = new Set(["offline", "unavailable", "failed", "rate_limited"]);
+
+/** A stopped share's title, by what stopped it. */
+function errorTitle(code: string): string {
+  switch (code) {
+    case "offline":
+      return "Couldn’t reach CodePress";
+    case "unavailable":
+      return "CodePress had a problem";
+    case "signin":
+      return "Sign in again to share";
+    case "link_disabled":
+      return "This canvas’s link is turned off";
+    case "limit":
+      return "This canvas is too big to share";
+    case "rate_limited":
+      return "Shared too often";
+    case "refused":
+      return "CodePress refused the share";
+    case "sign_in_in_page":
+      return "A page holds your CodePress sign-in";
+    default:
+      return "Couldn’t share";
+  }
+}
+
+/** The words under that title, without repeating it. */
+function errorWords(code: string, message: string): string {
+  const status = /\(HTTP (\d{3})\)/.exec(message)?.[1];
+  switch (code) {
+    case "offline":
+      return "Check your connection, then try again.";
+    case "unavailable":
+      return `Something went wrong on CodePress’s side${status ? ` (HTTP ${status})` : ""}. Try again in a moment.`;
+    case "signin":
+      return "Your CodePress sign-in ended or didn’t go through.";
+    case "refused": {
+      const said =
+        /^CodePress refused the share(?: \(HTTP \d{3}\))?: ([\s\S]*)$/.exec(
+          message,
+        );
+      return said ? `${said[1]}${status ? ` (HTTP ${status})` : ""}` : message;
+    }
+    default:
+      return message;
+  }
+}
+
+/** The last good link, kept on view after a share that stopped. */
+function PreviousLink({
+  previous,
+  copied,
+  onCopied,
+  onShareAgain,
+  busy = false,
+}: {
+  previous: SharePrevious;
+  copied: string | null;
+  onCopied: (link: string) => void;
+  /** Shown when the panel has no other way to share again. */
+  onShareAgain?: () => void;
+  busy?: boolean;
+}) {
+  return (
+    <div className="cpv-share-previous" data-testid="canvas-share-previous">
+      <p className="cpv-muted">
+        {previous.orgName ? (
+          <>
+            Your team link still works for <strong>{previous.orgName}</strong>.
+          </>
+        ) : (
+          "This canvas’s last team link:"
+        )}
+      </p>
+      <div className="cpv-share-field">
+        <input
+          className="cpv-input"
+          readOnly
+          value={previous.link}
+          aria-label="Team link"
+          data-testid="canvas-share-previous-link"
+          onFocus={(event) => event.currentTarget.select()}
+        />
+        <button
+          type="button"
+          className="cpv-button cpv-button--small"
+          data-testid="canvas-share-previous-copy"
+          onClick={() => {
+            void copyText(previous.link).then((ok) => {
+              if (ok) onCopied(previous.link);
+            });
+          }}
+        >
+          {copied === previous.link ? "Copied" : "Copy"}
+        </button>
+      </div>
+      {onShareAgain ? (
+        <p className="cpv-share-actions">
+          <button
+            type="button"
+            className="cpv-button cpv-button--small"
+            data-testid="canvas-share-again"
+            disabled={busy}
+            onClick={onShareAgain}
+          >
+            Share again
+          </button>
+          <span className="cpv-muted">Uploads the canvas as it is now.</span>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Share with your team, and what follows it: "Finish in your browser…"
+ * with a short explainer while the person signs in, "Uploading N pages…",
+ * then "Shared ✓" with the link (copied), Copy, who can open it, and an
+ * Invite box. A cancelled sign-in comes back to the button with a short
+ * note; anything else that stopped the share says what, by name.
+ */
+/** Whether one of the bar's other panels (+ Add, a kinds list) is open. A
+ *  share status that arrives then (the link, after the person went on to
+ *  paste code) does not open Share's panel over it: the button says so. */
+function otherPanelOpen(own: HTMLElement | null): boolean {
+  return Array.from(document.querySelectorAll(".cpv-panel")).some(
+    (panel) => !own?.contains(panel),
+  );
+}
+
+function ShareControl({
   config,
   state,
+  status,
 }: {
   config: ViewerConfig;
   state: ViewerState;
+  status: ShareStatus;
 }) {
   const [busy, setBusy] = useState(false);
+  /** The status the person has closed the panel of: shown as the button. */
+  const [closed, setClosed] = useState<ShareStatus | null>(null);
+  const [blocked, setBlocked] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
+  const [email, setEmail] = useState("");
+  const box = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const link = status.phase === "done" ? status.link : null;
+
+  // The link is copied as it arrives; if this tab is not focused then (the
+  // person is still in the sign-in tab), as soon as it is.
+  useEffect(() => {
+    if (!link || copied === link) return undefined;
+    let gone = false;
+    const attempt = () => {
+      void copyText(link).then((ok) => {
+        if (ok && !gone) setCopied(link);
+      });
+    };
+    attempt();
+    window.addEventListener("focus", attempt);
+    return () => {
+      gone = true;
+      window.removeEventListener("focus", attempt);
+    };
+  }, [link, copied]);
+
+  useEffect(() => {
+    setClosed(otherPanelOpen(box.current) ? status : null);
+    if (status.phase !== "signin") setBlocked(false);
+  }, [status]);
+
+  // An invite sent, here or after the sign-in it needed: the box is cleared,
+  // so the same people are not invited twice.
+  const inviteSent =
+    status.phase === "done" && status.invite?.phase === "sent"
+      ? status.invite
+      : null;
+  useEffect(() => {
+    if (inviteSent) setEmail("");
+  }, [inviteSent]);
+
+  const open =
+    closed !== status &&
+    (status.phase === "signin" ||
+      status.phase === "done" ||
+      status.phase === "error" ||
+      (status.phase === "idle" && Boolean(status.note)));
+  const close = (focus = false) => {
+    setClosed(status);
+    if (focus) button.current?.focus();
+  };
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onPointer = (event: PointerEvent) => {
+      if (!box.current?.contains(event.target as Node)) close();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close(true);
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  });
+
+  const share = (changeOrg = false) => {
+    setBusy(true);
+    setClosed(null);
+    void shareCanvas({ config, state, status, changeOrg })
+      .then((result) =>
+        setBlocked(
+          Boolean(result.status && "blocked" in result && result.blocked),
+        ),
+      )
+      .finally(() => setBusy(false));
+  };
+
+  const phase = status.phase;
+  const signingIn = phase === "signin";
+  const uploading = phase === "uploading";
+  const previous =
+    status.phase === "error" || status.phase === "idle"
+      ? status.previous
+      : undefined;
+  const shared = phase === "done" || Boolean(previous);
+  const pages = "pages" in status ? status.pages : state.pages.length;
+  const label = signingIn
+    ? { wide: "Finish in your browser…", narrow: "Signing in…" }
+    : uploading
+      ? { wide: `Uploading ${plural(pages, "page")}…`, narrow: "Uploading…" }
+      : shared
+        ? { wide: "Shared ✓", narrow: "Shared ✓" }
+        : { wide: "Share with your team", narrow: "Share" };
+
   return (
-    <button
-      type="button"
-      className="cpv-button cpv-button--primary"
-      data-testid="canvas-share"
-      disabled={busy}
-      aria-label="Share with your team"
-      title="Share with your team on CodePress"
-      onClick={() => {
-        setBusy(true);
-        void shareCanvas({ config, state }).finally(() => setBusy(false));
-      }}
+    <div
+      ref={box}
+      className="cpv-popover cpv-share"
+      data-testid="canvas-share-box"
     >
-      <span className="cpv-wide">Share with your team</span>
-      <span className="cpv-narrow">Share</span>
-    </button>
+      <button
+        ref={button}
+        type="button"
+        className={`cpv-button ${shared ? "" : "cpv-button--primary"}`}
+        data-testid="canvas-share"
+        data-phase={phase}
+        disabled={busy || uploading}
+        aria-busy={signingIn || uploading}
+        aria-expanded={config.mode === "live" ? open : undefined}
+        aria-label={label.wide}
+        title={
+          config.mode === "live"
+            ? "Share this canvas with your team on CodePress"
+            : "Share with your team on CodePress"
+        }
+        onClick={() => {
+          if (signingIn || shared) {
+            if (open) close();
+            else setClosed(null);
+            return;
+          }
+          share();
+        }}
+      >
+        <span className="cpv-wide">{label.wide}</span>
+        <span className="cpv-narrow">{label.narrow}</span>
+      </button>
+      {open && status.phase === "signin" ? (
+        <div
+          className="cpv-panel cpv-share-panel"
+          role="dialog"
+          aria-label="Sign in to CodePress to share"
+          data-testid="canvas-share-signin"
+        >
+          <p className="cpv-panel-title">Sign in to CodePress to share</p>
+          <p className="cpv-muted">
+            {blocked
+              ? "Open the sign-in page to go on. "
+              : "We opened CodePress in your browser. "}
+            New here? Sign up: a workspace for your team is created for you.
+            Your {plural(status.pages, "page")}{" "}
+            {status.pages === 1 ? "uploads" : "upload"} as soon as you’re back.
+          </p>
+          <p className="cpv-share-actions">
+            <a
+              className={`cpv-button cpv-button--small ${blocked ? "cpv-button--primary" : ""}`}
+              href={status.signInUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="canvas-share-signin-link"
+            >
+              Open the sign-in page
+            </a>
+            <button
+              type="button"
+              className="cpv-button cpv-button--small"
+              data-testid="canvas-share-cancel"
+              onClick={() => void cancelShare(config)}
+            >
+              Cancel
+            </button>
+          </p>
+        </div>
+      ) : null}
+      {open && status.phase === "idle" && status.note ? (
+        <div
+          className="cpv-panel cpv-share-panel"
+          role="status"
+          data-testid="canvas-share-note"
+        >
+          <p>{status.note}</p>
+          {status.previous ? (
+            <PreviousLink
+              previous={status.previous}
+              copied={copied}
+              onCopied={setCopied}
+              onShareAgain={() => share()}
+              busy={busy}
+            />
+          ) : null}
+        </div>
+      ) : null}
+      {open && status.phase === "error" ? (
+        <div
+          className="cpv-panel cpv-share-panel"
+          role="alert"
+          data-testid="canvas-share-error"
+          data-code={status.code}
+        >
+          <p className="cpv-panel-title">{errorTitle(status.code)}</p>
+          {status.code === "link_disabled" && status.actionUrl ? (
+            <>
+              <p className="cpv-muted">
+                Sharing again leaves it off. Turn sharing back on in CodePress,
+                then share again.
+              </p>
+              <p className="cpv-share-actions">
+                <a
+                  className="cpv-button cpv-button--small cpv-button--primary"
+                  href={status.actionUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="canvas-share-fix"
+                >
+                  Turn sharing back on
+                </a>
+                <button
+                  type="button"
+                  className="cpv-button cpv-button--small"
+                  data-testid="canvas-share-again"
+                  disabled={busy}
+                  onClick={() => share()}
+                >
+                  Share again
+                </button>
+              </p>
+            </>
+          ) : (
+            <p className="cpv-muted cpv-share-words">
+              {errorWords(status.code, status.message)}
+            </p>
+          )}
+          {status.code === "signin" ? (
+            <p className="cpv-share-actions">
+              <button
+                type="button"
+                className="cpv-button cpv-button--small cpv-button--primary"
+                data-testid="canvas-share-signin-again"
+                disabled={busy}
+                onClick={() => share()}
+              >
+                Sign in
+              </button>
+            </p>
+          ) : RETRYABLE.has(status.code) ? (
+            <p className="cpv-share-actions">
+              <button
+                type="button"
+                className="cpv-button cpv-button--small cpv-button--primary"
+                data-testid="canvas-share-retry"
+                disabled={busy}
+                onClick={() => share()}
+              >
+                Try again
+              </button>
+            </p>
+          ) : status.code === "sign_in_in_page" && !status.previous ? (
+            <p className="cpv-share-actions">
+              <button
+                type="button"
+                className="cpv-button cpv-button--small"
+                data-testid="canvas-share-again"
+                disabled={busy}
+                onClick={() => share()}
+              >
+                Share again
+              </button>
+            </p>
+          ) : null}
+          {status.previous ? (
+            <PreviousLink
+              previous={status.previous}
+              copied={copied}
+              onCopied={setCopied}
+              onShareAgain={
+                status.code === "signin" || RETRYABLE.has(status.code)
+                  ? undefined
+                  : () => share()
+              }
+              busy={busy}
+            />
+          ) : null}
+        </div>
+      ) : null}
+      {open && status.phase === "done" ? (
+        <div
+          className="cpv-panel cpv-share-panel"
+          role="dialog"
+          aria-label="Team link"
+          data-testid="canvas-share-done"
+        >
+          <p className="cpv-panel-title" data-testid="canvas-share-title">
+            {copied === status.link
+              ? "Team link ready — copied"
+              : "Team link ready"}
+          </p>
+          <div className="cpv-share-field">
+            <input
+              className="cpv-input"
+              readOnly
+              value={status.link}
+              aria-label="Team link"
+              data-testid="canvas-share-link"
+              onFocus={(event) => event.currentTarget.select()}
+            />
+            <button
+              type="button"
+              className="cpv-button cpv-button--small"
+              data-testid="canvas-share-copy"
+              onClick={() => {
+                void copyText(status.link).then((ok) => {
+                  if (ok) setCopied(status.link);
+                });
+              }}
+            >
+              {copied === status.link ? "Copied" : "Copy"}
+            </button>
+          </div>
+          <p className="cpv-muted">
+            Only people in <strong>{status.orgName}</strong> can open it.
+            Sharing again updates the same link.
+          </p>
+          <p className="cpv-share-actions">
+            <button
+              type="button"
+              className="cpv-button cpv-button--small"
+              data-testid="canvas-share-again"
+              disabled={busy}
+              onClick={() => share()}
+            >
+              Share again
+            </button>
+            <span className="cpv-muted">Uploads the canvas as it is now.</span>
+          </p>
+          {status.orgCount > 1 ? (
+            <p className="cpv-muted" data-testid="canvas-share-org">
+              Shared to {status.orgName} ·{" "}
+              <button
+                type="button"
+                className="cpv-link-button"
+                data-testid="canvas-share-change-org"
+                onClick={() => share(true)}
+              >
+                change
+              </button>
+            </p>
+          ) : null}
+          <form
+            className="cpv-share-field"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void inviteToShare(config, email);
+            }}
+          >
+            <input
+              className="cpv-input"
+              type="email"
+              multiple
+              placeholder="teammate@example.com"
+              aria-label="Invite by email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              data-testid="canvas-share-email"
+            />
+            <button
+              type="submit"
+              className="cpv-button cpv-button--small"
+              disabled={!email.trim() || status.invite?.phase === "sending"}
+              data-testid="canvas-share-invite"
+            >
+              Invite
+            </button>
+          </form>
+          {status.invite ? (
+            <p
+              className={`cpv-share-words ${status.invite.phase === "error" ? "cpv-share-bad" : "cpv-muted"}`}
+              role={status.invite.phase === "error" ? "alert" : "status"}
+              data-testid="canvas-share-invite-status"
+            >
+              {status.invite.message}
+              {status.invite.phase === "signin" && status.invite.signInUrl ? (
+                <>
+                  {" "}
+                  <a
+                    className="cpv-link-button"
+                    href={status.invite.signInUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="canvas-share-invite-signin-link"
+                  >
+                    Open it
+                  </a>
+                </>
+              ) : null}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -476,6 +1052,7 @@ export function CanvasBar({
   config,
   state,
   connection,
+  share,
   onFiles,
   onLink,
   onPasteCode,
@@ -483,6 +1060,7 @@ export function CanvasBar({
   config: ViewerConfig;
   state: ViewerState;
   connection: Connection;
+  share: ShareStatus;
   onFiles: (files: File[]) => void;
   onLink: (url: string) => Promise<boolean>;
   onPasteCode: (name: string, text: string) => Promise<boolean>;
@@ -513,7 +1091,9 @@ export function CanvasBar({
           onPasteCode={onPasteCode}
         />
       ) : null}
-      <ShareButton config={config} state={state} />
+      {config.canShare === false ? null : (
+        <ShareControl config={config} state={state} status={share} />
+      )}
     </header>
   );
 }

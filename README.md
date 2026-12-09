@@ -906,7 +906,7 @@ info popover. A page's key is its path relative to the folder.
   and re-create.
 - **Saved layout.** Drag a page by its label and its place is saved in
   `canvas.json` beside the pages:
-  `{ "version": 1, "title"?, "pages": [{ "key", "title"?, "viewport"?: { "width", "height"? }, "placement"?: { "x", "y" } }] }`.
+  `{ "version": 1, "title"?, "share"?, "pages": [{ "key", "title"?, "viewport"?: { "width", "height"? }, "placement"?: { "x", "y" } }] }`.
   Set `title` and a page's `title` or `viewport` there by hand. A
   `canvas.json` that is not valid is read as no layout, with a warning, and is
   kept as `canvas.json.bak` when the first move rewrites it; one with a newer
@@ -921,6 +921,35 @@ info popover. A page's key is its path relative to the folder.
   writes the canvas as one self-contained HTML file, every page inlined, that
   opens from `file://` with no server and no network. The React and Mermaid
   runtimes are put in the file once, only when a page uses them.
+
+### Share with your team
+
+Press **Share with your team** in the bar (**Share** on a phone) and the
+canvas becomes a team link on CodePress, copied for you:
+
+1. Not signed in yet, CodePress opens in a new tab ("Finish in your
+   browser…"). Sign in, or sign up: a new account gets a workspace for your
+   team. Cancel there, or press Cancel, and nothing is uploaded.
+2. Back on the canvas it says "Uploading N pages…", then **Shared ✓** with
+   the link (copied), Copy, and an Invite box for a teammate's email.
+3. Only people in your CodePress organization can open the link. Sharing
+   again (after editing a page, say) updates the same link: it is kept in
+   `canvas.json` as `"share": { "canvas_id", "share_url", "org" }`. With
+   several organizations, "Shared to <org> · change" lets you pick another.
+
+The same, headless: `design-kit canvas share [paths]` prints the sign-in link
+(and opens it unless `--no-open`), waits, then prints the team link;
+`--change-org` signs in again to pick another organization. An agent can call
+the MCP tool `canvas_share`, which answers the sign-in link to show you, then
+the team link; it never sees a token.
+
+Sign-in uses OAuth with PKCE, coming back to the canvas's own port on
+127.0.0.1. The tokens are kept in your user config folder
+(`~/.config/codepress/design-kit.json`, or `$XDG_CONFIG_HOME`; on Windows
+`%APPDATA%\codepress\design-kit.json`), readable by you alone, never in the
+project or `canvas.json`. `design-kit canvas logout` forgets them.
+`CODEPRESS_API_URL` points sharing at another CodePress (staging, say).
+A canvas holds at most 50 pages, 5 MB of HTML a page and 40 MB in all.
 
 Options: `--port <n>` (the first port to try), `--open` (open your browser),
 `--title <text>`.
@@ -949,6 +978,7 @@ The folder (default `.`) is made if it is missing.
 | `canvas_list_pages`  | the pages as the canvas shows them: key, title, kind, viewport, placement                                                                                                                                |
 | `canvas_remove_page` | `{ key }`: deletes the page's file and its entry                                                                                                                                                         |
 | `canvas_show`        | the canvas's address, and the canvas itself inline where the app shows MCP Apps                                                                                                                          |
+| `canvas_share`       | `{ path?, title?, change_org? }`: shares the folder's canvas with your team on CodePress (see [Share with your team](#share-with-your-team)): the sign-in link to show you first, then the team link     |
 
 - **One canvas per folder.** Every agent session on the same folder shares
   one viewer: a session uses the one already open on it, whether another

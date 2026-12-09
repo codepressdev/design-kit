@@ -256,6 +256,31 @@ export class CanvasModel {
     return { saved: true };
   }
 
+  /** The team link this canvas was shared to (`canvas.json`'s `share`),
+   *  read from the file now, or null. */
+  share() {
+    return readLayout(this.layoutFile).layout.share ?? null;
+  }
+
+  /**
+   * Records the team link in `canvas.json` (`{ canvas_id, share_url, org }`)
+   * so sharing again updates it. As `move`, the file is read again first;
+   * false, writing nothing, when it is of a newer version or cannot be read.
+   */
+  saveShare(share) {
+    return withLayoutLock(
+      this.layoutFile,
+      () => {
+        this.layoutRead = readLayout(this.layoutFile);
+        if (!layoutWritable(this.layoutRead.status)) return false;
+        if (this.unsaved.size && this.heldFor !== "unreadable") this.#drop();
+        this.#write(new Map(), new Map(), { share });
+        return true;
+      },
+      this.lockOptions,
+    );
+  }
+
   /**
    * Sets or removes pages' entries in `canvas.json`: `changes` maps a key to
    * `{ title?, viewport?, placement? }` (a field given as null is cleared,
@@ -285,8 +310,8 @@ export class CanvasModel {
 
   /** Writes the layout with the held moves (if any), then `moves`, then
    *  `changes` (see `updateEntries`), in canvas order so the order holds,
-   *  and forgets the held moves. */
-  #write(moves, changes = new Map()) {
+   *  and forgets the held moves. `extra` sets top-level fields (`share`). */
+  #write(moves, changes = new Map(), extra = {}) {
     const all = new Map([...this.unsaved, ...moves]);
     const pages = [];
     const listed = new Set();
@@ -303,7 +328,7 @@ export class CanvasModel {
     }
     for (const [key, change] of changes)
       if (change && !listed.has(key)) pages.push(applyChange({ key }, change));
-    const layout = { ...this.layout, version: 1, pages };
+    const layout = { ...this.layout, ...extra, version: 1, pages };
     saveLayout(this.layoutFile, layout, this.layoutRead.status);
     this.#drop();
     this.layoutRead = readLayout(this.layoutFile);

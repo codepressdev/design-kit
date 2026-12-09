@@ -37,6 +37,7 @@ import { buildRuntimes, buildViewer } from "../../scripts/build-canvas.mjs";
 import { canvasCommand } from "../../src/canvas/cli.mjs";
 import { layoutPath, resolveRoots } from "../../src/canvas/discover.mjs";
 import { checkFraming } from "../../src/canvas/framing.mjs";
+import { runtimeAsset } from "../../src/canvas/runtime.mjs";
 import { startCanvasServer } from "../../src/canvas/server.mjs";
 
 const scratch = mkdtempSync(
@@ -48,6 +49,33 @@ after(() => rmSync(scratch, { recursive: true, force: true }));
 before(async () => {
   await buildViewer({ outdir: viewerDir });
   await buildRuntimes({ outdir: viewerDir });
+});
+
+// A shared JSX or Mermaid page holds its runtime inline in one <script>
+// (`canvas share`, like `canvas build`), escaping only `</script`. That holds
+// while a runtime has no `</script` and no `<!--` followed by `<script`
+// before a `-->`: such a pair would put the HTML parser in the script's
+// double-escaped state, where its own `</script>` no longer ends it and the
+// page after it is swallowed. A runtime update that brings either in fails
+// here, not on a shared page.
+test("the shipped JSX and Mermaid runtimes can sit inline in one <script>", async () => {
+  for (const name of ["jsx", "mermaid"]) {
+    const { code } = await runtimeAsset(name, viewerDir);
+    assert.doesNotMatch(code, /<\/script/i, `${name} runtime has </script`);
+    for (
+      let at = code.indexOf("<!--");
+      at >= 0;
+      at = code.indexOf("<!--", at + 4)
+    ) {
+      const end = code.indexOf("-->", at + 4);
+      const comment = code.slice(at + 4, end < 0 ? code.length : end);
+      assert.doesNotMatch(
+        comment,
+        /<script[\s/>]/i,
+        `${name} runtime has <!-- then <script at ${at}`,
+      );
+    }
+  }
 });
 
 const COUNTER = `import React, { useState } from "react";

@@ -20,6 +20,12 @@
  * - Serves the page runtimes (`/_canvas/runtime/<name>.js`) a JSX or Mermaid
  *   page loads, and asks each URL page's site once whether it may be framed
  *   (`framing.mjs`), telling the viewer when it has answered.
+ * - Shares the canvas with the person's team (`ShareFlow`): `POST
+ *   /_canvas/share`, `/_canvas/share/cancel` and `/_canvas/invite` take the
+ *   write token; the sign-in's browser comes back to `GET
+ *   /_canvas/oauth/callback`, which only a sign-in this server started (its
+ *   random `state`) is answered by. The share's status goes to the viewer
+ *   as `share` events; it never carries a token.
  */
 import { randomBytes } from "node:crypto";
 import {
@@ -36,6 +42,13 @@ import { createServer } from "node:http";
 import nodePath from "node:path";
 import { pipeline } from "node:stream";
 
+import { AccountStore, isPrivatePath } from "./account.mjs";
+import {
+  CALLBACK_PATH,
+  CodePressClient,
+  callbackUri,
+  redirectUrisFrom,
+} from "./codepress.mjs";
 import { LAYOUT_FILE, httpUrl, pageKind, urlFileText } from "./discover.mjs";
 import { mimeType, pageDocument } from "./documents.mjs";
 import { checkFraming } from "./framing.mjs";
@@ -49,6 +62,7 @@ import {
   resolveUnder,
 } from "./paths.mjs";
 import { RUNTIME_FOR_KIND, runtimeAsset, runtimeFor } from "./runtime.mjs";
+import { ShareFlow, callbackPage } from "./share.mjs";
 import { viewerAssets, viewerHtml } from "./viewer-shell.mjs";
 
 export const DEFAULT_PORT = 4747;
@@ -146,6 +160,11 @@ export function linkFileName(url) {
   return `${words || "link"}.url`;
 }
 
+async function readJsonBody(request) {
+  const text = (await readBody(request, MAX_JSON_BYTES)).toString("utf8");
+  return text.trim() ? JSON.parse(text) : {};
+}
+
 function readBody(request, limit) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -171,7 +190,11 @@ function readBody(request, limit) {
  *   title?: string, port?: number, host?: string, viewerDir?: string,
  *   cwd?: string, debounceMs?: number, log?: (line: string) => void,
  *   frameCheck?: (url: string) => Promise<{ frame: string, reason?: string }>,
- *   watch?: typeof import("node:fs").watch }} options
+ *   watch?: typeof import("node:fs").watch,
+ *   codepress?: () => import("./codepress.mjs").CodePressClient }} options
+ *   `codepress` makes the client sharing signs in and publishes with
+ *   (tests give one with a stand-in `fetch`); by default the sign-in kept
+ *   in the OS user config folder, for `CODEPRESS_API_URL` or production.
  */
 export async function startCanvasServer({
   roots,
@@ -186,6 +209,7 @@ export async function startCanvasServer({
   log = () => {},
   frameCheck = checkFraming,
   watch = fsWatch,
+  codepress = () => new CodePressClient({ store: new AccountStore() }),
 }) {
   const assets = await viewerAssets(viewerDir);
   const model = new CanvasModel({ roots, urls, layoutFile, title, cwd });
@@ -232,6 +256,46 @@ export async function startCanvasServer({
           if (changed) broadcast();
         });
     }
+  };
+
+  // Sharing: made on first use, as its client reads the sign-in file.
+  let shareFlow = null;
+  const shareEvent = (status) =>
+    `event: share\ndata: ${JSON.stringify(status)}\n\n`;
+  /** Whether a sign-in is kept (so the viewer knows to open a window for
+   *  one on the click itself, before a popup blocker would refuse it). */
+  const signedIn = () => {
+    try {
+      return flow().client.signedIn();
+    } catch {
+      return false;
+    }
+  };
+  const shareStatus = () => ({
+    ...(shareFlow?.status ?? { phase: "idle" }),
+    signedIn: signedIn(),
+  });
+  const flow = () => {
+    if (shareFlow) return shareFlow;
+    // Every port `design-kit canvas` tries is registered at once, so moving
+    // to the next port never needs a new registration.
+    const inRange =
+      boundPort >= DEFAULT_PORT && boundPort < DEFAULT_PORT + PORT_ATTEMPTS;
+    shareFlow = new ShareFlow({
+      client: codepress(),
+      model,
+      redirectUri: callbackUri(boundPort),
+      runtimeDir: assets.dir,
+      registerUris: inRange
+        ? redirectUrisFrom(DEFAULT_PORT, PORT_ATTEMPTS)
+        : undefined,
+      log,
+      onChange: (status) => {
+        const data = shareEvent({ ...status, signedIn: signedIn() });
+        for (const client of clients) client.write(data);
+      },
+    });
+    return shareFlow;
   };
 
   const rescan = () => {
@@ -366,7 +430,8 @@ export async function startCanvasServer({
       const real = realpathSync(target);
       const inside =
         root.type === "file" ? real === root.real : isInside(root.real, real);
-      if (!inside) return null;
+      // A sign-in file is never served, even from inside a root.
+      if (!inside || isPrivatePath(real)) return null;
       const stat = statSync(real);
       return stat.isFile() ? { real, stat } : null;
     } catch {
@@ -424,6 +489,23 @@ export async function startCanvasServer({
           pid: process.pid,
           roots: roots.map((root) => root.real),
         });
+      if (path === "/_canvas/share") return json(response, 200, shareStatus());
+      if (path === CALLBACK_PATH) {
+        // The browser's way back from sign-in: answered only for the
+        // sign-in this server started (its `state`), and never cached.
+        const result = shareFlow
+          ? await shareFlow.callback(url.searchParams)
+          : {
+              ok: false,
+              status: 400,
+              message:
+                "This sign-in link is out of date. Go back to the canvas and share again.",
+            };
+        return send(response, result.status ?? 200, callbackPage(result), {
+          "Content-Type": "text/html; charset=utf-8",
+          "Referrer-Policy": "no-referrer",
+        });
+      }
       if (path === "/_canvas/events") {
         response.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
@@ -434,6 +516,7 @@ export async function startCanvasServer({
         response.write(
           `retry: 1000\nevent: state\ndata: ${JSON.stringify(model.state())}\n\n`,
         );
+        response.write(shareEvent(shareStatus()));
         clients.add(response);
         request.on("close", () => clients.delete(response));
         return undefined;
@@ -538,6 +621,31 @@ export async function startCanvasServer({
           broadcast();
           return json(response, 200, result);
         }
+        if (path === "/_canvas/share") {
+          const body = await readJsonBody(request);
+          let status;
+          try {
+            status = await flow().start({
+              changeOrg: body?.changeOrg === true,
+            });
+          } catch (error) {
+            status = {
+              phase: "error",
+              code: "failed",
+              message: String(error?.message ?? error),
+            };
+          }
+          return json(response, 200, { ...status, signedIn: signedIn() });
+        }
+        if (path === "/_canvas/share/cancel") {
+          shareFlow?.cancel();
+          return json(response, 200, shareStatus());
+        }
+        if (path === "/_canvas/invite") {
+          const body = await readJsonBody(request);
+          if (!shareFlow) return json(response, 409, { error: "Share first." });
+          return json(response, 200, await shareFlow.invite(body?.emails));
+        }
         if (path === "/_canvas/upload") {
           if (!uploadDir)
             return json(response, 409, {
@@ -618,6 +726,7 @@ export async function startCanvasServer({
     new Promise((resolve) => {
       closed = true;
       if (timer) clearTimeout(timer);
+      shareFlow?.close();
       clearInterval(heartbeat);
       if (polling) clearInterval(polling);
       for (const watcher of watchers) watcher.close();

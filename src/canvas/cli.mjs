@@ -1,5 +1,6 @@
 /**
- * `design-kit canvas [paths|urls…]` and `design-kit canvas build`.
+ * `design-kit canvas [paths|urls…]`, `design-kit canvas build`,
+ * `design-kit canvas share` and `design-kit canvas logout`.
  */
 import { mkdirSync, statSync } from "node:fs";
 import nodePath from "node:path";
@@ -30,7 +31,15 @@ export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n
                     and canvas_show write pages into the folder (made if
                     missing; default .). The first call opens the canvas on
                     127.0.0.1 if none is open on the folder, and every
-                    answer gives its address`;
+                    answer gives its address
+  canvas share      share the canvas with your team on CodePress: prints a
+                    sign-in link when you are not signed in (a new account
+                    gets a workspace), waits for it, then prints the team
+                    link. Sharing again updates the same link.
+      --no-open     print the sign-in link without opening the browser
+      --change-org  sign in again to share to another organization
+  canvas logout     forget the CodePress sign-in kept on this machine
+                    (CODEPRESS_API_URL picks another CodePress, e.g. staging)`;
 
 /** Splits `argv` into positionals and the options `spec` names. */
 export function parseCanvasArgs(argv, spec) {
@@ -124,6 +133,28 @@ export async function canvasCommand(argv, io = {}) {
   }
 
   if (argv[0] === "mcp") return mcpCommand(argv.slice(1), io, { cwd, err });
+
+  if (argv[0] === "logout") {
+    const { AccountStore } = await import("./account.mjs");
+    const store = io.accountStore ?? new AccountStore();
+    const count = store.signOutAll();
+    out(
+      count
+        ? "Signed out of CodePress on this machine."
+        : "Not signed in to CodePress on this machine.",
+    );
+    return 0;
+  }
+
+  if (argv[0] === "share") {
+    const { options, positionals } = parseCanvasArgs(argv.slice(1), {
+      title: "value",
+      "no-open": "flag",
+      "change-org": "flag",
+    });
+    const { roots, urls } = rootsOf(positionals, cwd);
+    return shareCommand({ roots, urls, options, cwd, io, out, err });
+  }
 
   const { options, positionals } = parseCanvasArgs(argv, {
     port: "value",
@@ -269,4 +300,98 @@ async function mcpCommand(argv, io, { cwd, err }) {
     await session.close();
   }
   return 0;
+}
+
+/** `design-kit canvas share`: the viewer's Share, headless. */
+async function shareCommand({ roots, urls, options, cwd, io, out, err }) {
+  const { CanvasModel } = await import("./model.mjs");
+  const { AccountStore } = await import("./account.mjs");
+  const { CodePressClient, redirectUrisFrom } = await import("./codepress.mjs");
+  const { ShareFlow, startCallbackServer } = await import("./share.mjs");
+  const { DEFAULT_PORT, PORT_ATTEMPTS } = await import("./server.mjs");
+  const model = new CanvasModel({
+    roots,
+    urls,
+    layoutFile: layoutPath(roots, cwd),
+    title: options.title,
+    cwd,
+  });
+  model.scan();
+  let client;
+  try {
+    client =
+      io.codepress?.() ?? new CodePressClient({ store: new AccountStore() });
+  } catch (error) {
+    throw new ConfigError(String(error?.message ?? error));
+  }
+  let flow = null;
+  const listener = await startCallbackServer({
+    port: io.callbackPort ?? DEFAULT_PORT,
+    onCallback: (query) => flow.callback(query),
+  });
+  const inRange =
+    listener.port >= DEFAULT_PORT &&
+    listener.port < DEFAULT_PORT + PORT_ATTEMPTS;
+  let shownSignIn = null;
+  let shownUpload = false;
+  const openUrl =
+    io.openUrl ??
+    (async (url) => {
+      const { openBrowserUrl } = await import("../annotate-cli.mjs");
+      openBrowserUrl(url);
+    });
+  flow = new ShareFlow({
+    client,
+    model,
+    redirectUri: listener.redirectUri,
+    registerUris: inRange
+      ? redirectUrisFrom(DEFAULT_PORT, PORT_ATTEMPTS)
+      : undefined,
+    onChange: (status) => {
+      if (status.phase === "signin" && status.signInUrl !== shownSignIn) {
+        shownSignIn = status.signInUrl;
+        out(
+          "Sign in to CodePress to share (new here? sign up: your workspace is made for you):",
+        );
+        out(`  ${status.signInUrl}`);
+        if (!options["no-open"]) void openUrl(status.signInUrl);
+        out("Waiting for the browser…");
+      }
+      if (status.phase === "uploading" && !shownUpload) {
+        shownUpload = true;
+        out(`Uploading ${plural(status.pages, "page")}…`);
+      }
+    },
+  });
+  try {
+    await flow.start({ changeOrg: options["change-org"] === true });
+    const status = await flow.settled();
+    if (status.phase === "done") {
+      out(`Shared ${plural(status.pages, "page")} to ${status.orgName}:`);
+      out(`  ${status.link}`);
+      out(
+        `Only people in ${status.orgName} can open it. Sharing again updates the same link.`,
+      );
+      if (!status.saved)
+        err(
+          "design-kit canvas: canvas.json could not be written, so the next share makes a new link.",
+        );
+      for (const key of status.left) err(`design-kit canvas: left out ${key}`);
+      return 0;
+    }
+    if (status.phase === "idle") {
+      err(status.note ?? "Sign-in cancelled. Nothing was uploaded.");
+      return 1;
+    }
+    if (status.phase === "signin") {
+      flow.cancel();
+      err("Sign-in timed out. Nothing was uploaded; run it again to share.");
+      return 1;
+    }
+    err(`design-kit canvas: ${status.message}`);
+    return 1;
+  } finally {
+    flow.close();
+    await listener.close();
+  }
 }

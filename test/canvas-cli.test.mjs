@@ -1077,9 +1077,10 @@ function events(port) {
         while ((at = buffer.indexOf("\n\n")) !== -1) {
           const block = buffer.slice(0, at);
           buffer = buffer.slice(at + 2);
-          const data = block
-            .split("\n")
-            .find((line) => line.startsWith("data: "));
+          const lines = block.split("\n");
+          // Only the canvas's state; `share` events say how sharing goes.
+          if (!lines.includes("event: state")) continue;
+          const data = lines.find((line) => line.startsWith("data: "));
           if (!data) continue;
           const state = JSON.parse(data.slice(6));
           const next = waiting.shift();

@@ -31,6 +31,7 @@ export async function buildCanvasHtml({
   cwd,
   frameCheck = checkFraming,
   headExtra,
+  share = true,
 }) {
   const model = new CanvasModel({ roots, urls, layoutFile, title, cwd });
   model.scan();
@@ -71,6 +72,7 @@ export async function buildCanvasHtml({
       mode: "static",
       shareUrl: SHARE_URL,
       canAdd: false,
+      ...(share ? {} : { canShare: false }),
       exportedAt: new Date().toISOString(),
       state: {
         ...state,

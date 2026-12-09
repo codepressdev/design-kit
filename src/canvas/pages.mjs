@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import nodePath from "node:path";
 
+import { isPrivatePath } from "./account.mjs";
 import { httpUrl, pageKind, urlFileText } from "./discover.mjs";
 import { cleanPlacement, cleanViewport, writeFileAtomic } from "./layout.mjs";
 import {
@@ -154,6 +155,12 @@ function readGivenFile(given, cwd) {
     throw new PageError(`${given}: no such file.`);
   }
   if (!stat.isFile()) throw new PageError(`${given} is not a file.`);
+  // The CodePress sign-in file (its tokens), under any name or link, is
+  // never copied onto a canvas, where it would be served and shared.
+  if (isPrivatePath(file))
+    throw new PageError(
+      `${given} is the CodePress sign-in file; it is never put on a canvas.`,
+    );
   if (stat.size > MAX_UPLOAD_BYTES)
     throw new PageError(`${given} is over the 50 MB a page may be.`);
   return {

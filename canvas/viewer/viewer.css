@@ -200,6 +200,44 @@ body {
   white-space: nowrap;
 }
 
+/* "+N" and "N kinds": a chip that opens the list of the kinds hidden. */
+.cpv-chip--button {
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cpv-chip--button:hover,
+.cpv-chip--button[aria-expanded="true"] {
+  background: var(--cpv-accent);
+  color: var(--cpv-foreground);
+}
+
+.cpv-chip--button:focus-visible {
+  outline: 2px solid var(--cpv-ring);
+  outline-offset: 1px;
+}
+
+.cpv-kinds-menu {
+  min-width: 180px;
+}
+
+.cpv-kinds-menu:focus-visible {
+  outline: 2px solid var(--cpv-ring);
+  outline-offset: 1px;
+}
+
+.cpv-kinds-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cpv-kinds-item {
+  padding: 4px 8px;
+}
+
 @media (max-width: 639.98px) {
   .cpv-chips {
     display: none;
@@ -508,6 +546,61 @@ body {
   color: var(--cpv-foreground);
   font: inherit;
   font-size: 12px;
+}
+
+/* Share with your team: the explainer, the link and Invite. */
+.cpv-share-panel {
+  width: min(320px, calc(100vw - 16px));
+  min-width: 0;
+  padding: 8px 4px;
+  line-height: 1.5;
+}
+
+.cpv-share-field {
+  display: flex;
+  gap: 6px;
+  margin: 6px 8px;
+}
+
+.cpv-share-field .cpv-input {
+  height: 28px;
+}
+
+.cpv-share-previous {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--cpv-border);
+}
+
+.cpv-panel .cpv-share-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.cpv-share-words {
+  overflow-wrap: anywhere;
+}
+
+.cpv-share-bad {
+  color: var(--cpv-destructive);
+}
+
+.cpv-link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--cpv-foreground);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.cpv-link-button:focus-visible {
+  outline: 2px solid var(--cpv-ring);
+  outline-offset: 1px;
 }
 
 /* The Pages menu. */

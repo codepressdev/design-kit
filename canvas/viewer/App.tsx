@@ -264,7 +264,7 @@ function initialNode(): string | null {
 type NoticeTone = "error" | "warning";
 
 export function App({ config }: { config: ViewerConfig }) {
-  const { state, connection, loaded } = useViewerState(config);
+  const { state, connection, loaded, share } = useViewerState(config);
   const { docs, retry } = usePageDocs(config, state.pages);
   const view = usePlanCanvasView();
   const { setLinked, focusPage, focuser, focused, linked } = view;
@@ -632,6 +632,7 @@ export function App({ config }: { config: ViewerConfig }) {
         config={config}
         state={state}
         connection={connection}
+        share={share}
         onFiles={onFiles}
         onLink={onLink}
         onPasteCode={onPasteCode}

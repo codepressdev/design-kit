@@ -3,7 +3,8 @@
  * only) that lets an agent put pages on the person's canvas.
  *
  * - Tools: `canvas_add_page`, `canvas_update_page`, `canvas_list_pages`,
- *   `canvas_remove_page` and `canvas_show`, all in `CANVAS_TOOLS`, one
+ *   `canvas_remove_page`, `canvas_show` and `canvas_share` (share-tool.mjs:
+ *   the folder's canvas as a team link on CodePress), all in `CANVAS_TOOLS`, one
  *   list of `{ name, description, inputSchema, handler, annotations?, ui? }`.
  *   A tool is added by adding its object there.
  * - Each tool call makes sure a viewer is open on the folder: the one
@@ -25,6 +26,7 @@ import { CanvasPages, PageError } from "./pages.mjs";
 import { displayPath } from "./paths.mjs";
 import { findOrClaimViewer, registryDir } from "./registry.mjs";
 import { DEFAULT_PORT, startCanvasServer } from "./server.mjs";
+import { canvasShareTool } from "./share-tool.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
@@ -287,6 +289,7 @@ export const CANVAS_TOOLS = [
       };
     },
   },
+  canvasShareTool,
 ];
 
 /**
@@ -410,6 +413,8 @@ export class CanvasSession {
       viewerDir: this.viewerDir,
       cwd: this.cwd,
       headExtra: APP_HANDSHAKE,
+      // The chat's sandbox opens no tab: the agent shares with canvas_share.
+      share: false,
     });
     return html;
   }
@@ -492,7 +497,7 @@ export function createMcpHandler({ tools = CANVAS_TOOLS, session }) {
           version: VERSION,
         },
         instructions:
-          "Put mockups, screens and diagrams on the person's canvas with canvas_add_page (HTML, JSX, a file or a URL); they appear on it within a moment. Tell the person the address each answer gives.",
+          "Put mockups, screens and diagrams on the person's canvas with canvas_add_page (HTML, JSX, a file or a URL); they appear on it within a moment. Tell the person the address each answer gives. canvas_share shares the canvas with their team on CodePress as a team-only link.",
       };
     },
     ping: () => ({}),

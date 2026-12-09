@@ -167,6 +167,11 @@ for (const [name, engine] of [
           0,
           "read-only: no + Add",
         );
+        assert.equal(
+          await app.locator("[data-testid=canvas-share]").count(),
+          0,
+          "no Share, which the sandbox could not open: the agent shares",
+        );
         assert.deepEqual(violations, []);
       } finally {
         await browser.close();

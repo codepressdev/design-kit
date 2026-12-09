@@ -102,6 +102,50 @@ async function moveAnswered(page, key) {
   return response.json();
 }
 
+/**
+ * The kinds of page the bar names: the chips in view and, opened from the
+ * keyboard (focus, Enter), the list behind `testId` ("+N" or "N kinds"),
+ * whose items the arrows move along and which Escape closes, focus back on
+ * its trigger.
+ */
+async function kindsNamed(page, testId) {
+  const shown = await page.evaluate(() =>
+    [...document.querySelectorAll("[data-testid=canvas-chips] > .cpv-chip")]
+      .map((chip) => chip.textContent)
+      .join(" "),
+  );
+  const trigger = page.locator(`[data-testid=${testId}]`);
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  const items = page.locator("[data-testid=canvas-kinds-item]");
+  await items.first().waitFor();
+  // The list is a dialog that takes focus, so a keyboard or screen reader
+  // is in it at once.
+  await page.waitForFunction(
+    (id) => document.activeElement?.dataset.testid === `${id}-panel`,
+    testId,
+  );
+  assert.equal(
+    await page.locator(`[data-testid=${testId}-panel]`).getAttribute("role"),
+    "dialog",
+  );
+  const listed = (await items.allInnerTexts()).join(" ");
+  // The list is in the window, not cut off by the chips' row.
+  const box = await page.locator(`[data-testid=${testId}-panel]`).boundingBox();
+  const width = page.viewportSize().width;
+  assert.ok(
+    box && box.x >= 0 && box.x + box.width <= width && box.height > 20,
+    JSON.stringify(box),
+  );
+  await page.keyboard.press("Escape");
+  await items.first().waitFor({ state: "detached" });
+  assert.equal(
+    await page.evaluate(() => document.activeElement?.dataset.testid),
+    testId,
+  );
+  return `${shown} ${listed}`;
+}
+
 async function serve(dir) {
   const { roots, urls } = resolveRoots([dir]);
   const server = await startCanvasServer({
@@ -271,19 +315,28 @@ test(
         dir.split(sep).join("/"),
       );
 
-      // Every kind of page is either a chip in view or named by "+N".
-      const chips = await page.evaluate(() => {
-        const row = document.querySelector("[data-testid=canvas-chips]");
-        const top = row.getBoundingClientRect().top;
-        const shown = [...row.children]
-          .filter((chip) => chip.getBoundingClientRect().top === top)
-          .map((chip) => chip.textContent);
-        const more = row.querySelector("[data-testid=canvas-chips-more]");
-        return { shown, more: more?.getAttribute("title") ?? "" };
-      });
-      const named = `${chips.shown.join(" ")} ${chips.more}`;
+      // Every kind of page is either a chip in view or in the list "+N" (or
+      // "N kinds") opens, by keyboard here and by tap in the kinds test
+      // below. Which one shows at 900 depends on the system's fonts.
+      const trigger = await page.evaluate(
+        () =>
+          document.querySelector(
+            "[data-testid=canvas-chips-more], [data-testid=canvas-chips-kinds]",
+          )?.dataset.testid ?? null,
+      );
+      const named = trigger
+        ? await kindsNamed(page, trigger)
+        : await page.evaluate(() =>
+            [
+              ...document.querySelectorAll(
+                "[data-testid=canvas-chips] > .cpv-chip",
+              ),
+            ]
+              .map((chip) => chip.textContent)
+              .join(" "),
+          );
       for (const kind of ["HTML", "SVG", "Image", "Markdown", "URL"])
-        assert.ok(named.includes(kind), `${kind} in ${JSON.stringify(chips)}`);
+        assert.ok(named.includes(kind), `${kind} in ${named}`);
 
       // Opening the Pages menu puts focus in it; the arrows, Home and End
       // move it, and Enter picks a page.

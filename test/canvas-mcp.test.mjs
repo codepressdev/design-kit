@@ -334,6 +334,7 @@ test("a client without MCP Apps gets tools with no ui link, and answers with the
       "canvas_list_pages",
       "canvas_remove_page",
       "canvas_show",
+      "canvas_share",
     ],
   );
   for (const each of tools) assert.equal(each._meta, undefined, each.name);
@@ -1390,6 +1391,8 @@ function events(port) {
         while ((at = buffer.indexOf("\n\n")) !== -1) {
           const block = buffer.slice(0, at);
           buffer = buffer.slice(at + 2);
+          // Only the canvas's state; `share` events say how sharing goes.
+          if (!block.split("\n").includes("event: state")) continue;
           const data = block
             .split("\n")
             .find((line) => line.startsWith("data: "));

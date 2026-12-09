@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import nodePath from "node:path";
 
+import { isPrivatePath } from "./account.mjs";
 import { isInside, toKey } from "./paths.mjs";
 import { EXPORT_MARK } from "./viewer-shell.mjs";
 
@@ -403,6 +404,9 @@ export function discoverPages({ roots, urls = [], layoutFile }) {
             continue;
           }
         } else if (!entry.isFile()) continue;
+        // The sign-in file, under any name (a link to it named page.html),
+        // is never a page: never shown, served or uploaded.
+        if (isPrivatePath(full)) continue;
         add(full, rel);
       }
     };

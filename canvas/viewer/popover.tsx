@@ -2,7 +2,8 @@
  * A small popover: a trigger and a panel under it, closed by a click
  * outside, Escape (focus back on the trigger), or the panel asking. A menu
  * (`role="menu"`) takes focus when it opens, on its checked item or else its
- * first, and moves it with the arrow keys, Home and End.
+ * first, and moves it with the arrow keys, Home and End. A dialog with
+ * `takeFocus` puts focus on its panel.
  */
 import {
   useEffect,
@@ -56,6 +57,8 @@ export function Popover({
   triggerClassName = "cpv-action",
   role = "dialog",
   testId,
+  fixed = false,
+  takeFocus = false,
 }: {
   /** The trigger's content; the popover draws the button. */
   trigger: (open: boolean) => ReactNode;
@@ -67,6 +70,12 @@ export function Popover({
   triggerClassName?: string;
   role?: "dialog" | "menu";
   testId?: string;
+  /** Placed against the window under the trigger, for a trigger inside a
+   *  box that clips (the bar's chips): never cut off by it. */
+  fixed?: boolean;
+  /** A dialog that takes focus when it opens (its panel), so a keyboard or
+   *  screen reader is in it at once. */
+  takeFocus?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -74,10 +83,27 @@ export function Popover({
   const panel = useRef<HTMLDivElement>(null);
   const [shift, setShift] = useState(0);
   const id = useId();
+  const [at, setAt] = useState<{ top: number; left: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!open || !fixed) {
+      setAt(null);
+      return;
+    }
+    const trigger = button.current?.getBoundingClientRect();
+    const width = panel.current?.offsetWidth ?? 0;
+    if (!trigger) return;
+    const room = document.documentElement.clientWidth - EDGE;
+    setAt({
+      top: Math.round(trigger.bottom + 6),
+      left: Math.round(
+        Math.max(EDGE, Math.min(trigger.right - width, room - width)),
+      ),
+    });
+  }, [open, fixed]);
   // Kept inside the window: a panel that would run off a side (a phone's
   // Pages menu) slides back in.
   useLayoutEffect(() => {
-    if (!open) {
+    if (!open || fixed) {
       setShift(0);
       return;
     }
@@ -88,15 +114,22 @@ export function Popover({
     const room = document.documentElement.clientWidth - EDGE;
     const next = left < EDGE ? EDGE - left : right > room ? room - right : 0;
     if (Math.abs(next - shift) > 0.5) setShift(next);
-  }, [open, shift]);
+  }, [open, shift, fixed]);
+  const placed = at !== null;
   useEffect(() => {
-    if (!open || role !== "menu") return;
+    // A placed panel takes focus once it has its place (it is hidden, and
+    // cannot hold focus, until then).
+    if (!open || (fixed && !placed)) return;
+    if (role !== "menu") {
+      if (takeFocus) panel.current?.focus();
+      return;
+    }
     const items = menuItems(panel.current);
     (
       items.find((item) => item.getAttribute("aria-checked") === "true") ??
       items[0]
     )?.focus();
-  }, [open, role]);
+  }, [open, role, fixed, placed, takeFocus]);
   useEffect(() => {
     if (!open) return;
     const onPointer = (event: PointerEvent) => {
@@ -137,9 +170,22 @@ export function Popover({
       {open ? (
         <div
           ref={panel}
-          style={shift ? { transform: `translateX(${shift}px)` } : undefined}
+          style={
+            fixed
+              ? {
+                  position: "fixed",
+                  right: "auto",
+                  top: at?.top ?? 0,
+                  left: at?.left ?? 0,
+                  visibility: at ? undefined : "hidden",
+                }
+              : shift
+                ? { transform: `translateX(${shift}px)` }
+                : undefined
+          }
           id={id}
           role={role}
+          tabIndex={takeFocus && role !== "menu" ? -1 : undefined}
           onKeyDown={role === "menu" ? onMenuKey : undefined}
           aria-label={label}
           className={`cpv-panel ${panelClassName}`}

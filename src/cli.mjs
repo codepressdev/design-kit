@@ -63,6 +63,10 @@ const USAGE = `usage: design-kit <command> [options]
       [--port <n>] [--open] [--title <text>]
   canvas build [paths|urls…] --out <file.html>
                     write the canvas as one HTML file that opens offline
+  canvas share [paths|urls…]
+                    share the canvas with your team on CodePress: sign in
+                    in the browser if needed, then print the team link
+  canvas logout     forget the CodePress sign-in kept on this machine
   kit <info|find|show|compose> ...
                     look up and compose from a kit (\`design-kit kit --help\`)
       kit compose … --canvas <folder> [--out <file in it>]
@@ -289,12 +293,33 @@ async function placeComposedPage({ root, out, frame, kitDir }, io) {
     );
 }
 
+/**
+ * The files a kit command reads from the command line (`--img`, `--page`,
+ * `--slot <name>=<file>`): never the CodePress sign-in, under any name or
+ * link, which would land in the page it writes.
+ */
+async function refuseSignInFiles(argv) {
+  const { isPrivatePath } = await import("./canvas/account.mjs");
+  for (let at = 0; at < argv.length - 1; at += 1) {
+    const flag = argv[at];
+    if (flag !== "--img" && flag !== "--page" && flag !== "--slot") continue;
+    const value = argv[at + 1];
+    const given =
+      flag === "--slot" ? value.slice(value.indexOf("=") + 1) : value;
+    if (given && existsSync(given) && isPrivatePath(resolve(given)))
+      throw new ConfigError(
+        `${flag} ${value}: that is the CodePress sign-in file; it is never put on a page.`,
+      );
+  }
+}
+
 async function kitCommand(
   argv,
   env,
   io = { out: console.log, err: console.error },
 ) {
   const { run } = await import("./kit.mjs");
+  await refuseSignInFiles(argv);
   let defaultDir = resolve("design-kit");
   if (!argv.includes("--kit") && !env.DESIGN_KIT_DIR) {
     try {

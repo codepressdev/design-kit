@@ -2,8 +2,13 @@
  * `canvas.json`, the canvas's saved layout:
  *
  *     { "version": 1, "title"?: string,
+ *       "share"?: { "canvas_id", "share_url", "org" },
  *       "pages": [{ "key", "title"?, "viewport"?: { width, height? },
  *                   "placement"?: { x, y } }] }
+ *
+ * `share` is the team link "Share with your team" made (its canvas id, link
+ * and the organization's slug), so sharing again updates the same link. It
+ * never holds a token.
  *
  * Its pages are listed in canvas order. An entry outlives its file, so a page
  * deleted and made again comes back where it was. A file that is not JSON,
@@ -38,6 +43,25 @@ export function cleanPlacement(value) {
   return finite(value.x) && finite(value.y)
     ? { x: Math.round(value.x), y: Math.round(value.y) }
     : undefined;
+}
+
+const SHARE_FIELDS = ["canvas_id", "share_url", "org"];
+
+/** A `share` entry with its three strings, or undefined. */
+export function cleanShare(value) {
+  if (!value || typeof value !== "object") return undefined;
+  if (
+    !SHARE_FIELDS.every(
+      (field) => typeof value[field] === "string" && value[field],
+    )
+  )
+    return undefined;
+  if (
+    !/^https:\/\//.test(value.share_url) &&
+    !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(value.share_url)
+  )
+    return undefined;
+  return Object.fromEntries(SHARE_FIELDS.map((field) => [field, value[field]]));
 }
 
 /** `{ width, height? }` rounded, or undefined when `value` has no width. */
@@ -103,6 +127,8 @@ export function parseLayout(text, name = "canvas.json") {
   const layout = { version: LAYOUT_VERSION, pages };
   if (typeof data.title === "string" && data.title.trim())
     layout.title = data.title.trim();
+  const share = cleanShare(data.share);
+  if (share) layout.share = share;
   return { status: "ok", layout };
 }
 
@@ -133,6 +159,8 @@ export function readLayout(file) {
 export function serializeLayout(layout) {
   const out = { version: LAYOUT_VERSION };
   if (layout.title) out.title = layout.title;
+  const share = cleanShare(layout.share);
+  if (share) out.share = share;
   out.pages = layout.pages.map((page) => {
     const entry = { key: page.key };
     if (page.title) entry.title = page.title;
