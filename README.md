@@ -894,7 +894,12 @@ info popover. A page's key is its path relative to the folder.
   allows it is framed; one that refuses, or cannot be reached, is a card with
   **Open in browser**. claude.ai refuses, so to see a Claude artifact on the
   canvas save its code as a `.jsx` file, or paste it with **+ Add → Paste
-  code**.
+  code**. The canvas checks public URLs once per run (a HEAD, or a GET whose
+  body it never reads) and never checks a private address: a host, or a
+  redirect's host, that resolves to a loopback, private, link-local or
+  carrier-grade NAT address is not asked and shows as a card. So a local dev
+  server's URL (`http://localhost:3000`) is a card too; open it in the
+  browser, or give the canvas the page's files instead.
 
 - **Live reload.** Editing a file redraws its page in place; deleting it takes
   it off the canvas. A page keeps its place across edits, and across a delete

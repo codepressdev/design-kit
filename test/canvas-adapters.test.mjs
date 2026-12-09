@@ -19,6 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
+import { connect as netConnect, isIP } from "node:net";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import { after, test } from "node:test";
@@ -45,7 +46,14 @@ import {
   resolveRoots,
 } from "../src/canvas/discover.mjs";
 import { pageDocument } from "../src/canvas/documents.mjs";
-import { checkFraming, framingFromHeaders } from "../src/canvas/framing.mjs";
+import {
+  askPinned,
+  checkFraming,
+  framingFromHeaders,
+  isPrivateAddress,
+  pinnedLookup,
+  PRIVATE_ADDRESS_REASON,
+} from "../src/canvas/framing.mjs";
 import { startCanvasServer, uploadName } from "../src/canvas/server.mjs";
 
 const React = await import("react");
@@ -259,14 +267,24 @@ test("framing: X-Frame-Options and frame-ancestors refuse, anything else allows"
   assert.equal(framingFromHeaders(h({}), 404).frame, "refused");
 });
 
-/** A local site answering every request with `headers`, and whether it was
- *  asked with HEAD. Closed after the test. */
-async function site(headers, { refuseHead = false } = {}) {
+/** A local site answering every request with `headers` (or `answer`
+ *  status and headers, for a redirect), and the methods it was asked with.
+ *  `url` names it as `host` (default 127.0.0.1); closed after the test. */
+async function site(
+  headers,
+  { refuseHead = false, host = "127.0.0.1", answer } = {},
+) {
   const methods = [];
+  const hosts = [];
   const server = createServer((request, response) => {
     methods.push(request.method);
+    hosts.push(request.headers.host);
     if (refuseHead && request.method === "HEAD") {
       response.writeHead(405);
+      return response.end();
+    }
+    if (answer) {
+      response.writeHead(answer.status, answer.headers);
       return response.end();
     }
     response.writeHead(200, { "Content-Type": "text/html", ...headers });
@@ -274,24 +292,304 @@ async function site(headers, { refuseHead = false } = {}) {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   after(() => new Promise((resolve) => server.close(resolve)));
-  return { url: `http://127.0.0.1:${server.address().port}/`, methods };
+  const { port } = server.address();
+  return { url: `http://${host}:${port}/`, port, methods, hosts };
+}
+
+/** A local listener that must never be asked: `hits` lists what reached it. */
+async function forbiddenListener(host = "127.0.0.1") {
+  const hits = [];
+  const server = createServer((request, response) => {
+    hits.push(`${request.method} ${request.url}`);
+    response.writeHead(200, { "Content-Type": "text/html" });
+    response.end("<p>private</p>");
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, host, resolve);
+  });
+  after(() => new Promise((resolve) => server.close(resolve)));
+  return { port: server.address().port, hits };
+}
+
+/**
+ * A stand-in network for `checkFraming`, so its tests stay offline: a host
+ * resolves to `answers[host]` (an address or a list; default a public
+ * documentation address, 203.0.113.10), and every connection goes to the
+ * local site listening on the URL's port. Lists each lookup and the address
+ * each connection was pinned to.
+ */
+function standInNet(answers = {}) {
+  const lookups = [];
+  const connections = [];
+  return {
+    lookups,
+    connections,
+    lookup: async (hostname) => {
+      lookups.push(hostname);
+      const answer = answers[hostname] ?? "203.0.113.10";
+      return (Array.isArray(answer) ? answer : [answer]).map((address) => ({
+        address,
+        family: isIP(address),
+      }));
+    },
+    connect: ({ address, port }) => {
+      connections.push(address);
+      return netConnect(port, "127.0.0.1");
+    },
+  };
 }
 
 test("checkFraming asks a site: DENY is refused, a plain site allowed, none unknown", async () => {
-  const denied = await site({ "X-Frame-Options": "DENY" });
-  assert.deepEqual(await checkFraming(denied.url), {
+  const net = standInNet();
+  const denied = await site(
+    { "X-Frame-Options": "DENY" },
+    { host: "denied.site.lan" },
+  );
+  assert.deepEqual(await checkFraming(denied.url, net), {
     frame: "refused",
     reason: "X-Frame-Options: DENY",
   });
   assert.deepEqual(denied.methods, ["HEAD"]);
-  const open = await site({}, { refuseHead: true });
-  assert.deepEqual(await checkFraming(open.url), { frame: "allowed" });
+  const open = await site({}, { refuseHead: true, host: "open.site.lan" });
+  assert.deepEqual(await checkFraming(open.url, net), { frame: "allowed" });
   assert.deepEqual(open.methods, ["HEAD", "GET"]);
-  // A site that cannot be reached.
-  const unreachable = await checkFraming("https://site.example/", {
-    fetchImpl: () => Promise.reject(new TypeError("fetch failed")),
+  // Each request went to the address its lookup answered, looked up once.
+  assert.deepEqual(net.lookups, [
+    "denied.site.lan",
+    "open.site.lan",
+    "open.site.lan",
+  ]);
+  assert.ok(net.connections.every((address) => address === "203.0.113.10"));
+  // A site that cannot be reached: a reserved name, or one not found.
+  assert.equal(
+    (await checkFraming("https://site.example/", net)).frame,
+    "unknown",
+  );
+  const notFound = await checkFraming("https://nowhere.site.lan/", {
+    ...net,
+    lookup: () => Promise.reject(new Error("ENOTFOUND")),
   });
-  assert.equal(unreachable.frame, "unknown");
+  assert.deepEqual(notFound, {
+    frame: "unknown",
+    reason: "the site could not be reached",
+  });
+});
+
+test("private addresses: loopback, private, link-local, unspecified, CGNAT and mapped", () => {
+  for (const address of [
+    "127.0.0.1",
+    "127.8.9.10",
+    "10.0.0.1",
+    "172.16.0.1",
+    "172.31.255.255",
+    "192.168.1.1",
+    "169.254.169.254",
+    "100.64.0.1",
+    "100.127.255.255",
+    "0.0.0.0",
+    "::",
+    "::1",
+    "[::1]",
+    "fc00::1",
+    "fd12:3456::1",
+    "fe80::1",
+    "fe80::1%en0",
+    "::ffff:127.0.0.1",
+    "::ffff:7f00:1",
+    "0:0:0:0:0:ffff:a9fe:a9fe",
+    "0::FFFF:7F00:1",
+    "0:0:0:0:0:0:0:1",
+    "::ffff:10.0.0.1",
+    "not an address",
+  ])
+    assert.equal(isPrivateAddress(address), true, address);
+  for (const address of [
+    "8.8.8.8",
+    "203.0.113.10",
+    "172.32.0.1",
+    "100.128.0.1",
+    "169.255.0.1",
+    "2606:4700::1111",
+    "::ffff:8.8.8.8",
+  ])
+    assert.equal(isPrivateAddress(address), false, address);
+});
+
+test("the pinned lookup answers with the checked address in both shapes", () => {
+  const lookup = pinnedLookup("203.0.113.10", 4);
+  let answered;
+  lookup("site.lan", { all: true }, (error, list) => (answered = list));
+  assert.deepEqual(answered, [{ address: "203.0.113.10", family: 4 }]);
+  lookup("site.lan", {}, (error, address, family) => {
+    answered = [address, family];
+  });
+  assert.deepEqual(answered, ["203.0.113.10", 4]);
+  lookup("site.lan", (error, address) => (answered = address));
+  assert.equal(answered, "203.0.113.10");
+});
+
+test("a pinned request connects to the checked address, not what DNS says of the host", async () => {
+  // Node's own connection, no stand-in: `pinned.site.lan` is never looked
+  // up, so the request can only reach the site through the pinned address.
+  const local = await site({ "X-Frame-Options": "DENY" });
+  const answer = await askPinned(
+    new URL(`http://pinned.site.lan:${local.port}/page`),
+    {
+      method: "HEAD",
+      address: "127.0.0.1",
+      family: 4,
+      signal: AbortSignal.timeout(5_000),
+    },
+  );
+  assert.equal(answer.status, 200);
+  assert.equal(answer.headers["x-frame-options"], "DENY");
+  assert.deepEqual(local.hosts, [`pinned.site.lan:${local.port}`]);
+});
+
+test("a host is looked up once per request: a later, private answer is never used", async () => {
+  // DNS that answers a public address first and a private one after.
+  const answersFor = () => {
+    let calls = 0;
+    const net = standInNet();
+    return {
+      ...net,
+      lookup: async (hostname) => {
+        calls += 1;
+        net.lookups.push(hostname);
+        return [
+          { address: calls === 1 ? "203.0.113.10" : "10.0.0.9", family: 4 },
+        ];
+      },
+    };
+  };
+  const plain = await site({}, { host: "rebind.site.lan" });
+  const once = answersFor();
+  assert.deepEqual(await checkFraming(plain.url, once), { frame: "allowed" });
+  assert.deepEqual(once.lookups, ["rebind.site.lan"]);
+  assert.deepEqual(once.connections, ["203.0.113.10"]);
+  // HEAD refused: the GET after it is checked again, and refused.
+  const headless = await site(
+    {},
+    { refuseHead: true, host: "rebind.site.lan" },
+  );
+  const twice = answersFor();
+  assert.deepEqual(await checkFraming(headless.url, twice), {
+    frame: "unknown",
+    reason: PRIVATE_ADDRESS_REASON,
+  });
+  assert.deepEqual(twice.connections, ["203.0.113.10"]);
+  assert.deepEqual(headless.methods, ["HEAD"]);
+});
+
+test("checkFraming never asks a private address it is named", async () => {
+  const v4 = await forbiddenListener("127.0.0.1");
+  let v6 = null;
+  try {
+    v6 = await forbiddenListener("::1");
+  } catch {
+    // No IPv6 loopback on this machine: the [::1] URL is still refused.
+  }
+  const urls = [
+    `http://127.0.0.1:${v4.port}/`,
+    `http://localhost:${v4.port}/`,
+    `http://[::1]:${v6?.port ?? v4.port}/`,
+    `http://[::ffff:127.0.0.1]:${v4.port}/`,
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/",
+    "http://100.64.0.1/",
+    "http://0.0.0.0/",
+  ];
+  for (const url of urls)
+    assert.deepEqual(
+      // The real network: no stand-in lookup or connection.
+      await checkFraming(url, { timeoutMs: 2_000 }),
+      { frame: "unknown", reason: PRIVATE_ADDRESS_REASON },
+      url,
+    );
+  assert.deepEqual(v4.hits, []);
+  assert.deepEqual(v6?.hits ?? [], []);
+});
+
+test("checkFraming refuses a host any of whose addresses is private", async () => {
+  const net = standInNet({
+    "internal.site.lan": "10.1.2.3",
+    "both.site.lan": ["203.0.113.10", "192.168.0.7"],
+    "mapped.site.lan": "::ffff:169.254.169.254",
+  });
+  for (const host of ["internal", "both", "mapped"])
+    assert.deepEqual(await checkFraming(`http://${host}.site.lan/`, net), {
+      frame: "unknown",
+      reason: PRIVATE_ADDRESS_REASON,
+    });
+  assert.deepEqual(net.connections, []);
+});
+
+test("checkFraming follows redirects by hand, and never to a private host", async () => {
+  const victim = await forbiddenListener("127.0.0.1");
+  const net = standInNet({ "internal.site.lan": "10.0.0.5" });
+  const toLoopback = await site(
+    {},
+    {
+      host: "public.site.lan",
+      answer: {
+        status: 302,
+        headers: { Location: `http://127.0.0.1:${victim.port}/` },
+      },
+    },
+  );
+  assert.deepEqual(await checkFraming(toLoopback.url, net), {
+    frame: "unknown",
+    reason: PRIVATE_ADDRESS_REASON,
+  });
+  // Asked once: a refused hop ends the check, with no GET after it.
+  assert.deepEqual(toLoopback.methods, ["HEAD"]);
+  assert.deepEqual(victim.hits, []);
+  const toInternal = await site(
+    {},
+    {
+      host: "public.site.lan",
+      answer: {
+        status: 301,
+        headers: { Location: "http://internal.site.lan/x" },
+      },
+    },
+  );
+  assert.deepEqual(await checkFraming(toInternal.url, net), {
+    frame: "unknown",
+    reason: PRIVATE_ADDRESS_REASON,
+  });
+  // A redirect to a public site is followed, and its answer is the one read.
+  const denied = await site(
+    { "X-Frame-Options": "DENY" },
+    { host: "denied.site.lan" },
+  );
+  const toDenied = await site(
+    {},
+    {
+      host: "moved.site.lan",
+      answer: { status: 308, headers: { Location: denied.url } },
+    },
+  );
+  assert.deepEqual(await checkFraming(toDenied.url, net), {
+    frame: "refused",
+    reason: "X-Frame-Options: DENY",
+  });
+  assert.deepEqual(denied.methods, ["HEAD"]);
+  // At most five redirects.
+  const looping = await site(
+    {},
+    {
+      host: "loop.site.lan",
+      answer: { status: 307, headers: { Location: "/again" } },
+    },
+  );
+  assert.deepEqual(await checkFraming(looping.url, net), {
+    frame: "unknown",
+    reason: "the site redirected too many times",
+  });
+  // HEAD: the first ask and five redirects; then not asked again with GET.
+  assert.equal(looping.methods.length, 6);
 });
 
 /** A stand-in viewer bundle with stand-in runtimes. */
@@ -345,16 +643,21 @@ async function startOn(dir, options = {}) {
 }
 
 test("the server frames a URL page that allows it and makes one with DENY a card", async () => {
-  const denied = await site({ "X-Frame-Options": "DENY" });
-  const open = await site({});
+  const denied = await site(
+    { "X-Frame-Options": "DENY" },
+    { host: "denied.site.lan" },
+  );
+  const open = await site({}, { host: "open.site.lan" });
   const dir = folder("links");
   writeFileSync(nodePath.join(dir, "denied.url"), `${denied.url}\n`);
   writeFileSync(nodePath.join(dir, "open.url"), `${open.url}\n`);
-  // The real check, watched: each one the server starts is kept.
+  // The real check on a stand-in network, watched: each one the server
+  // starts is kept.
+  const net = standInNet();
   const checks = [];
   const server = await startOn(dir, {
     frameCheck: (url) => {
-      const check = checkFraming(url);
+      const check = checkFraming(url, net);
       checks.push(check);
       return check;
     },
@@ -379,6 +682,46 @@ test("the server frames a URL page that allows it and makes one with DENY a card
   server.rescan();
   assert.equal(checks.length, 2);
   assert.deepEqual(denied.methods, ["HEAD"]);
+});
+
+/** `.url` files naming private addresses, and a listener they must not
+ *  reach; `forbidden.hits` lists what reached it. */
+async function privateLinks(name) {
+  const forbidden = await forbiddenListener("127.0.0.1");
+  const dir = folder(name);
+  const urls = {
+    "loopback.url": `http://127.0.0.1:${forbidden.port}/`,
+    "metadata.url": "http://169.254.169.254/",
+    "lan.url": "http://10.0.0.1/",
+    "ipv6-loopback.url": `http://[::1]:${forbidden.port}/`,
+  };
+  for (const [file, url] of Object.entries(urls))
+    writeFileSync(nodePath.join(dir, file), `${url}\n`);
+  return { dir, forbidden, keys: Object.keys(urls) };
+}
+
+test("the server never asks a private address a .url file names: each is a link card", async () => {
+  const { dir, forbidden, keys } = await privateLinks("private-links");
+  // The real check, on the real network.
+  const checks = [];
+  const server = await startOn(dir, {
+    frameCheck: (url) => {
+      const check = checkFraming(url, { timeoutMs: 2_000 });
+      checks.push(check);
+      return check;
+    },
+  });
+  assert.equal(checks.length, keys.length);
+  await Promise.all(checks);
+  await new Promise((resolve) => setImmediate(resolve));
+  const pages = server.model.state().pages;
+  assert.deepEqual(pages.map((page) => page.key).sort(), [...keys].sort());
+  for (const page of pages) {
+    assert.equal(page.kind, "link", page.key);
+    assert.equal(page.frame, "unknown", page.key);
+    assert.equal(page.frameReason, PRIVATE_ADDRESS_REASON, page.key);
+  }
+  assert.deepEqual(forbidden.hits, []);
 });
 
 test("a JSX page's document loads its runtime from the server, cached by hash", async () => {
@@ -533,4 +876,29 @@ test("canvas build puts each page runtime in the file once, and asks each URL", 
   });
   assert.doesNotMatch(plainResult.html, /"runtimes"/);
   assert.equal(existsSync(nodePath.join(plain, "canvas.json")), false);
+});
+
+test("canvas build never asks a private address a .url file names", async () => {
+  const { dir, forbidden, keys } = await privateLinks("build-private");
+  const { roots, urls } = resolveRoots([dir]);
+  // No stand-in check: the build's own, on the real network.
+  const result = await buildCanvasHtml({
+    roots,
+    urls,
+    layoutFile: layoutPath(roots),
+    viewerDir: stubViewer(),
+  });
+  const config = JSON.parse(
+    /<script type="application\/json" id="cpc-viewer-config">([\s\S]*?)<\/script>/.exec(
+      result.html,
+    )[1],
+  );
+  const pages = config.state.pages;
+  assert.deepEqual(pages.map((page) => page.key).sort(), [...keys].sort());
+  for (const page of pages) {
+    assert.equal(page.kind, "link", page.key);
+    assert.equal(page.frame, "unknown", page.key);
+    assert.equal(page.frameReason, PRIVATE_ADDRESS_REASON, page.key);
+  }
+  assert.deepEqual(forbidden.hits, []);
 });

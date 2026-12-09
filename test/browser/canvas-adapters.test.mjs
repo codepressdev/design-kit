@@ -25,6 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -35,6 +36,7 @@ import { chromium, webkit } from "@playwright/test";
 import { buildRuntimes, buildViewer } from "../../scripts/build-canvas.mjs";
 import { canvasCommand } from "../../src/canvas/cli.mjs";
 import { layoutPath, resolveRoots } from "../../src/canvas/discover.mjs";
+import { checkFraming } from "../../src/canvas/framing.mjs";
 import { startCanvasServer } from "../../src/canvas/server.mjs";
 
 const scratch = mkdtempSync(
@@ -262,16 +264,28 @@ test(
   },
 );
 
-/** A local site answering with `headers`. */
-async function site(headers, body) {
+/** A local site answering with `headers`, named as `host`. The canvas's
+ *  framing check never asks a private address, so each site is given a
+ *  public-looking name: the check's lookup answers a public address and its
+ *  connection goes to the local site, and the browser maps the name to this
+ *  machine (`--host-resolver-rules`). */
+async function site(host, headers, body) {
   const server = createServer((_request, response) => {
     response.writeHead(200, { "Content-Type": "text/html", ...headers });
     response.end(body);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   after(() => new Promise((resolve) => server.close(resolve)));
-  return `http://127.0.0.1:${server.address().port}/`;
+  return `http://${host}:${server.address().port}/`;
 }
+
+/** The framing check, on a network where every host is public and each
+ *  connection reaches the local site on the URL's port. */
+const standInFrameCheck = (url) =>
+  checkFraming(url, {
+    lookup: async () => [{ address: "203.0.113.10", family: 4 }],
+    connect: ({ port }) => netConnect(port, "127.0.0.1"),
+  });
 
 test(
   "a URL page with X-Frame-Options: DENY is a link card; an embeddable one is framed",
@@ -279,15 +293,20 @@ test(
   { timeout: 60_000 },
   async () => {
     const denied = await site(
+      "denied.canvas-site",
       { "X-Frame-Options": "DENY" },
       "<p>never shown</p>",
     );
-    const open = await site({}, '<h1 id="site">Embeddable site</h1>');
+    const open = await site(
+      "open.canvas-site",
+      {},
+      '<h1 id="site">Embeddable site</h1>',
+    );
     const dir = join(scratch, "links");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "denied.url"), `${denied}\n`);
     writeFileSync(join(dir, "open.url"), `${open}\n`);
-    // The real check (no stand-in), against the two local sites.
+    // The real check against the two local sites, under public names.
     const { roots, urls } = resolveRoots([dir]);
     const server = await startCanvasServer({
       roots,
@@ -296,9 +315,12 @@ test(
       port: 0,
       viewerDir,
       debounceMs: 30,
+      frameCheck: standInFrameCheck,
     });
     after(() => server.close());
-    const browser = await chromium.launch();
+    const browser = await chromium.launch({
+      args: ["--host-resolver-rules=MAP *.canvas-site 127.0.0.1"],
+    });
     try {
       const { context } = await offlineContext(browser, [
         server.url,
