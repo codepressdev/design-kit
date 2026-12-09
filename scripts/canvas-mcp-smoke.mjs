@@ -2,11 +2,16 @@
 /**
  * `design-kit canvas mcp` as an agent runs it, on any OS (the Windows CI
  * job runs it): starts `bin/design-kit.mjs canvas mcp artifacts` in a
- * scratch folder, speaks MCP over its stdin and stdout, adds a page (which
- * opens the canvas on 127.0.0.1), reads the canvas's state at the address
- * the answer gave, checks that a device name (`nul.html`) is refused and
- * nothing is written outside the folder, then ends stdin and expects the
- * process to exit 0 and give its viewer up.
+ * scratch folder, speaks MCP over its stdin and stdout, checks the tool
+ * list (the five canvas tools and `canvas_share`), adds a page (which opens
+ * the canvas on 127.0.0.1), reads the canvas's state at the address the
+ * answer gave and the MCP App resource (`ui://design-kit/canvas`), checks
+ * that a device name (`nul.html`) is refused and nothing is written outside
+ * the folder, then ends stdin and expects the process to exit 0 and give its
+ * viewer up.
+ *
+ * `DESIGN_KIT_BIN` runs another copy's bin, such as an installed package's
+ * (scripts/canvas-cli-smoke.mjs does).
  */
 import { spawn } from "node:child_process";
 import {
@@ -21,7 +26,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const bin = fileURLToPath(new URL("../bin/design-kit.mjs", import.meta.url));
+const bin =
+  process.env.DESIGN_KIT_BIN ||
+  fileURLToPath(new URL("../bin/design-kit.mjs", import.meta.url));
+const TOOLS = [
+  "canvas_add_page",
+  "canvas_list_pages",
+  "canvas_remove_page",
+  "canvas_share",
+  "canvas_show",
+  "canvas_update_page",
+];
 const scratch = mkdtempSync(
   join(process.env.TMPDIR || tmpdir(), "design-kit-mcp-smoke-"),
 );
@@ -96,6 +111,10 @@ try {
   child.stdin.write(
     `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
   );
+  const listed = await call("tools/list", {});
+  const names = (listed.result?.tools ?? []).map((tool) => tool.name).sort();
+  if (JSON.stringify(names) !== JSON.stringify(TOOLS))
+    fail(`tools/list: ${JSON.stringify(names)}`);
   const added = await call("tools/call", {
     name: "canvas_add_page",
     arguments: {
@@ -116,6 +135,11 @@ try {
     else if (page.viewport?.width !== 390)
       fail(`viewport ${JSON.stringify(page.viewport)}`);
   }
+  const app = await call("resources/read", { uri: "ui://design-kit/canvas" });
+  if (!app.result?.contents?.[0]?.text?.includes("Hello"))
+    fail(
+      `the MCP App resource lacks the page: ${JSON.stringify(app).slice(0, 300)}`,
+    );
   const refused = await call("tools/call", {
     name: "canvas_add_page",
     arguments: { title: "nul.html", html: "<p>x</p>" },

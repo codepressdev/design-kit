@@ -5,12 +5,61 @@
 > requests are welcome: a maintainer lands an accepted pull request upstream,
 > and the next sync brings it here. See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
-Your app's real markup for mockups. `design-kit` renders every Storybook story
-and the pages of your running app to static HTML, with the CSS and fonts they
-loaded. The result is a design kit: a folder of snippets and a small,
-dependency-free tool that finds them and composes self-contained pages from
-them. A mockup built from a kit uses the app's own frame and components, so
-you draw only what is new.
+Two tools in one package, with no runtime dependencies:
+
+- **Capture your UI as a kit.** `design-kit` renders every Storybook story and
+  the pages of your running app to static HTML, with the CSS and fonts they
+  loaded. The kit is a folder of snippets and a small tool that composes
+  self-contained mockups from them, so a mockup uses your app's own frame and
+  components and you draw only what is new.
+- **Put any agent's artifacts on a canvas.** `design-kit canvas` lays out a
+  folder of HTML pages, React (JSX/TSX) artifacts, Mermaid diagrams, Markdown,
+  images and URLs on one canvas you can pan and zoom, on your machine. It
+  redraws a page as its file changes. Claude Code, Codex, Cursor and other
+  agents can put pages on it through its MCP server.
+
+It runs on Node 20 or later, on macOS, Linux and Windows. Source, issues and
+releases: [codepressdev/design-kit](https://github.com/codepressdev/design-kit).
+
+## Quick start
+
+### The canvas
+
+```bash
+npx @codepress/design-kit canvas ./artifacts       # http://127.0.0.1:4747
+npx @codepress/design-kit canvas build ./artifacts --out canvas.html
+```
+
+The first command serves every page in the folder (default `.`) at
+<http://127.0.0.1:4747>, or the next free port, which it prints.
+The second writes the whole canvas as one HTML file that opens offline.
+
+| File                                    | Shown as                                                                                          |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `.html`, `.htm`                         | the page, in a sandboxed frame                                                                    |
+| `.jsx`, `.tsx`                          | a React artifact: its default export, with React, `lucide-react`, `recharts` and Tailwind classes |
+| `.mmd`                                  | a Mermaid diagram                                                                                 |
+| `.md`                                   | rendered Markdown                                                                                 |
+| `.svg`, `.png`, `.jpg`, `.webp`, `.gif` | the image                                                                                         |
+| `.url` files, URLs on the command line  | the site, framed when it allows it, otherwise a link card                                         |
+
+Let your agent put its mockups there. With Claude Code:
+
+```bash
+claude mcp add design-kit-canvas -- npx -y @codepress/design-kit canvas mcp ./artifacts
+```
+
+The agent gets `canvas_add_page`, `canvas_update_page`, `canvas_list_pages`,
+`canvas_remove_page`, `canvas_show` and `canvas_share`. Its first call opens
+the canvas, and each answer gives the address. Codex and Cursor setups are in
+[Agents on the canvas](#agents-on-the-canvas-design-kit-canvas-mcp), and the
+canvas itself in [A canvas of a folder](#a-canvas-of-a-folder-design-kit-canvas).
+
+**Share with your team** in the canvas's bar makes it a team-only link on
+[CodePress](https://codepress.dev) that your teammates can open
+([Share with your team](#share-with-your-team)).
+
+### The kit
 
 ```bash
 npm install --save-dev @codepress/design-kit @playwright/test
@@ -20,9 +69,12 @@ npx design-kit capture pages        # the configured pages of the running app
 node design-kit/kit.mjs find button # the kit's own tool, no install needed
 ```
 
-It runs on Node 20 or later. Playwright is a peer dependency, so the capture
-drives the Playwright and Chromium your project already has. The `kit`
-commands need neither.
+Playwright is a peer dependency, so the capture drives the Playwright and
+Chromium your project already has. The `kit` commands and the canvas need
+neither.
+
+Want every screen on one canvas, shareable with your team, and agents that
+build it? → [codepress.dev](https://codepress.dev)
 
 ## Set it up with your agent
 

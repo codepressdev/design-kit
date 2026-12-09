@@ -37,8 +37,6 @@ import {
   pickComponent,
   runArtifact,
 } from "../canvas/runtime/compile.mjs";
-import { pastedFileName, pastedKind } from "../canvas/viewer/paste.ts";
-import { withRuntimes } from "../canvas/viewer/runtimes.ts";
 import { buildCanvasHtml } from "../src/canvas/build.mjs";
 import {
   componentTitle,
@@ -63,8 +61,16 @@ import {
 } from "../src/canvas/framing.mjs";
 import { startCanvasServer, uploadName } from "../src/canvas/server.mjs";
 import { buildCompiler } from "../scripts/build-canvas.mjs";
+import { importTypeScript } from "./helpers/ts-module.mjs";
 
 const React = await import("react");
+// The viewer's own helpers, from their TypeScript source on any Node.
+const { pastedFileName, pastedKind } = await importTypeScript(
+  new URL("../canvas/viewer/paste.ts", import.meta.url),
+);
+const { withRuntimes } = await importTypeScript(
+  new URL("../canvas/viewer/runtimes.ts", import.meta.url),
+);
 
 const scratch = mkdtempSync(
   nodePath.join(process.env.TMPDIR || tmpdir(), "design-kit-canvas-adapters-"),
