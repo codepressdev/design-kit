@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.22.0
+
+### Minor Changes
+
+- 1cbc3a4: The design kit now ships the canvas CodePress draws its plan and share pages on. `@codepress/design-kit/canvas` has the canvas model and the page bridge, with no React. `@codepress/design-kit/canvas/react` has the `PlanCanvas` component and its pan and zoom hooks. `@codepress/design-kit/canvas/canvas.css` is the stylesheet: its classes start with `cpc-` and its colours come from `--cpc-*` CSS variables you can set to match your theme. React 18 or 19 is an optional peer dependency, needed only for the component. The package still has no runtime dependencies, and nothing else in it changes.
+
 ## 0.21.0
 
 ### Minor Changes
