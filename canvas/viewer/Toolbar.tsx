@@ -10,6 +10,8 @@ import type { PlanCanvasController } from "../src/PlanCanvas.tsx";
 import {
   CheckIcon,
   ChevronDownIcon,
+  CodeIcon,
+  DiagramIcon,
   FileIcon,
   GlobeIcon,
   ImageIcon,
@@ -27,6 +29,8 @@ const KIND_ICON: Record<PageKind, () => ReactNode> = {
   svg: ImageIcon,
   image: ImageIcon,
   markdown: TextIcon,
+  jsx: CodeIcon,
+  mermaid: DiagramIcon,
   link: GlobeIcon,
 };
 

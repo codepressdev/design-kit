@@ -12,6 +12,8 @@ import nodePath from "node:path";
 
 import { escapeHtml, renderMarkdown } from "./markdown.mjs";
 import { isInside } from "./paths.mjs";
+import { runtimeFor } from "./runtime.mjs";
+import { scriptJson } from "./viewer-shell.mjs";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -73,6 +75,36 @@ function markdownDocument(page, source) {
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(page.title)}</title><style>${MARKDOWN_STYLE}</style>
 </head><body><main>${renderMarkdown(source)}</main></body></html>`;
+}
+
+/** The attribute that marks a page's runtime script. In an export the tag
+ *  has no `src`: the viewer puts the runtime, held once in the file, in its
+ *  place (`withRuntimes`). */
+export const RUNTIME_ATTR = "data-cpc-runtime";
+
+const RUNTIME_PAGE_STYLE = {
+  jsx: "html,body{margin:0}",
+  mermaid:
+    'html{color-scheme:light}html,body{margin:0;background:#fff}#root{padding:24px;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}#root>svg{display:block;margin:0 auto;max-width:100%;height:auto}',
+};
+
+/**
+ * The page a JSX or Mermaid file runs in: its source (as JSON, so no text
+ * in it can end the script) and the runtime that draws it, from `src`
+ * (live), or the export's placeholder.
+ */
+function runtimeDocument(page, source, runtimeSrc) {
+  const name = runtimeFor(page.kind);
+  const file = page.file ? nodePath.basename(page.file) : page.key;
+  const src = runtimeSrc ? ` src="${escapeHtml(runtimeSrc)}"` : "";
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(page.title)}</title>
+<style>${RUNTIME_PAGE_STYLE[name]}</style>
+<script type="application/json" id="cpc-page-source">${scriptJson({ file, source })}</script>
+</head><body><div id="root"></div>
+<script${src} ${RUNTIME_ATTR}="${name}"></script>
+</body></html>`;
 }
 
 /** `html` with `tag` right after its `<head>` (or `<html>`), else first. */
@@ -187,11 +219,12 @@ function inlineCssUrls(css, dir, resolveAsset) {
  * A page's document. `baseHref` (live) is the URL path its folder is served
  * at, put in a `<base>` so relative files load; `inline` (an export) puts
  * those files in the document instead. `rootReal` is the real path of the
- * page's root.
+ * page's root. `runtimeSrc(name)` (live) is where a JSX or Mermaid page
+ * loads its runtime from.
  */
 export function pageDocument(
   page,
-  { baseHref, fileHref, inline = false, rootReal } = {},
+  { baseHref, fileHref, inline = false, rootReal, runtimeSrc } = {},
 ) {
   switch (page.kind) {
     case "html": {
@@ -212,6 +245,13 @@ export function pageDocument(
         html = insertAtHeadStart(html, `<base href="${escapeHtml(baseHref)}">`);
       return html;
     }
+    case "jsx":
+    case "mermaid":
+      return runtimeDocument(
+        page,
+        readFileSync(page.file, "utf8"),
+        inline ? null : (runtimeSrc?.(runtimeFor(page.kind)) ?? null),
+      );
     default:
       return null;
   }

@@ -6,7 +6,8 @@
  * `allow-same-origin`), from its document as `srcdoc` with the canvas's
  * bridge, as CodePress draws its pages: a page's script runs with an opaque
  * origin and cannot reach this page's DOM, storage or the server's writes. A
- * link page is a card that opens the link in a new tab.
+ * URL page is framed when its site allows it (the CLI asked it), and is
+ * otherwise a card that opens the link in a new tab.
  */
 import {
   useCallback,
@@ -66,6 +67,36 @@ function hostOf(url: string): string {
   }
 }
 
+/** claude.ai and its published-artifact hosts. */
+function isClaudeArtifactHost(url: string): boolean {
+  const host = hostOf(url).toLowerCase();
+  return /(^|\.)claude\.(ai|site)$/.test(host);
+}
+
+/** Whether a URL page is drawn in a frame: its site said it may be, and it
+ *  is not this canvas's own origin (a page there could reach the viewer). */
+export function frameable(page: ViewerPage, origin: string): boolean {
+  if (page.kind !== "link" || !page.url || page.frame !== "allowed")
+    return false;
+  try {
+    const url = new URL(page.url);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.origin !== origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Why a URL page is a card, as its card says it. */
+function linkCardWhy(page: ViewerPage): string | null {
+  if (page.frame === "refused") return "This site doesn't allow framing.";
+  if (page.frame === "unknown")
+    return "Couldn't reach this site to show it here.";
+  return null;
+}
+
 function LinkCard({
   page,
   style,
@@ -75,17 +106,35 @@ function LinkCard({
   style?: CSSProperties;
   className?: string;
 }) {
+  const why = linkCardWhy(page);
+  const claude = page.url ? isClaudeArtifactHost(page.url) : false;
   return (
     <div
       style={style}
       className={`cpv-link-card ${className}`}
       data-testid="canvas-link-card"
+      data-frame={page.frame}
     >
       <span className="cpv-link-card-icon">
         <GlobeIcon />
       </span>
       <p className="cpv-link-card-title">{page.title}</p>
       {page.url ? <p className="cpv-muted">{hostOf(page.url)}</p> : null}
+      {why ? (
+        <p
+          className="cpv-link-card-hint"
+          title={page.frameReason}
+          data-testid="canvas-link-why"
+        >
+          {why}
+        </p>
+      ) : null}
+      {claude && page.frame !== "allowed" ? (
+        <p className="cpv-link-card-hint" data-testid="canvas-link-claude-hint">
+          To see a Claude artifact here, save its code as a .jsx file in the
+          folder, or paste it with + Add → Paste code.
+        </p>
+      ) : null}
       {page.url ? (
         <a
           href={page.url}
@@ -371,6 +420,18 @@ export function App({ config }: { config: ViewerConfig }) {
     },
     [config, notify],
   );
+  const onPasteCode = useCallback(
+    async (name: string, text: string) => {
+      const result = await addFile(
+        config,
+        new File([text], name, { type: "text/plain" }),
+      );
+      if (result.error) notify(result.error, "error");
+      else notify(`Added ${result.name}`);
+      return !result.error;
+    },
+    [config, notify],
+  );
   const onLink = useCallback(
     async (url: string) => {
       const result = await addLink(config, url.trim());
@@ -449,8 +510,10 @@ export function App({ config }: { config: ViewerConfig }) {
         ]
           .filter(Boolean)
           .join(" · ");
+        const framed = frameable(page, window.location.origin);
+        const linkState = framed ? "framed" : (page.frame ?? "card");
         return {
-          key: `${page.key}|${page.kind === "link" ? "link" : ready ? `v${ready.version}` : (doc?.status ?? "loading")}`,
+          key: `${page.key}|${page.kind === "link" ? `link-${linkState}` : ready ? `v${ready.version}` : (doc?.status ?? "loading")}`,
           id: page.key,
           title: page.title,
           meta: meta || null,
@@ -489,6 +552,25 @@ export function App({ config }: { config: ViewerConfig }) {
             </>
           ),
           render: (frame) => {
+            if (page.kind === "link" && framed)
+              return (
+                <iframe
+                  ref={frame.ref}
+                  style={{ ...frame.style, ...frame.reveal, ...PAGE_PAPER }}
+                  onLoad={frame.onLoad}
+                  title={page.title}
+                  src={page.url}
+                  // Its own origin, never this one (`frameable`): its
+                  // scripts, forms and links work as on the site.
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+                  referrerPolicy="no-referrer"
+                  className="cpv-site-frame"
+                  data-testid="canvas-site-frame"
+                  data-key={page.key}
+                />
+              );
+            // Refused, unreachable, or still being asked: a card, so a site
+            // that is slow to answer is never a blank frame.
             if (page.kind === "link")
               return <LinkCard page={page} style={frame.style} />;
             if (ready)
@@ -552,6 +634,7 @@ export function App({ config }: { config: ViewerConfig }) {
         connection={connection}
         onFiles={onFiles}
         onLink={onLink}
+        onPasteCode={onPasteCode}
       />
       <CanvasToolbar title={state.title} canvas={view} pages={state.pages} />
       {/* Lasting warnings sit in the page's flow, above the canvas, so the
@@ -588,7 +671,7 @@ export function App({ config }: { config: ViewerConfig }) {
             <p className="cpv-panel-title">No pages yet</p>
             <p className="cpv-muted">
               {canAdd
-                ? "Drop .html, .svg, .md or image files here, paste a URL, or save files into the folder."
+                ? "Drop .html, .jsx, .svg, .md or image files here, paste a URL or code with + Add, or save files into the folder."
                 : "This canvas has no pages."}
             </p>
           </div>

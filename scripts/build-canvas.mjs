@@ -12,25 +12,41 @@
  * - `viewer.js` and `viewer.css`, the local canvas viewer
  *   (`design-kit canvas`, `canvas/viewer`): one browser bundle with React in
  *   it, minified, so `npx @codepress/design-kit canvas` needs no build step
- *   and the package keeps no runtime dependencies.
+ *   and the package keeps no runtime dependencies;
+ * - `runtime/jsx.js.br` and `runtime/mermaid.js.br`, what a JSX or Mermaid
+ *   page loads in its frame (`canvas/runtime`): each one classic script,
+ *   minified and stored Brotli-compressed, which the canvas server and
+ *   `canvas build` read with Node's own zlib. They hold React, react-dom,
+ *   lucide-react, recharts, Tailwind's browser build and sucrase, and
+ *   Mermaid: about 1.8 MB and 3 MB as scripts, which would not fit the
+ *   package's size budget uncompressed.
  *
  * `buildCanvas({ outdir, declarations: false })` is what the canvas's tests
  * load the modules from: the same bundle, without the declarations.
  *
- * `buildViewer({ outdir })` writes the viewer's two files alone, which the
- * canvas server does in the monorepo when they are missing.
+ * `buildViewer({ outdir })` writes the viewer's two files alone, and
+ * `buildRuntimes({ outdir })` the page runtimes alone, which the canvas
+ * server does in the monorepo when they are missing.
  *
  * Usage: node scripts/build-canvas.mjs [--out <dir>]
  */
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const src = join(root, "canvas", "src");
 const viewer = join(root, "canvas", "viewer");
+const runtime = join(root, "canvas", "runtime");
+
+/** The page runtimes: name → entry. */
+export const RUNTIME_ENTRIES = {
+  jsx: join(runtime, "jsx.tsx"),
+  mermaid: join(runtime, "mermaid.ts"),
+};
 const require = createRequire(import.meta.url);
 
 /** The packages the canvas leaves to its host. */
@@ -66,6 +82,7 @@ export async function buildCanvas({
   });
   copyFileSync(join(src, "canvas.css"), join(outdir, "canvas.css"));
   await buildViewer({ outdir });
+  await buildRuntimes({ outdir });
   if (declarations) {
     execFileSync(
       process.execPath,
@@ -78,16 +95,18 @@ export async function buildCanvas({
       ],
       { cwd: root, stdio: "inherit" },
     );
-    // The viewer is bundled, not declared: checked, not emitted.
-    execFileSync(
-      process.execPath,
-      [
-        require.resolve("typescript/bin/tsc"),
-        "--project",
-        join(viewer, "tsconfig.json"),
-      ],
-      { cwd: root, stdio: "inherit" },
-    );
+    // The viewer and the page runtimes are bundled, not declared: checked,
+    // not emitted.
+    for (const dir of [viewer, runtime])
+      execFileSync(
+        process.execPath,
+        [
+          require.resolve("typescript/bin/tsc"),
+          "--project",
+          join(dir, "tsconfig.json"),
+        ],
+        { cwd: root, stdio: "inherit" },
+      );
   }
   return outdir;
 }
@@ -112,6 +131,46 @@ export async function buildViewer({
     logLevel: "warning",
   });
   return outdir;
+}
+
+/**
+ * The page runtimes: `runtime/<name>.js.br` in `outdir`, each a minified
+ * classic script (it runs in a sandboxed `srcdoc` frame, with no module
+ * loading), Brotli-compressed. `names` picks some of them.
+ */
+export async function buildRuntimes({
+  outdir = join(root, "dist", "canvas"),
+  names = Object.keys(RUNTIME_ENTRIES),
+} = {}) {
+  const { build } = await import("esbuild");
+  const dir = join(outdir, "runtime");
+  mkdirSync(dir, { recursive: true });
+  for (const name of names) {
+    const result = await build({
+      entryPoints: [RUNTIME_ENTRIES[name]],
+      write: false,
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      target: ["es2022", "chrome111", "safari16.4", "firefox115"],
+      jsx: "automatic",
+      minify: true,
+      define: { "process.env.NODE_ENV": '"production"' },
+      legalComments: "eof",
+      logLevel: "warning",
+    });
+    const code = result.outputFiles[0].contents;
+    writeFileSync(
+      join(dir, `${name}.js.br`),
+      brotliCompressSync(code, {
+        params: {
+          [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+          [zlibConstants.BROTLI_PARAM_SIZE_HINT]: code.length,
+        },
+      }),
+    );
+  }
+  return dir;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

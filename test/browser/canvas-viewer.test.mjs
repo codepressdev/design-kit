@@ -111,6 +111,8 @@ async function serve(dir) {
     port: 0,
     viewerDir,
     debounceMs: 30,
+    // URL pages' framing, answered without the network.
+    frameCheck: async () => ({ frame: "unknown" }),
   });
   return server;
 }
@@ -481,6 +483,7 @@ test(
       out: () => {},
       err: () => {},
       viewerDir,
+      frameCheck: async () => ({ frame: "unknown" }),
     });
     const browser = await chromium.launch();
     try {

@@ -878,9 +878,23 @@ npx @codepress/design-kit canvas ./artifacts
 `design-kit canvas [paths|urls…]` lays out every page in a folder (default `.`)
 on a canvas you can pan and zoom, at <http://127.0.0.1:4747> (or the next free
 port, which it prints). Pages are `.html`/`.htm`, `.svg`, `.png`, `.jpg`,
-`.webp`, `.gif`, `.md` (rendered), `.url` files and URLs given on the command
-line (link pages). Other files are listed as skipped in the terminal and in the
-canvas's info popover. A page's key is its path relative to the folder.
+`.webp`, `.gif`, `.md` (rendered), React artifacts (`.jsx`, `.tsx`), Mermaid
+diagrams (`.mmd`), `.url` files and URLs given on the command line (link
+pages). Other files are listed as skipped in the terminal and in the canvas's
+info popover. A page's key is its path relative to the folder.
+
+- **Claude-style React artifacts.** A `.jsx` or `.tsx` file whose default
+  export is a component is compiled (sucrase) and mounted in its frame, with
+  React, react-dom, `lucide-react`, `recharts` and Tailwind classes bundled in
+  the package, so it renders offline. An import of anything else draws an
+  "Unsupported import: <name>" card; a syntax error draws a card with its line.
+- **Mermaid.** A `.mmd` file is drawn with the Mermaid the package bundles.
+- **URL pages.** The CLI asks each site whether it may be framed
+  (`X-Frame-Options`, `Content-Security-Policy: frame-ancestors`). A site that
+  allows it is framed; one that refuses, or cannot be reached, is a card with
+  **Open in browser**. claude.ai refuses, so to see a Claude artifact on the
+  canvas save its code as a `.jsx` file, or paste it with **+ Add → Paste
+  code**.
 
 - **Live reload.** Editing a file redraws its page in place; deleting it takes
   it off the canvas. A page keeps its place across edits, and across a delete
@@ -893,13 +907,15 @@ canvas's info popover. A page's key is its path relative to the folder.
   kept as `canvas.json.bak` when the first move rewrites it; one with a newer
   `version` is never overwritten.
 - **+ Add.** Drop files on the canvas (or choose them) to copy them into the
-  folder, or paste a URL to add a link page. An agent can write files into the
-  folder; they appear as they are saved.
+  folder, or paste a URL to add a link page. **Paste code** saves pasted HTML,
+  JSX/TSX or Mermaid as a new file in the folder. An agent can write files into
+  the folder; they appear as they are saved.
 - **Pages menu, zoom, Fit, Open and page links.** `?node=<key>` opens the
   canvas at that page; each page's label copies its link.
 - **One file to send.** `design-kit canvas build [paths] --out canvas.html`
   writes the canvas as one self-contained HTML file, every page inlined, that
-  opens from `file://` with no server and no network.
+  opens from `file://` with no server and no network. The React and Mermaid
+  runtimes are put in the file once, only when a page uses them.
 
 Options: `--port <n>` (the first port to try), `--open` (open your browser),
 `--title <text>`.
@@ -908,7 +924,9 @@ The server listens on 127.0.0.1 only and serves nothing outside the folders
 you name. Every page runs in a sandboxed frame (`allow-scripts`, no
 same-origin), so a page's script cannot read the canvas's page or storage or
 change files. The viewer is prebuilt into the package (`dist/canvas/viewer.js`),
-so `npx` needs no build step.
+so `npx` needs no build step. The React and Mermaid runtimes are prebuilt too
+(`dist/canvas/runtime/`, stored compressed) and load only in the frames of the
+pages that need them, from the local server, never from a CDN.
 
 ## Canvas (`@codepress/design-kit/canvas`)
 

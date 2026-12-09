@@ -10,6 +10,7 @@ import {
   type ViewerPage,
   type ViewerState,
 } from "./model.ts";
+import { withRuntimes } from "./runtimes.ts";
 
 export type Connection = "connecting" | "live" | "lost" | "static";
 
@@ -66,7 +67,11 @@ export function usePageDocs(
     if (config.mode !== "static") return {};
     const out: Record<string, DocLoad> = {};
     for (const [key, html] of Object.entries(config.docs ?? {}))
-      out[key] = { status: "ready", html, version: 1 };
+      out[key] = {
+        status: "ready",
+        html: withRuntimes(html, config.runtimes),
+        version: 1,
+      };
     return out;
   });
   const asked = useRef<Record<string, number>>({});

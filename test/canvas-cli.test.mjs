@@ -717,6 +717,9 @@ test("a page's document gets a <base> live and its files inlined in an export", 
 
 // ── The server ─────────────────────────────────────────────────────────
 
+/** URL pages' framing, answered without the network. */
+const offline = async () => ({ frame: "unknown" });
+
 /** A stand-in viewer bundle. */
 function stubViewer() {
   const dir = folder("viewer");
@@ -734,6 +737,7 @@ async function startOn(dir, options = {}) {
     port: 0,
     viewerDir: stubViewer(),
     debounceMs: 20,
+    frameCheck: offline,
     ...options,
   });
   after(() => server.close());
@@ -938,6 +942,7 @@ test("port taken → the next free port, which the CLI prints", async () => {
     out: (line) => lines.push(line),
     err: (line) => lines.push(line),
     viewerDir: stubViewer(),
+    frameCheck: offline,
     waitForExit: false,
     onServer: (server) => (started = server),
   });
@@ -1165,6 +1170,7 @@ test("canvas build writes one file with every page inlined", async () => {
     out: (line) => lines.push(line),
     err: (line) => lines.push(line),
     viewerDir: stubViewer(),
+    frameCheck: offline,
   });
   assert.equal(code, 0);
   assert.match(lines[0], /: 6 pages$/);
@@ -1197,11 +1203,13 @@ test("canvas build writes one file with every page inlined", async () => {
     out: () => {},
     err: () => {},
     viewerDir: stubViewer(),
+    frameCheck: offline,
   });
   await canvasCommand(["build", dir, "--out", inside], {
     out: (line) => lines.push(line),
     err: () => {},
     viewerDir: stubViewer(),
+    frameCheck: offline,
   });
   assert.match(lines.at(-2), /: 6 pages$/);
 });

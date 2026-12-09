@@ -4,7 +4,18 @@
  */
 import type { PageViewport } from "../src/canvasModel.ts";
 
-export type PageKind = "html" | "svg" | "image" | "markdown" | "link";
+export type PageKind =
+  | "html"
+  | "svg"
+  | "image"
+  | "markdown"
+  | "jsx"
+  | "mermaid"
+  | "link";
+
+/** Whether a URL page's site lets the canvas frame it: `checking` until the
+ *  CLI has asked it, `unknown` when it could not be reached. */
+export type FrameStatus = "checking" | "allowed" | "refused" | "unknown";
 
 export interface ViewerPage {
   /** Its path relative to the root, with `/`; a URL given on the command
@@ -18,6 +29,9 @@ export interface ViewerPage {
   /** Goes up each time the file changes. */
   version: number;
   url?: string;
+  /** A URL page: whether it is framed, and why not. */
+  frame?: FrameStatus;
+  frameReason?: string;
 }
 
 export interface ViewerState {
@@ -40,6 +54,8 @@ export interface ViewerConfig {
   /** An export's canvas, and each page's document by key. */
   state?: ViewerState;
   docs?: Record<string, string>;
+  /** An export's page runtimes (JSX, Mermaid), each once, by name. */
+  runtimes?: Record<string, string>;
   exportedAt?: string;
 }
 
@@ -72,6 +88,8 @@ export const KIND_LABEL: Record<PageKind, string> = {
   svg: "SVG",
   image: "Image",
   markdown: "Markdown",
+  jsx: "React",
+  mermaid: "Mermaid",
   link: "URL",
 };
 
@@ -79,7 +97,15 @@ export const KIND_LABEL: Record<PageKind, string> = {
 export function sourceChips(
   pages: readonly ViewerPage[],
 ): { kind: PageKind; label: string; count: number }[] {
-  const order: PageKind[] = ["html", "svg", "image", "markdown", "link"];
+  const order: PageKind[] = [
+    "jsx",
+    "html",
+    "mermaid",
+    "svg",
+    "image",
+    "markdown",
+    "link",
+  ];
   return order
     .map((kind) => ({
       kind,

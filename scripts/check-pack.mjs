@@ -3,8 +3,9 @@
  * Checks what `npm publish` would ship: the CLI, the kit tool, the schema,
  * the README and the plan canvas (its source, and `dist/canvas`, which
  * `pnpm run build:canvas` must have written first), and none of the tests or
- * fixtures, and the local canvas (its server and the prebuilt viewer
- * bundle, `dist/canvas/viewer.js`), within a size budget. It packs the package for
+ * fixtures, and the local canvas (its server, the prebuilt viewer
+ * bundle, `dist/canvas/viewer.js`, and the page runtimes JSX and Mermaid
+ * pages load, `dist/canvas/runtime/*.js.br`), within a size budget. It packs the package for
  * real and reads the packed package.json, which must keep the `design-kit`
  * bin, and it fails when `npm publish --dry-run` auto-corrects package.json
  * (publish rewrites what it corrects in the manifest it sends to the
@@ -77,15 +78,19 @@ try {
     "dist/canvas/canvas.css",
     "dist/canvas/viewer.js",
     "dist/canvas/viewer.css",
+    "dist/canvas/runtime/jsx.js.br",
+    "dist/canvas/runtime/mermaid.js.br",
     "src/canvas/cli.mjs",
     "src/canvas/server.mjs",
     "src/canvas/build.mjs",
     "src/canvas/discover.mjs",
     "src/canvas/documents.mjs",
+    "src/canvas/framing.mjs",
     "src/canvas/layout.mjs",
     "src/canvas/markdown.mjs",
     "src/canvas/model.mjs",
     "src/canvas/paths.mjs",
+    "src/canvas/runtime.mjs",
     "src/canvas/viewer-shell.mjs",
     "schema/design-kit.config.schema.json",
     "skills/design-kit-setup/SKILL.md",

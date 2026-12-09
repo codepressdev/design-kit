@@ -53,6 +53,28 @@ export class CanvasModel {
     this.unsaved = new Map();
     this.heldFor = null;
     this.signature = "";
+    /** URL → `{ frame, reason? }`: whether each URL page's site lets the
+     *  canvas frame it, as `framing.mjs` found (absent while not asked). */
+    this.frames = new Map();
+  }
+
+  /** Records what `url`'s site said of framing; true when that changed
+   *  what the viewer is sent. */
+  setFrame(url, result) {
+    this.frames.set(url, result);
+    const signature = JSON.stringify(this.state());
+    const changed = signature !== this.signature;
+    this.signature = signature;
+    return changed;
+  }
+
+  /** The URLs of the URL pages, each once. */
+  linkUrls() {
+    return [
+      ...new Set(
+        this.pages.filter((page) => page.kind === "link").map((p) => p.url),
+      ),
+    ];
   }
 
   /** Reads the roots and `canvas.json` again; true when anything changed. */
@@ -128,6 +150,7 @@ export class CanvasModel {
     for (const { entry, page } of this.ordered()) {
       if (!page) continue;
       const placement = this.unsaved.get(page.key) ?? entry?.placement ?? null;
+      const frame = page.url ? this.frames.get(page.url) : undefined;
       pages.push({
         key: page.key,
         kind: page.kind,
@@ -135,11 +158,22 @@ export class CanvasModel {
         viewport:
           entry?.viewport ??
           page.viewport ??
-          (page.kind === "link" ? { width: 640, height: 400 } : null),
+          (page.kind === "link"
+            ? frame?.frame === "allowed"
+              ? { width: 1280, height: 800 }
+              : { width: 640, height: 400 }
+            : null),
         placement,
         updatedAt: page.mtimeMs ? new Date(page.mtimeMs).toISOString() : null,
         version: this.versions.get(page.key)?.version ?? 1,
         ...(page.url ? { url: page.url } : {}),
+        // A URL page: `checking` until its site has been asked.
+        ...(page.kind === "link"
+          ? {
+              frame: frame?.frame ?? "checking",
+              ...(frame?.reason ? { frameReason: frame.reason } : {}),
+            }
+          : {}),
       });
     }
     return {

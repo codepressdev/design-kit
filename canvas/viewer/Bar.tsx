@@ -7,8 +7,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { Connection } from "./data.ts";
-import { CanvasMark, InfoIcon } from "./icons.tsx";
+import { AlertIcon, CanvasMark, InfoIcon } from "./icons.tsx";
 import { sourceChips, type ViewerConfig, type ViewerState } from "./model.ts";
+import { PASTED_LABEL, pastedFileName, pastedKind } from "./paste.ts";
 import { Popover } from "./popover.tsx";
 import { shareCanvas } from "./share.ts";
 
@@ -169,8 +170,8 @@ function InfoPopover({
             </ul>
           ) : (
             <p className="cpv-muted">
-              Pages are .html, .svg, .png, .jpg, .webp, .gif, .md and .url
-              files.
+              Pages are .html, .jsx, .tsx, .mmd, .svg, .png, .jpg, .webp, .gif,
+              .md and .url files.
             </p>
           )}
         </>
@@ -179,17 +180,171 @@ function InfoPopover({
   );
 }
 
+/** The file types + Add takes, as a file input's `accept`. */
+const ADD_ACCEPT =
+  ".html,.htm,.jsx,.tsx,.mmd,.mermaid,.svg,.png,.jpg,.jpeg,.webp,.gif,.md,.markdown,.url";
+
+type AddTab = "files" | "paste";
+
+/** + Add's two tabs, as a tab list: the arrow keys move between them. */
+function AddTabs({
+  tab,
+  onTab,
+}: {
+  tab: AddTab;
+  onTab: (tab: AddTab) => void;
+}) {
+  const tabs: { id: AddTab; words: string }[] = [
+    { id: "files", words: "Files & URL" },
+    { id: "paste", words: "Paste code" },
+  ];
+  return (
+    <div
+      className="cpv-tabs"
+      role="tablist"
+      aria-label="Add to the canvas"
+      onKeyDown={(event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        const next = tab === "files" ? "paste" : "files";
+        onTab(next);
+        event.currentTarget
+          .querySelector<HTMLElement>(`[data-tab="${next}"]`)
+          ?.focus();
+      }}
+    >
+      {tabs.map((each) => (
+        <button
+          key={each.id}
+          type="button"
+          role="tab"
+          id={`cpv-add-tab-${each.id}`}
+          aria-selected={tab === each.id}
+          aria-controls={`cpv-add-panel-${each.id}`}
+          tabIndex={tab === each.id ? 0 : -1}
+          className="cpv-tab"
+          data-tab={each.id}
+          data-testid={`canvas-add-tab-${each.id}`}
+          onClick={() => onTab(each.id)}
+        >
+          {each.words}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Paste code: HTML, a React component or a Mermaid diagram, saved as a
+ *  new file in the folder. The text is held by + Add, so switching tabs or
+ *  closing the popover keeps it until it is saved. */
+function PasteCode({
+  folder,
+  text,
+  setText,
+  onPasteCode,
+  close,
+}: {
+  folder: string;
+  text: string;
+  setText: (text: string) => void;
+  onPasteCode: (name: string, text: string) => Promise<boolean>;
+  close: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const kind = pastedKind(text);
+  const name = kind ? pastedFileName(text, kind) : null;
+  const save = () => {
+    if (!kind || !name || busy) return;
+    setBusy(true);
+    void onPasteCode(name, text).then((ok) => {
+      setBusy(false);
+      if (ok) {
+        setText("");
+        close();
+      }
+    });
+  };
+  return (
+    <form
+      className="cpv-add-row"
+      id="cpv-add-panel-paste"
+      role="tabpanel"
+      aria-labelledby="cpv-add-tab-paste"
+      onSubmit={(event) => {
+        event.preventDefault();
+        save();
+      }}
+    >
+      <label htmlFor="cpv-add-code">
+        Paste HTML, a React component (.jsx or .tsx) or a Mermaid diagram
+      </label>
+      <textarea
+        id="cpv-add-code"
+        className="cpv-input cpv-code-input"
+        data-testid="canvas-add-code"
+        rows={8}
+        spellCheck={false}
+        autoFocus
+        placeholder={
+          'export default function App() {\n  return <div className="p-6">Hello</div>;\n}'
+        }
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            save();
+          }
+        }}
+      />
+      <p
+        className={`cpv-paste-kind${text.trim() && !kind ? " cpv-paste-kind--none" : " cpv-muted"}`}
+        data-testid="canvas-add-code-kind"
+        aria-live="polite"
+      >
+        {!text.trim() ? (
+          <>
+            Saved as a new file in <span className="cpv-mono">{folder}</span>
+          </>
+        ) : kind && name ? (
+          <>
+            {PASTED_LABEL[kind]} · saves as{" "}
+            <span className="cpv-mono">{name}</span>
+          </>
+        ) : (
+          <>
+            <AlertIcon />
+            <span>This isn't HTML, JSX, TSX or Mermaid.</span>
+          </>
+        )}
+      </p>
+      <button
+        type="submit"
+        className="cpv-button cpv-button--small"
+        data-testid="canvas-add-code-save"
+        disabled={!kind || busy}
+      >
+        {busy ? "Saving…" : "Save as page"}
+      </button>
+    </form>
+  );
+}
+
 function AddMenu({
   state,
   onFiles,
   onLink,
+  onPasteCode,
 }: {
   state: ViewerState;
   onFiles: (files: File[]) => void;
   onLink: (url: string) => Promise<boolean>;
+  onPasteCode: (name: string, text: string) => Promise<boolean>;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [url, setUrl] = useState("");
+  const [tab, setTab] = useState<AddTab>("files");
+  const [code, setCode] = useState("");
   const folder = state.roots[0] ?? "the folder";
   return (
     <Popover
@@ -201,72 +356,89 @@ function AddMenu({
     >
       {(close) => (
         <>
-          <div className="cpv-add-row">
-            <p>Drop .html, .svg, .md or image files on the canvas</p>
-            <button
-              type="button"
-              className="cpv-button cpv-button--small"
-              data-testid="canvas-add-choose"
-              onClick={() => input.current?.click()}
-            >
-              Choose files…
-            </button>
-            <input
-              ref={input}
-              type="file"
-              multiple
-              hidden
-              accept=".html,.htm,.svg,.png,.jpg,.jpeg,.webp,.gif,.md,.markdown,.url"
-              onChange={(event) => {
-                const files = [...(event.target.files ?? [])];
-                event.target.value = "";
-                if (files.length) {
-                  onFiles(files);
-                  close();
-                }
-              }}
+          <AddTabs tab={tab} onTab={setTab} />
+          {tab === "paste" ? (
+            <PasteCode
+              folder={folder}
+              text={code}
+              setText={setCode}
+              onPasteCode={onPasteCode}
+              close={close}
             />
-          </div>
-          <form
-            className="cpv-add-row"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void onLink(url).then((ok) => {
-                if (ok) {
-                  setUrl("");
-                  close();
-                }
-              });
-            }}
-          >
-            <label htmlFor="cpv-add-url">
-              Paste a URL, or paste one anywhere on the canvas
-            </label>
-            <span className="cpv-add-field">
-              <input
-                id="cpv-add-url"
-                type="url"
-                inputMode="url"
-                placeholder="https://"
-                value={url}
-                onChange={(event) => setUrl(event.target.value)}
-                className="cpv-input"
-                data-testid="canvas-add-url"
-              />
-              <button
-                type="submit"
-                className="cpv-button cpv-button--small"
-                disabled={!url.trim()}
+          ) : (
+            <div
+              id="cpv-add-panel-files"
+              role="tabpanel"
+              aria-labelledby="cpv-add-tab-files"
+            >
+              <div className="cpv-add-row">
+                <p>Drop .html, .jsx, .svg, .md or image files on the canvas</p>
+                <button
+                  type="button"
+                  className="cpv-button cpv-button--small"
+                  data-testid="canvas-add-choose"
+                  onClick={() => input.current?.click()}
+                >
+                  Choose files…
+                </button>
+                <input
+                  ref={input}
+                  type="file"
+                  multiple
+                  hidden
+                  accept={ADD_ACCEPT}
+                  onChange={(event) => {
+                    const files = [...(event.target.files ?? [])];
+                    event.target.value = "";
+                    if (files.length) {
+                      onFiles(files);
+                      close();
+                    }
+                  }}
+                />
+              </div>
+              <form
+                className="cpv-add-row"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void onLink(url).then((ok) => {
+                    if (ok) {
+                      setUrl("");
+                      close();
+                    }
+                  });
+                }}
               >
-                Add
-              </button>
-            </span>
-          </form>
-          <p className="cpv-add-row cpv-add-note cpv-muted">
-            Or have your agent write files into{" "}
-            <span className="cpv-mono">{folder}</span>: they appear as they are
-            saved.
-          </p>
+                <label htmlFor="cpv-add-url">
+                  Paste a URL, or paste one anywhere on the canvas
+                </label>
+                <span className="cpv-add-field">
+                  <input
+                    id="cpv-add-url"
+                    type="url"
+                    inputMode="url"
+                    placeholder="https://"
+                    value={url}
+                    onChange={(event) => setUrl(event.target.value)}
+                    className="cpv-input"
+                    data-testid="canvas-add-url"
+                  />
+                  <button
+                    type="submit"
+                    className="cpv-button cpv-button--small"
+                    disabled={!url.trim()}
+                  >
+                    Add
+                  </button>
+                </span>
+              </form>
+              <p className="cpv-add-row cpv-add-note cpv-muted">
+                Or have your agent write files into{" "}
+                <span className="cpv-mono">{folder}</span>: they appear as they
+                are saved.
+              </p>
+            </div>
+          )}
         </>
       )}
     </Popover>
@@ -306,12 +478,14 @@ export function CanvasBar({
   connection,
   onFiles,
   onLink,
+  onPasteCode,
 }: {
   config: ViewerConfig;
   state: ViewerState;
   connection: Connection;
   onFiles: (files: File[]) => void;
   onLink: (url: string) => Promise<boolean>;
+  onPasteCode: (name: string, text: string) => Promise<boolean>;
 }) {
   const words = statusWords(config, state, connection);
   const chips = sourceChips(state.pages);
@@ -332,7 +506,12 @@ export function CanvasBar({
       <span className="cpv-spacer" />
       {chips.length ? <Chips chips={chips} /> : null}
       {config.mode === "live" && config.canAdd ? (
-        <AddMenu state={state} onFiles={onFiles} onLink={onLink} />
+        <AddMenu
+          state={state}
+          onFiles={onFiles}
+          onLink={onLink}
+          onPasteCode={onPasteCode}
+        />
       ) : null}
       <ShareButton config={config} state={state} />
     </header>

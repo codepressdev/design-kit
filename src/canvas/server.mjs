@@ -17,6 +17,9 @@
  *   viewer's own page carries.
  * - Watches the roots (`fs.watch`) and, after a short quiet spell, reads them
  *   again and tells the viewer what changed.
+ * - Serves the page runtimes (`/_canvas/runtime/<name>.js`) a JSX or Mermaid
+ *   page loads, and asks each URL page's site once whether it may be framed
+ *   (`framing.mjs`), telling the viewer when it has answered.
  */
 import { randomBytes } from "node:crypto";
 import {
@@ -35,8 +38,10 @@ import { pipeline } from "node:stream";
 
 import { LAYOUT_FILE, httpUrl, pageKind, urlFileText } from "./discover.mjs";
 import { mimeType, pageDocument } from "./documents.mjs";
+import { checkFraming } from "./framing.mjs";
 import { CanvasModel } from "./model.mjs";
 import { isInside, keyToUrlPath, resolveUnder } from "./paths.mjs";
+import { RUNTIME_FOR_KIND, runtimeAsset, runtimeFor } from "./runtime.mjs";
 import { viewerAssets, viewerHtml } from "./viewer-shell.mjs";
 
 export const DEFAULT_PORT = 4747;
@@ -145,7 +150,8 @@ function readBody(request, limit) {
  * @param {{ roots: object[], urls?: string[], layoutFile: string,
  *   title?: string, port?: number, host?: string, viewerDir?: string,
  *   cwd?: string, debounceMs?: number, log?: (line: string) => void,
- *   onShareUrl?: string }} options
+ *   frameCheck?: (url: string) => Promise<{ frame: string, reason?: string }>
+ *   }} options
  */
 export async function startCanvasServer({
   roots,
@@ -158,6 +164,7 @@ export async function startCanvasServer({
   cwd = process.cwd(),
   debounceMs = WATCH_DEBOUNCE_MS,
   log = () => {},
+  frameCheck = checkFraming,
 }) {
   const assets = await viewerAssets(viewerDir);
   const model = new CanvasModel({ roots, urls, layoutFile, title, cwd });
@@ -176,9 +183,40 @@ export async function startCanvasServer({
     for (const client of clients) client.write(data);
   };
 
+  // Each URL page's site is asked once whether it may be framed; one that
+  // could not be reached is asked again on a later read, a minute on.
+  const asking = new Set();
+  let closed = false;
+  const askFrames = () => {
+    for (const url of model.linkUrls()) {
+      const known = model.frames.get(url);
+      if (asking.has(url)) continue;
+      if (
+        known &&
+        !(known.frame === "unknown" && Date.now() - known.at > 60_000)
+      )
+        continue;
+      asking.add(url);
+      Promise.resolve()
+        .then(() => frameCheck(url))
+        .catch(() => ({ frame: "unknown" }))
+        .then((result) => {
+          asking.delete(url);
+          if (closed) return;
+          const changed = model.setFrame(url, {
+            frame: result?.frame ?? "unknown",
+            ...(result?.reason ? { reason: result.reason } : {}),
+            at: Date.now(),
+          });
+          if (changed) broadcast();
+        });
+    }
+  };
+
   const rescan = () => {
     try {
       if (model.scan()) broadcast();
+      askFrames();
     } catch (error) {
       log(`could not read the canvas again: ${error?.message ?? error}`);
     }
@@ -257,19 +295,28 @@ export async function startCanvasServer({
   /** The URL path a page's root is served at. */
   const rootHref = (index) => `/f/${fileToken}/${index}/`;
 
-  const pageDocFor = (page) => {
+  /** Where a page loads runtime `name` from: its hash in the URL, so a
+   *  frame drawn again takes it from the browser's cache. */
+  const runtimeHref = (name, hash) => `/_canvas/runtime/${name}.js?v=${hash}`;
+
+  const pageDocFor = async (page) => {
+    const runtime = runtimeFor(page.kind);
+    const asset = runtime ? await runtimeAsset(runtime, assets.dir) : null;
+    const runtimeSrc = asset ? (name) => runtimeHref(name, asset.hash) : null;
     const root = roots[page.root];
     const prefix = rootHref(page.root);
     if (root.type === "file")
       return pageDocument(page, {
         baseHref: prefix,
         fileHref: prefix + encodeURIComponent(nodePath.basename(root.path)),
+        runtimeSrc,
       });
     const cut = page.rel.lastIndexOf("/");
     const dirRel = cut === -1 ? "" : page.rel.slice(0, cut);
     return pageDocument(page, {
       baseHref: prefix + (dirRel ? `${keyToUrlPath(dirRel)}/` : ""),
       fileHref: prefix + keyToUrlPath(page.rel),
+      runtimeSrc,
     });
   };
 
@@ -364,14 +411,41 @@ export async function startCanvasServer({
         if (!page || page.kind === "link") return notFound(response);
         let doc;
         try {
-          doc = pageDocFor(page);
-        } catch {
+          doc = await pageDocFor(page);
+        } catch (error) {
+          if (runtimeFor(page.kind))
+            log(`could not load a page runtime: ${error?.message ?? error}`);
           return notFound(response);
         }
         return send(response, 200, doc, {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Security-Policy": SANDBOX_CSP,
           "Referrer-Policy": "no-referrer",
+        });
+      }
+      const runtime = /^\/_canvas\/runtime\/([a-z]+)\.js$/.exec(path);
+      if (runtime) {
+        if (!Object.values(RUNTIME_FOR_KIND).includes(runtime[1]))
+          return notFound(response);
+        let asset;
+        try {
+          asset = await runtimeAsset(runtime[1], assets.dir);
+        } catch (error) {
+          log(`could not load a page runtime: ${error?.message ?? error}`);
+          return send(response, 500, "This page runtime is not built.", {
+            "Content-Type": "text/plain; charset=utf-8",
+          });
+        }
+        // The same script for as long as its hash names it.
+        const current = url.searchParams.get("v") === asset.hash;
+        return send(response, 200, method === "HEAD" ? "" : asset.code, {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": current
+            ? "public, max-age=31536000, immutable"
+            : "no-store",
+          // Pages run with an opaque origin.
+          "Access-Control-Allow-Origin": "*",
+          "Cross-Origin-Resource-Policy": "cross-origin",
         });
       }
       const prefix = `/f/${fileToken}/`;
@@ -441,7 +515,7 @@ export async function startCanvasServer({
           if (!name)
             return json(response, 400, {
               error:
-                "Only .html, .svg, image, .md and .url files can be added.",
+                "Only .html, .svg, image, .md, .jsx, .tsx, .mmd and .url files can be added.",
             });
           const bytes = await readBody(request, MAX_UPLOAD_BYTES);
           const target = freeName(uploadDir, name);
@@ -500,8 +574,10 @@ export async function startCanvasServer({
   heartbeat.unref?.();
 
   boundPort = await listen(server, { port, host });
+  askFrames();
   const close = () =>
     new Promise((resolve) => {
+      closed = true;
       if (timer) clearTimeout(timer);
       clearInterval(heartbeat);
       if (polling) clearInterval(polling);

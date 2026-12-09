@@ -382,7 +382,91 @@ body {
 }
 
 .cpv-add {
-  width: 300px;
+  width: 340px;
+}
+
+/* + Add's tabs: Files & URL, Paste code. */
+.cpv-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 4px 4px 0;
+}
+
+.cpv-tab {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cpv-muted-foreground);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cpv-tab:hover {
+  color: var(--cpv-foreground);
+}
+
+.cpv-tab[aria-selected="true"] {
+  background: var(--cpv-accent);
+  color: var(--cpv-foreground);
+  font-weight: 500;
+}
+
+.cpv-tab:focus-visible {
+  outline: 2px solid var(--cpv-ring);
+  outline-offset: 1px;
+}
+
+@media (pointer: coarse) {
+  .cpv-tab {
+    height: 32px;
+  }
+}
+
+.cpv-input.cpv-code-input {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  min-height: 132px;
+  max-height: 40dvh;
+  padding: 6px 8px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  /* Long lines wrap, so what was pasted can be read on a phone. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* iOS Safari zooms into a focused field whose text is under 16px. */
+@media (max-width: 639.98px), (pointer: coarse) {
+  .cpv-input.cpv-code-input {
+    font-size: 16px;
+  }
+}
+
+.cpv-add-row .cpv-paste-kind {
+  min-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+/* Not a kind a page can be: the sentence in the text colour (the warning
+   colour is too light for text on white), marked by an amber icon. */
+.cpv-add-row .cpv-paste-kind--none {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--cpv-foreground);
+}
+
+.cpv-paste-kind--none .cpv-icon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--cpv-warning);
 }
 
 .cpv-add-row {
@@ -589,6 +673,16 @@ body {
 .cpv-link-card-icon .cpv-icon {
   width: 20px;
   height: 20px;
+}
+
+.cpv-link-card-hint {
+  max-width: 44ch;
+  color: var(--cpv-muted-foreground);
+}
+
+/* A URL page whose site lets the canvas frame it. */
+.cpv-site-frame {
+  border: 0;
 }
 
 .cpv-link-card-title {

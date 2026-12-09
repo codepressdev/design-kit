@@ -12,9 +12,11 @@ export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n
 
   canvas            serve a canvas of a folder's pages at http://127.0.0.1:4747
                     (or the next free port), reloading as files change. Pages:
-                    .html .htm .svg .png .jpg .webp .gif .md, .url files and
-                    URLs given here. Each page's place is saved in canvas.json
-                    beside them when you drag it. Default path: .
+                    .html .htm .svg .png .jpg .webp .gif .md, React artifacts
+                    (.jsx .tsx), Mermaid (.mmd), .url files and URLs given
+                    here (framed when the site allows it, else a link card).
+                    Each page's place is saved in canvas.json beside them
+                    when you drag it. Default path: .
       --port <n>    the first port to try (default 4747)
       --open        open the canvas in your browser
       --title       the canvas's name (default: canvas.json's, else the folder's)
@@ -98,6 +100,7 @@ export async function canvasCommand(argv, io = {}) {
       layoutFile: layoutPath(roots, cwd),
       title: options.title,
       viewerDir: io.viewerDir,
+      ...(io.frameCheck ? { frameCheck: io.frameCheck } : {}),
       cwd,
       out: outFile,
     });
@@ -132,6 +135,7 @@ export async function canvasCommand(argv, io = {}) {
     title: options.title,
     port: asked,
     viewerDir: io.viewerDir,
+    ...(io.frameCheck ? { frameCheck: io.frameCheck } : {}),
     cwd,
     log: (line) => out(`  ${line}`),
   });

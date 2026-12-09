@@ -34,6 +34,10 @@ export const PAGE_KINDS = {
   ".md": "markdown",
   ".markdown": "markdown",
   ".url": "link",
+  ".jsx": "jsx",
+  ".tsx": "jsx",
+  ".mmd": "mermaid",
+  ".mermaid": "mermaid",
 };
 
 /** The file the layout is kept in, beside the pages. */
@@ -102,6 +106,24 @@ export function htmlTitle(text) {
 export function markdownTitle(text) {
   const match = /^#\s+(.+?)\s*#*\s*$/m.exec(text);
   return match ? match[1].trim().slice(0, 200) : null;
+}
+
+/** A React artifact's default-exported component's name, as words
+ *  (`export default function SalesDashboard` → "Sales Dashboard"), or null. */
+export function componentTitle(text) {
+  const match =
+    /export\s+default\s+(?:async\s+)?(?:function|class)\s+([A-Z][\w$]*)/.exec(
+      text,
+    ) ?? /export\s+default\s+([A-Z][\w$]*)\s*;?\s*$/m.exec(text);
+  if (!match || match[1] === "App") return null;
+  return match[1].replace(/([a-z\d])([A-Z])/g, "$1 $2").slice(0, 200);
+}
+
+/** A Mermaid diagram's front-matter `title:`, or null. */
+export function mermaidTitle(text) {
+  const front = /^\s*---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+  const title = front && /^title:\s*(.+?)\s*$/m.exec(front[1]);
+  return title ? title[1].replace(/^["']|["']$/g, "").slice(0, 200) : null;
 }
 
 const positive = (value) =>
@@ -211,6 +233,10 @@ export function describeFile(file, kind) {
       return { title: baseTitle(file), viewport: imageSize(head) };
     case "markdown":
       return { title: markdownTitle(text) ?? baseTitle(file), viewport: null };
+    case "jsx":
+      return { title: componentTitle(text) ?? baseTitle(file), viewport: null };
+    case "mermaid":
+      return { title: mermaidTitle(text) ?? baseTitle(file), viewport: null };
     case "link":
       return {
         title: baseTitle(file),
