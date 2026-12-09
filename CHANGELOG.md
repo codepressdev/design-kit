@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.0
+
+### Minor Changes
+
+- 2044111: Share a local canvas with your team: **Share with your team** in `design-kit canvas` signs you in to CodePress in the browser (a new account gets a workspace), uploads the pages, and copies a team-only link, with an Invite box beside it. Sharing again updates the same link, kept in `canvas.json` as `share`. `design-kit canvas share` does the same from the terminal, the MCP tool `canvas_share` does it for an agent, and `design-kit canvas logout` forgets the sign-in, which is kept in your user config folder and never in the project. The bar's "+N" kinds chip (and "N kinds" when no chip fits) now opens a list of the hidden kinds by click, tap or keyboard.
+
 ## 0.25.0
 
 ### Minor Changes
