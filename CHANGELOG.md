@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.24.1
+
+### Patch Changes
+
+- 10b208f: `design-kit canvas` and `design-kit canvas build` never check a private address when they ask whether a URL page may be framed. A host, or a redirect's host, that resolves to a loopback, private, link-local, unspecified or carrier-grade NAT address (IPv4-mapped IPv6 included) is not asked, and its page is a link card with Open in browser; a local dev server's URL is a card too. Redirects are followed by hand, at most five, each hop checked, and each request connects to the address that was checked.
+
 ## 0.24.0
 
 ### Minor Changes
