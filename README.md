@@ -339,8 +339,9 @@ temporary folder that is removed afterwards.
   `{width, height}`): it is captured at exactly those, and a width it leaves
   out is neither a row nor a gap. A failure at a width it lists is still a
   gap, and an empty or malformed list is ignored.
-- `fonts`: `{dir, faces: [{family, file, weight?, style?, variable?,
-fallback?}]}` gives every story these faces (`file` is a name glob in `dir`;
+- `fonts`:
+  `{dir, faces: [{family, file, weight?, style?, variable?, fallback?}]}`
+  gives every story these faces (`file` is a name glob in `dir`;
   `variable` sets a CSS variable on `:root` for apps that read their font from
   one). Without it, the @font-face files the build itself serves are copied
   into the kit.
@@ -378,16 +379,16 @@ export returns (`async ({ browser, baseUrl, config }) => state`).
 - `widths`: the sizes every page is captured at (default 1280×800 and 390×844).
 - `themes`: the colour schemes every page is captured in (default
   `["light"]`). With `["light", "dark"]` each page is captured twice, with
-  Playwright's `colorScheme` set and `theme` passed to the hooks, and `kit
-compose --theme` picks the capture instead of toggling the theme class. Use
+  Playwright's `colorScheme` set and `theme` passed to the hooks, and
+  `kit compose --theme` picks the capture instead of toggling the theme class. Use
   it for an app that themes itself in script, such as one that writes its
   palette into `<html style>` (Terminal does).
 - `shellReady`: a selector the app's frame shows before any page content. A
   page's own `shellReady` replaces it for that page; `false` skips the wait,
   for a page drawn outside the frame (a public page such as a blog).
 - `layout`: `{selector, attribute, default?}` reads the layout the app chose,
-  for apps that render a different frame at phone width; `layoutSlots[<that
-value>]` then replaces `slots`.
+  for apps that render a different frame at phone width;
+  `layoutSlots[<that value>]` then replaces `slots`.
 - `forbidStrings`: values that must never reach the kit, such as a test
   account's token. When any page's output contains one, as written, escaped
   for HTML or JSON, or (for a token) any long segment of it, the capture
@@ -585,8 +586,8 @@ alt text escaped. It warns on stderr when the fragment is over 1 MB.
 - `--page` renders a page `compose` wrote (or any self-contained HTML page)
   in one step, with no screenshot: its markup and CSS go into a declarative
   shadow root (`<template shadowrootmode="open">`, no iframe), so neither
-  page's CSS reaches the other. `<html>`/`<body>` become `<cp-page-html
-class="cp-page-root">`/`<cp-page-body>` with their classes and `data-*`
+  page's CSS reaches the other. `<html>`/`<body>` become
+  `<cp-page-html class="cp-page-root">`/`<cp-page-body>` with their classes and `data-*`
   (the theme), and `:root`, `html` and `body` selectors follow them.
   `@font-face` is hoisted outside the shadow root, where fonts load. The
   page is laid out at `--width` design pixels (default: the frame width
@@ -867,6 +868,64 @@ servers or builds before calling `capturePages` can call
 `assertPageSources(config, out)` first: it throws the same `ConfigError`
 (`exitCode` 2) for a page another source already captured into `out`, before
 anything starts.
+
+## Canvas (`@codepress/design-kit/canvas`)
+
+The canvas lays HTML pages out side by side on a surface you can pan and zoom,
+the way a design tool lays out frames. CodePress draws its plan and share
+canvases with it. It comes in three parts:
+
+- `@codepress/design-kit/canvas`: the model and the page bridge, with no
+  React. The model (`layoutPages`, `fitView`, `focusView`, `zoomTo`,
+  `movePage`, `touchFrames` and the rest) does the canvas's arithmetic. The
+  bridge (`injectPlanBridge`, `planBridgeCspSources`, `parsePlanBridgeMessage`)
+  is the script a page's frame runs to report its size and pass wheel and
+  pinch gestures to the canvas. `isChromium` and the HTML helpers
+  (`scanHtmlTags`, `planInsertionPoints`, `cspEdits`) are here too, and the
+  generic pan and zoom maths is under the `panZoom` namespace.
+- `@codepress/design-kit/canvas/react`: the `PlanCanvas` component,
+  `usePlanCanvasView` (a view held by the parent, so the zoom outlives the
+  canvas), `useTransformNudge`, `PlanSkeleton`, and the pan and zoom hooks
+  (`usePanZoomView`, `usePanZoomInput`, `useNativeScrollPan`,
+  `useCoarsePointer`). React 18 or 19 is an optional peer dependency: install it
+  only if you use this part.
+- `@codepress/design-kit/canvas/canvas.css`: the component's stylesheet. Every
+  class starts with `cpc-`, and the colours come from CSS variables you can set
+  on `.cpc-canvas` to match your theme: `--cpc-background`,
+  `--cpc-foreground`, `--cpc-muted`, `--cpc-muted-foreground`,
+  `--cpc-primary`, `--cpc-primary-foreground`, `--cpc-accent`,
+  `--cpc-border`, `--cpc-ring`, `--cpc-radius-md`, `--cpc-shadow-sm`,
+  `--cpc-shadow-lifted`, `--cpc-linked-glow` and `--cpc-end-inset`.
+
+```tsx
+import { injectPlanBridge } from "@codepress/design-kit/canvas";
+import { PlanCanvas } from "@codepress/design-kit/canvas/react";
+import "@codepress/design-kit/canvas/canvas.css";
+
+<PlanCanvas
+  pages={[
+    {
+      key: "home",
+      title: "Home",
+      render: (frame) => (
+        <iframe
+          ref={frame.ref}
+          style={{ ...frame.style, ...frame.reveal }}
+          onLoad={frame.onLoad}
+          srcDoc={injectPlanBridge(html)}
+          sandbox="allow-scripts"
+        />
+      ),
+    },
+  ]}
+/>;
+```
+
+The published package ships the canvas built (`dist/canvas`, ES modules with
+type declarations); `npm run build:canvas` builds it from `canvas/src`. The
+TypeScript source is published too, under
+`@codepress/design-kit/canvas/src/*`, for bundlers that compile it
+themselves.
 
 ## Contributing and license
 

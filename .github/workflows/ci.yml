@@ -34,5 +34,9 @@ jobs:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
         run: npm install --no-audit --no-fund
 
+      # The plan canvas's TypeScript source into dist/canvas, as npm ships it.
+      - name: Build the canvas
+        run: npm run build:canvas
+
       - name: Unit tests
         run: npm test

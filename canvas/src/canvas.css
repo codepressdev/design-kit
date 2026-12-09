@@ -1,0 +1,371 @@
+/*
+ * The plan canvas's one stylesheet (`@codepress/design-kit/canvas/canvas.css`).
+ * Every class is `cpc-`; every colour, radius and shadow is a `--cpc-`
+ * variable on the canvas (`.cpc-canvas`), so a host themes it by setting
+ * those variables, light or dark. The defaults below are a plain light theme,
+ * at zero specificity so any host rule wins.
+ */
+
+:where(.cpc-canvas) {
+  --cpc-background: #ffffff;
+  --cpc-foreground: #0a0a0a;
+  --cpc-muted: #f5f5f5;
+  --cpc-muted-foreground: #737373;
+  --cpc-primary: #171717;
+  --cpc-primary-foreground: #fafafa;
+  --cpc-accent: #f5f5f5;
+  --cpc-border: #e5e5e5;
+  --cpc-ring: #a3a3a3;
+  --cpc-radius-md: 0.375rem;
+  --cpc-shadow-sm:
+    0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
+  --cpc-shadow-lifted: 0 25px 50px -12px rgb(0 0 0 / 0.25);
+  /* The glow around a linked page's ring. */
+  --cpc-linked-glow: color-mix(in oklab, var(--cpc-primary) 16%, transparent);
+  /* How much of the canvas's end something floating over it covers. */
+  --cpc-end-inset: 0px;
+}
+
+.cpc-canvas,
+.cpc-canvas :where([class^="cpc-"], [class*=" cpc-"]) {
+  box-sizing: border-box;
+}
+
+/* The canvas: a dotted ground (the dots are drawn in `color`). */
+.cpc-canvas {
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  -webkit-user-select: none;
+  user-select: none;
+  background-color: var(--cpc-muted);
+  color: color-mix(in oklab, var(--cpc-muted-foreground) 30%, transparent);
+}
+
+.cpc-canvas--touch {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.cpc-canvas--mouse {
+  touch-action: none;
+  overflow: hidden;
+}
+
+/* A finger down on the canvas, or a wheel over it, keeps the pages' frames
+   from taking the next event. */
+.cpc-canvas--touch[data-touching] iframe,
+.cpc-canvas--mouse[data-wheeling] iframe {
+  pointer-events: none;
+}
+
+.cpc-grab {
+  cursor: grab;
+}
+
+.cpc-grabbing {
+  cursor: grabbing;
+}
+
+/* The pages' layer, and on a touch screen the frames' layer beside it. */
+.cpc-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.cpc-frames {
+  pointer-events: none;
+}
+
+/* Over the whole canvas while it is dragged or a page is carried. */
+.cpc-sheet {
+  position: absolute;
+  inset: 0;
+}
+
+.cpc-end-inset {
+  pointer-events: none;
+  visibility: hidden;
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  height: var(--cpc-end-inset, 0px);
+  width: 1px;
+}
+
+.cpc-sizer {
+  pointer-events: none;
+  min-height: 100%;
+}
+
+/* Where a carried page was; its border width is set for the zoom. */
+.cpc-drag-origin {
+  pointer-events: none;
+  position: absolute;
+  border: 0 dashed var(--cpc-primary);
+  border-radius: var(--cpc-radius-md);
+}
+
+/* A page's box, and on a touch screen its frame's box in the frames' layer. */
+.cpc-page {
+  position: absolute;
+  box-shadow:
+    0 0 0 1px var(--cpc-border),
+    var(--cpc-shadow-sm);
+}
+
+.cpc-bg-background {
+  background-color: var(--cpc-background);
+}
+
+.cpc-frame {
+  position: absolute;
+}
+
+.cpc-lifted {
+  z-index: 10;
+  box-shadow:
+    0 0 0 2px var(--cpc-primary),
+    var(--cpc-shadow-lifted);
+}
+
+/* The page a link pointed at; its inset, border width and glow follow the
+   zoom. */
+.cpc-linked-ring {
+  pointer-events: none;
+  position: absolute;
+  border: 0 solid var(--cpc-primary);
+  border-radius: 3px;
+}
+
+/* A page's label, drawn above its box at the screen's size. */
+.cpc-label {
+  container: label / inline-size;
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 0.25rem;
+  overflow: hidden;
+  white-space: nowrap;
+  padding-bottom: 0.375rem;
+  font-size: 12px;
+  color: var(--cpc-muted-foreground);
+}
+
+.cpc-label--lifted {
+  color: var(--cpc-primary);
+}
+
+.cpc-label--copy {
+  pointer-events: none;
+}
+
+.cpc-label--grab {
+  cursor: grab;
+  touch-action: none;
+}
+
+.cpc-label--grabbing {
+  cursor: grabbing;
+  touch-action: none;
+}
+
+.cpc-label-handle {
+  flex-shrink: 0;
+  -webkit-user-select: none;
+  user-select: none;
+  line-height: 1rem;
+}
+
+.cpc-label-line {
+  display: flex;
+  height: 1rem;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  align-items: baseline;
+  column-gap: 0.25rem;
+  overflow: hidden;
+  line-height: 1rem;
+}
+
+.cpc-label-heading {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: baseline;
+  gap: 0.25rem;
+}
+
+.cpc-label-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--cpc-foreground);
+}
+
+.cpc-label--lifted .cpc-label-title {
+  color: var(--cpc-primary);
+}
+
+.cpc-label-part {
+  flex-shrink: 0;
+}
+
+.cpc-label-actions {
+  margin-left: auto;
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.125rem;
+  align-self: center;
+}
+
+@container label (width < 140px) {
+  .cpc-label-actions {
+    gap: 0;
+  }
+}
+
+.cpc-linked-chip {
+  display: inline-flex;
+  height: 1rem;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.125rem;
+  align-self: center;
+  border-radius: 9999px;
+  background-color: var(--cpc-primary);
+  padding: 0 0.375rem;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1rem;
+  color: var(--cpc-primary-foreground);
+}
+
+.cpc-linked-icon {
+  display: block;
+  vertical-align: middle;
+  width: 0.625rem;
+  height: 0.625rem;
+}
+
+/* A page's frame loading: skeleton rows over the box. */
+.cpc-loading {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  padding: 1.75rem 2rem;
+}
+
+.cpc-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.cpc-skeleton-row {
+  height: 1rem;
+  border-radius: 0.25rem;
+  background-color: var(--cpc-muted);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cpc-skeleton-row {
+    animation: cpc-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  }
+}
+
+@keyframes cpc-pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+
+/* "Still loading this page…" with Try again, at the frame's top. */
+.cpc-still-loading {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: hidden;
+  padding: 0.75rem;
+}
+
+.cpc-still-loading-note {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  border: 1px solid var(--cpc-border);
+  border-radius: var(--cpc-radius-md);
+  background-color: var(--cpc-background);
+  padding: 0.5rem 0.75rem;
+  font-size: 12px;
+  color: var(--cpc-foreground);
+  box-shadow: var(--cpc-shadow-sm);
+}
+
+.cpc-retry {
+  appearance: button;
+  margin: 0;
+  border: 1px solid var(--cpc-border);
+  border-radius: 0.25rem;
+  background-color: transparent;
+  padding: 0.125rem 0.5rem;
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: inherit;
+  color: inherit;
+}
+
+@media (hover: hover) {
+  .cpc-retry:hover {
+    background-color: var(--cpc-accent);
+  }
+}
+
+.cpc-retry:focus-visible {
+  outline-style: none;
+  box-shadow: 0 0 0 2px var(--cpc-ring);
+}
+
+/* A page that is not live on a touch screen: "Tap to load". */
+.cpc-tap-to-load {
+  position: relative;
+  overflow: hidden;
+  border: 1px dashed var(--cpc-ring);
+}
+
+.cpc-tap-to-load-text {
+  pointer-events: none;
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.125rem;
+  overflow: hidden;
+  padding: 0.875rem 0.75rem 0;
+  text-align: center;
+  font-size: 12px;
+}
+
+.cpc-tap-to-load-title {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--cpc-foreground);
+}
+
+.cpc-tap-to-load-hint {
+  color: var(--cpc-muted-foreground);
+}

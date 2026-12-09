@@ -1,0 +1,880 @@
+/**
+ * The plan canvas's arithmetic (#10088), kept out of its JSX so `node --test`
+ * can assert it. Screen point = content point × scale + (x, y), in the
+ * canvas's own px; the content is the pages' bounding box (`layoutPages`).
+ */
+import * as panZoom from "./panZoomModel.ts";
+
+export const CANVAS_MIN_SCALE = 0.25;
+/**
+ * Below this zoom a touch screen holds its live frames to the low-zoom
+ * budget (#23116, `PLAN_TOUCH_LOW_ZOOM_BUDGET`) and clips each page's frame
+ * to a share of it (`PLAN_TOUCH_LOW_ZOOM_SHARES`). WebKit backs what is on screen at full device
+ * resolution however far the canvas is zoomed out, so a live frame's memory
+ * grows with 1/zoom²: a ten-page plan of live frames at 25% spiked near
+ * 1 GB on iOS 26.5 (#22966), and at 50% peaked near 530 MB.
+ */
+export const PLAN_TOUCH_LOW_ZOOM_BELOW = 0.5;
+
+/** Whether a touch screen draws `scale` under the low-zoom budget (#23116):
+ *  below `PLAN_TOUCH_LOW_ZOOM_BELOW`, with a hair's tolerance so a computed
+ *  50% (Fit) is not below it. */
+export function touchLowZoom(scale: number): boolean {
+  return scale < PLAN_TOUCH_LOW_ZOOM_BELOW - 0.001;
+}
+export const CANVAS_MAX_SCALE = 2;
+/** Room around the pages, in screen px. */
+export const CANVAS_PAD = 24;
+/** Room above the pages for their labels, in screen px. */
+export const CANVAS_LABEL = 24;
+/** Between pages, in content px. */
+export const CANVAS_GAP = 48;
+/**
+ * The room a page's label takes above its frame, in content px: the label is
+ * `CANVAS_LABEL` screen px tall whatever the zoom, which is this many content
+ * px at the smallest allowed scale, the worst case.
+ */
+export const CANVAS_LABEL_BAND = CANVAS_LABEL / CANVAS_MIN_SCALE;
+/**
+ * How far below an earlier page's frame a page that would overlap it is put
+ * (content px): the gap, then the page's own label band, so at any zoom its
+ * label ends `CANVAS_GAP` short of the frame above.
+ */
+export const CANVAS_PAGE_CLEARANCE = CANVAS_GAP + CANVAS_LABEL_BAND;
+
+/** Where the person left the canvas. With `fit`, the scale and the
+ *  horizontal position follow the canvas's width instead. */
+export type CanvasView = panZoom.PanZoomView;
+
+/** What the canvas measured: its own size, the pages' row (unscaled), and
+ *  how much of its end the floating composer covers. */
+export interface CanvasMetrics extends panZoom.PanZoomMetrics {
+  insetBottom: number;
+}
+
+export const INITIAL_CANVAS_VIEW: CanvasView = {
+  fit: true,
+  scale: 1,
+  x: CANVAS_PAD,
+  y: CANVAS_PAD + CANVAS_LABEL,
+};
+
+export const EMPTY_CANVAS_METRICS: CanvasMetrics = {
+  viewWidth: 0,
+  viewHeight: 0,
+  contentWidth: 0,
+  contentHeight: 0,
+  insetBottom: 0,
+};
+
+/** What makes this canvas the plan's: its range, the pages' room (their
+ *  labels above, the floating composer below), and a Fit about the width. */
+const PLAN_RULES: panZoom.PanZoomRules<CanvasMetrics> = {
+  minScale: CANVAS_MIN_SCALE,
+  maxScale: CANVAS_MAX_SCALE,
+  room: (metrics) => ({
+    left: CANVAS_PAD,
+    right: CANVAS_PAD,
+    top: CANVAS_PAD + CANVAS_LABEL,
+    bottom: CANVAS_PAD + metrics.insetBottom,
+  }),
+  fitScale: (metrics) =>
+    metrics.contentWidth <= 0 || metrics.viewWidth <= 0
+      ? 1
+      : Math.min(
+          1,
+          (metrics.viewWidth - 2 * CANVAS_PAD) / metrics.contentWidth,
+        ),
+  fitCentresHeight: false,
+  stops: [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2],
+  stopTolerance: 0.001,
+};
+
+export const clampScale = (scale: number) =>
+  panZoom.clampScale(PLAN_RULES, scale);
+
+/** A page's width before it reports its own: the canvas's, less its room. */
+export function pageBaseWidth(metrics: CanvasMetrics): number {
+  return Math.max(320, Math.floor(metrics.viewWidth - 2 * CANVAS_PAD));
+}
+
+/** The size a page was drawn for, in CSS px (#11392). */
+export interface PageViewport {
+  width: number;
+  height?: number | null;
+}
+
+/**
+ * A page's frame size before it reports its own (#11392): a declared
+ * viewport's width, and its height when it gives one; otherwise the
+ * canvas's base width and `fillHeight`. The layout, and so Fit, use it.
+ */
+export function pageStartSize(
+  viewport: PageViewport | null | undefined,
+  baseWidth: number,
+  fillHeight: number,
+): { width: number; height: number } {
+  if (!viewport) return { width: baseWidth, height: fillHeight };
+  return { width: viewport.width, height: viewport.height ?? fillHeight };
+}
+
+/**
+ * The key a page's last drawn size is kept under (#11392): its id, and its
+ * declared viewport when it has one, so a size drawn under a viewport never
+ * seeds the page once that viewport is changed or cleared.
+ */
+export function pageSizeKey(
+  id: string,
+  viewport: PageViewport | null | undefined,
+): string {
+  return viewport ? `${id}@${viewport.width}x${viewport.height ?? ""}` : id;
+}
+
+/** A declared viewport as a page's label shows it: `390 × 844`, or
+ *  `1280 wide` without a height. */
+export function viewportLabel(viewport: PageViewport): string {
+  return viewport.height
+    ? `${viewport.width} × ${viewport.height}`
+    : `${viewport.width} wide`;
+}
+
+/** The scale at which every page fits the canvas's width; never above 100%. */
+export function fitScale(metrics: CanvasMetrics): number {
+  return panZoom.fitScale(PLAN_RULES, metrics);
+}
+
+/**
+ * The scale and position drawn now. Fitting, the pages are centred across
+ * the width, or, when even the smallest scale cannot fit them, drawn where
+ * they were panned to, within their room. Otherwise the view is drawn where
+ * it was left, even when the pages have since changed size; the next pan
+ * brings them back.
+ */
+export function resolveView(
+  view: CanvasView,
+  metrics: CanvasMetrics,
+): { scale: number; x: number; y: number } {
+  return panZoom.resolveView(PLAN_RULES, view, metrics);
+}
+
+/** Zoomed to `scale` (clamped), keeping the content under `point` there as
+ *  far as the pages' room allows: a zoom never carries them out of view. */
+export function zoomTo(
+  view: CanvasView,
+  metrics: CanvasMetrics,
+  scale: number,
+  point: { x: number; y: number },
+): CanvasView {
+  return panZoom.zoomTo(PLAN_RULES, view, metrics, scale, point);
+}
+
+/** A two-finger pinch from `start`, the view drawn when it began: the
+ *  content that was under `from` is under `to`, at `start.scale × ratio`
+ *  (clamped). Exact, never held to the pages' room (`panZoom.pinchTo`);
+ *  the canvas draws it through `settleView`. */
+export function pinchTo(
+  start: { scale: number; x: number; y: number },
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  ratio: number,
+): CanvasView {
+  return panZoom.pinchTo(PLAN_RULES, start, from, to, ratio);
+}
+
+/** `view` held to what a touch screen's canvas draws at rest: the nearest
+ *  pan its scroll extents reach. A pinch draws through it. */
+export function settleView(
+  view: CanvasView,
+  metrics: CanvasMetrics,
+): CanvasView {
+  return panZoom.settleView(PLAN_RULES, view, metrics);
+}
+
+/** Back to fitting the width, keeping the content at the canvas's top, and
+ *  at its left end when it is too wide to fit even at the smallest scale. */
+export function fitView(view: CanvasView, metrics: CanvasMetrics): CanvasView {
+  const zoomed = zoomTo(view, metrics, fitScale(metrics), {
+    x: metrics.viewWidth / 2,
+    y: 0,
+  });
+  return { ...zoomed, fit: true, x: CANVAS_PAD };
+}
+
+/** The least scale a page is shown whole at (#11401); a page that needs
+ *  less is shown at its width, from its top, instead. */
+export const CANVAS_FOCUS_MIN_SCALE = 0.5;
+
+/**
+ * The view that shows one page (#11401), `box` in content px: the whole page
+ * inside the canvas's room (its label above, the composer below), never
+ * above 100%, centred there. A page too tall to show whole at
+ * `CANVAS_FOCUS_MIN_SCALE` fits its width instead, its top at the room's.
+ * One still wider than the room at the canvas's least scale (25%) is drawn
+ * from its left edge, not cut on both sides (#22966). Kept within the pan's range, so the next pan never jumps; on a touch
+ * screen (`scrolls`), snapped to a view its scroll can draw.
+ */
+export function focusView(
+  box: CanvasRect,
+  metrics: CanvasMetrics,
+  scrolls = false,
+): CanvasView {
+  const room = PLAN_RULES.room(metrics);
+  const roomWidth = Math.max(1, metrics.viewWidth - room.left - room.right);
+  const roomHeight = Math.max(1, metrics.viewHeight - room.top - room.bottom);
+  const width = Math.max(1, box.width);
+  const height = Math.max(1, box.height);
+  const whole = Math.min(1, roomWidth / width, roomHeight / height);
+  const tall = roomHeight / height < CANVAS_FOCUS_MIN_SCALE;
+  const scale = clampScale(tall ? Math.min(1, roomWidth / width) : whole);
+  const wanted: CanvasView = {
+    fit: false,
+    scale,
+    x: room.left + Math.max(0, (roomWidth - width * scale) / 2) - box.x * scale,
+    y:
+      (tall ? room.top : room.top + (roomHeight - height * scale) / 2) -
+      box.y * scale,
+  };
+  // A zoom to the same scale about the origin clamps the pan to its range.
+  const view = zoomTo(wanted, metrics, scale, { x: 0, y: 0 });
+  return scrolls
+    ? viewAtScroll(view, metrics, scrollForView(view, metrics))
+    : view;
+}
+
+/** Whether two views draw the same, to within a pixel: a view a touch
+ *  screen's scroll took back in is the one it was set to. */
+export function sameView(a: CanvasView, b: CanvasView): boolean {
+  return (
+    a.fit === b.fit &&
+    Math.abs(a.scale - b.scale) < 0.0001 &&
+    Math.abs(a.x - b.x) <= 1 &&
+    Math.abs(a.y - b.y) <= 1
+  );
+}
+
+/** Moved by (dx, dy) screen px, within the content's room. */
+export function panBy(
+  view: CanvasView,
+  metrics: CanvasMetrics,
+  dx: number,
+  dy: number,
+): CanvasView {
+  return panZoom.panBy(PLAN_RULES, view, metrics, dx, dy);
+}
+
+/** The next zoom stop above (`1`) or below (`-1`) `scale`. */
+export function zoomStep(scale: number, direction: 1 | -1): number {
+  return panZoom.zoomStep(PLAN_RULES, scale, direction);
+}
+
+export const wheelPixels = panZoom.wheelPixels;
+export const wheelZoomFactor = panZoom.wheelZoomFactor;
+
+/** One page as the layout sees it: its frame's size, and where the
+ *  Orchestrator placed it (content px at 100%), or null to follow the
+ *  previous page. */
+export interface CanvasPageBox {
+  width: number;
+  height: number;
+  placement?: { x: number; y: number } | null;
+}
+
+/** Where each page is drawn in the content, and the content's size: the
+ *  pages' bounding box, whose top-left is the content's origin. */
+export interface CanvasLayout {
+  positions: { x: number; y: number }[];
+  width: number;
+  height: number;
+  /** Where the content's top-left is in placement px: a page's placement
+   *  is its position plus this (#22281). */
+  origin: { x: number; y: number };
+}
+
+/** The largest placement a page takes on either axis, as the record and
+ *  CodePress's shared canvas accept it (`PLAN_PAGE_PLACEMENT_MAX`). */
+export const CANVAS_PLACEMENT_MAX = 20_000;
+
+type LaidBox = { x: number; y: number; width: number; height: number };
+
+/**
+ * The no-overlap rule (#15790): `at` moved down, its x unchanged, past every
+ * box in `placed` that its box (frame and label band, with `CANVAS_GAP`
+ * around) meets, until it meets none.
+ */
+function settleBelow(
+  at: { x: number; y: number },
+  width: number,
+  height: number,
+  placed: readonly LaidBox[],
+): { x: number; y: number } {
+  const next = { ...at };
+  // Each pass moves `next.y` down past at least one box, so it ends.
+  for (;;) {
+    const top = next.y - CANVAS_LABEL_BAND;
+    const bottom = next.y + height;
+    const met = placed.filter(
+      (box) =>
+        next.x < box.x + box.width + CANVAS_GAP &&
+        box.x - CANVAS_GAP < next.x + width &&
+        top < box.y + box.height + CANVAS_GAP &&
+        box.y - CANVAS_LABEL_BAND - CANVAS_GAP < bottom,
+    );
+    if (met.length === 0) return next;
+    next.y =
+      Math.max(...met.map((box) => box.y + box.height)) + CANVAS_PAGE_CLEARANCE;
+  }
+}
+
+const finite = (value: number) => (Number.isFinite(value) ? value : 0);
+
+/**
+ * The pages laid out (#10110): a placed page at its placement, any other one
+ * after the previous page's resolved box in its row, `CANVAS_GAP` apart (the
+ * first at the origin). A page is a box: its frame and the label band above
+ * it (`CANVAS_LABEL_BAND`). One whose box, with `CANVAS_GAP` around it, meets
+ * an earlier page's box moves down, its x unchanged, to
+ * `CANVAS_PAGE_CLEARANCE` below the lowest frame it meets, and again until it
+ * is clear; so no frame or label ever covers another, at any zoom. Earlier
+ * pages never move. A pure function of the sizes, so a page that grows moves
+ * those after it down. The whole is shifted so its bounding box starts at
+ * (0, 0).
+ */
+export function layoutPages(pages: readonly CanvasPageBox[]): CanvasLayout {
+  const placed: { x: number; y: number; width: number; height: number }[] = [];
+  let previous: (typeof placed)[number] | undefined;
+  for (const page of pages) {
+    const at = page.placement
+      ? { x: finite(page.placement.x), y: finite(page.placement.y) }
+      : previous
+        ? { x: previous.x + previous.width + CANVAS_GAP, y: previous.y }
+        : { x: 0, y: 0 };
+    const { width, height } = page;
+    previous = { ...settleBelow(at, width, height, placed), width, height };
+    placed.push(previous);
+  }
+  if (placed.length === 0)
+    return { positions: [], width: 0, height: 0, origin: { x: 0, y: 0 } };
+  const left = Math.min(...placed.map((box) => box.x));
+  const top = Math.min(...placed.map((box) => box.y));
+  return {
+    positions: placed.map((box) => ({ x: box.x - left, y: box.y - top })),
+    width: Math.max(...placed.map((box) => box.x - left + box.width)),
+    height: Math.max(...placed.map((box) => box.y - top + box.height)),
+    origin: { x: left, y: top },
+  };
+}
+
+/** A page's move on the canvas (#22281), in placement px. */
+export interface CanvasPageMove {
+  /** Where the moved page settles. */
+  placement: { x: number; y: number };
+  /** The pages after it whose drawn place is not their own placement (they
+   *  follow the row, or were moved down off an earlier page): pinned where
+   *  they are drawn now, so the move leaves them where they are. `from` is
+   *  the placement they had, null for none. */
+  carried: {
+    index: number;
+    placement: { x: number; y: number };
+    from: { x: number; y: number } | null;
+  }[];
+}
+
+/**
+ * Page `index` dropped with its top-left at `to` (content px, as `layout`
+ * draws it). It lands at the nearest free spot at or below there (the
+ * no-overlap rule, against every other page as drawn), within
+ * `[0, CANVAS_PLACEMENT_MAX]` and on whole px; the pages after it that would
+ * otherwise move with it are pinned where they are (`carried`). Every other
+ * page keeps its place, and so no two pages overlap after the move. Null
+ * when it cannot land so: the free spot, or a page it would pin, lies past
+ * `CANVAS_PLACEMENT_MAX`, where clamping it would overlap or move a page.
+ */
+export function movePage(
+  pages: readonly CanvasPageBox[],
+  layout: CanvasLayout,
+  index: number,
+  to: { x: number; y: number },
+): CanvasPageMove | null {
+  const clamp = (value: number) =>
+    Math.min(CANVAS_PLACEMENT_MAX, Math.max(0, Math.round(finite(value))));
+  const raw = (at: { x: number; y: number }) => ({
+    x: at.x + layout.origin.x,
+    y: at.y + layout.origin.y,
+  });
+  const others: LaidBox[] = [];
+  pages.forEach((page, each) => {
+    const at = layout.positions[each];
+    if (each === index || !at) return;
+    others.push({ ...raw(at), width: page.width, height: page.height });
+  });
+  const page = pages[index];
+  const dropped = raw(to);
+  const settled = settleBelow(
+    { x: clamp(dropped.x), y: clamp(dropped.y) },
+    page?.width ?? 0,
+    page?.height ?? 0,
+    others,
+  );
+  const carried: CanvasPageMove["carried"] = [];
+  let outOfRange =
+    settled.x > CANVAS_PLACEMENT_MAX || settled.y > CANVAS_PLACEMENT_MAX;
+  pages.forEach((each, at) => {
+    const drawn = layout.positions[at];
+    if (at <= index || !drawn) return;
+    const where = raw(drawn);
+    const own = each.placement ?? null;
+    if (where.x > CANVAS_PLACEMENT_MAX || where.y > CANVAS_PLACEMENT_MAX)
+      outOfRange = true;
+    if (
+      own !== null &&
+      Math.abs(own.x - where.x) < 0.5 &&
+      Math.abs(own.y - where.y) < 0.5
+    )
+      return;
+    carried.push({
+      index: at,
+      placement: { x: clamp(where.x), y: clamp(where.y) },
+      from: own ? { x: own.x, y: own.y } : null,
+    });
+  });
+  if (outOfRange) return null;
+  return { placement: settled, carried };
+}
+
+/**
+ * The canvas on a touch screen (#10356) scrolls natively instead of moving
+ * by its transform: a sizer as big as the scaled pages plus their room sets
+ * the scroll extents, the pages sit in it at `left`/`top`, and the pan is the
+ * viewport's scroll. Screen point = content point × scale + (left, top) −
+ * scroll, so the transform view's (x, y) is (left, top) − scroll.
+ *
+ * Sideways, the sizer is never wider than the canvas while the scaled pages
+ * fit inside it (`fitsWidth`, the pages centred); it is wider, by the pages'
+ * room either side, only when they are genuinely wider than the screen.
+ */
+export type ScrollLayout = panZoom.PanZoomScrollLayout;
+
+export function scrollLayout(
+  metrics: CanvasMetrics,
+  scale: number,
+): ScrollLayout {
+  return panZoom.scrollLayout(PLAN_RULES, metrics, scale);
+}
+
+/** The furthest the canvas scrolls on each axis at `scale`. */
+export function scrollMax(
+  metrics: CanvasMetrics,
+  scale: number,
+): { left: number; top: number } {
+  return panZoom.scrollMax(PLAN_RULES, metrics, scale);
+}
+
+/** The scroll that draws `drawn` (a resolved view), within the extents. */
+export function scrollForView(
+  drawn: { scale: number; x: number; y: number },
+  metrics: CanvasMetrics,
+): { left: number; top: number } {
+  return panZoom.scrollForView(PLAN_RULES, drawn, metrics);
+}
+
+/** The view a scroll position draws: its zoom kept, its pan the scroll's. */
+export function viewAtScroll(
+  view: CanvasView,
+  metrics: CanvasMetrics,
+  scroll: { left: number; top: number },
+): CanvasView {
+  return panZoom.viewAtScroll(PLAN_RULES, view, metrics, scroll);
+}
+
+/**
+ * Zoomed to `scale` around `point` (canvas px) from a scroll position: the
+ * new view, and the scroll that draws it, which keeps the content under
+ * `point` there as far as the extents allow.
+ */
+export function zoomScroll(
+  view: CanvasView,
+  metrics: CanvasMetrics,
+  scroll: { left: number; top: number },
+  scale: number,
+  point: { x: number; y: number },
+): { view: CanvasView; scroll: { left: number; top: number } } {
+  return panZoom.zoomScroll(PLAN_RULES, view, metrics, scroll, scale, point);
+}
+
+// ── The mount window (#11220) ───────────────────────────────────────────────
+
+/** A box in content px. */
+export interface CanvasRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * The content the canvas shows, in content px: the view drawn at `origin`
+ * (where the content's top-left is, in canvas px; a touch screen's is its
+ * extents' corner less its scroll) and `scale`.
+ */
+export function visibleContent(
+  origin: { x: number; y: number },
+  scale: number,
+  metrics: CanvasMetrics,
+): CanvasRect {
+  const at = scale > 0 ? scale : 1;
+  return {
+    x: -origin.x / at,
+    y: -origin.y / at,
+    width: metrics.viewWidth / at,
+    height: metrics.viewHeight / at,
+  };
+}
+
+const overlap = (a: CanvasRect, b: CanvasRect) =>
+  Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) *
+  Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+
+const touches = (a: CanvasRect, b: CanvasRect) =>
+  a.x <= b.x + b.width &&
+  b.x <= a.x + a.width &&
+  a.y <= b.y + b.height &&
+  b.y <= a.y + a.height;
+
+/**
+ * Which pages keep their frames mounted (#11220): those whose box is within
+ * one viewport of the visible content, on every side. The others draw a
+ * placeholder at their last size, so the layout never moves.
+ */
+export function mountWindow(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+): boolean[] {
+  const near: CanvasRect = {
+    x: visible.x - visible.width,
+    y: visible.y - visible.height,
+    width: visible.width * 3,
+    height: visible.height * 3,
+  };
+  return boxes.map((box) => touches(box, near));
+}
+
+/**
+ * How far a page that was live, or that the person tapped, may drift from
+ * the view and keep its frame (#22966, #23116): two viewports past the
+ * view on every side, one more than the mount window.
+ */
+export function keepWindow(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+): boolean[] {
+  const keep: CanvasRect = {
+    x: visible.x - visible.width * 2,
+    y: visible.y - visible.height * 2,
+    width: visible.width * 5,
+    height: visible.height * 5,
+  };
+  return boxes.map((box) => touches(box, keep));
+}
+
+/**
+ * How much live page a touch screen holds at once at 50% and above
+ * (#22966), in device px of frame area. Measured on iOS 26.5 WebKit: a live
+ * frame's layers are backed at full device resolution however far the
+ * canvas is zoomed out (about 4 bytes per device px), so ten tall pages at
+ * 25% held over 1 GB and iOS killed and reloaded the tab. 64M device px is
+ * about 256 MB of backing.
+ */
+export const PLAN_TOUCH_LIVE_BUDGET = 64_000_000;
+
+/**
+ * How much live page a touch screen holds at once below 50% (#23116), in
+ * device px of frame area. At 25% a whole tall page is on screen, so WebKit
+ * backs all of it at full resolution. Calibrated with the probe
+ * (`packages/ui/e2e/qa/plan-canvas-touch-memory/`, iPhone simulator at
+ * 390 × 844 @3x, frames in their own layer): three sweeps, back to the top
+ * and five taps at 25% all peak at or under 650 MB; 40M peaked at 715.
+ */
+export const PLAN_TOUCH_LOW_ZOOM_BUDGET = 24_000_000;
+
+/**
+ * How many pages' frames the low-zoom budget holds at once, at the least
+ * (#25260): below 50% each frame is clipped to cost at most this share of
+ * `PLAN_TOUCH_LOW_ZOOM_BUDGET` (`touchFrameHeight`), so the page in view and
+ * the page beside it, or a page the person tapped, are live together. With
+ * a whole budget per frame (#23116) one page was ever live below 50%.
+ */
+export const PLAN_TOUCH_LOW_ZOOM_SHARES = 2;
+
+/** The least a frame is clipped to below 50% (#23116), in CSS px: a page so
+ *  wide that its share of the budget leaves it less still shows this much. */
+export const PLAN_TOUCH_MIN_CLIP_HEIGHT = 240;
+
+/**
+ * The tallest a page's frame is on a touch screen (#23116), in CSS px: at
+ * 50% and up, `maxHeight`; below it (`lowZoom`), also no taller than one
+ * page `width` wide can be and cost at most its share of `budget`
+ * (`PLAN_TOUCH_LOW_ZOOM_SHARES`, #25260), and never under
+ * `PLAN_TOUCH_MIN_CLIP_HEIGHT`. A taller page scrolls inside it.
+ * A function of the page's width alone, so the clip never moves the layout
+ * as frames come and go.
+ */
+export function touchFrameHeight(
+  width: number,
+  {
+    budget,
+    maxHeight,
+    pixelRatio,
+    lowZoom,
+  }: {
+    budget: number;
+    maxHeight: number;
+    pixelRatio: number;
+    lowZoom: boolean;
+  },
+): number {
+  if (!lowZoom) return maxHeight;
+  const fits = Math.floor(
+    budget /
+      (PLAN_TOUCH_LOW_ZOOM_SHARES * Math.max(1, width) * pixelRatio ** 2),
+  );
+  return Math.min(maxHeight, Math.max(PLAN_TOUCH_MIN_CLIP_HEIGHT, fits));
+}
+
+/** A page frame's backing cost, in device px: its area, the frame no taller
+ *  than `maxHeight`, at the screen's `pixelRatio` (#22966). */
+export function rasterCost(
+  box: CanvasRect,
+  maxHeight: number,
+  pixelRatio: number,
+): number {
+  return box.width * Math.min(box.height, maxHeight) * pixelRatio ** 2;
+}
+
+/** How far a box is from a point, 0 when it holds it. */
+const distanceTo = (box: CanvasRect, point: { x: number; y: number }) =>
+  Math.hypot(
+    Math.max(box.x - point.x, 0, point.x - (box.x + box.width)),
+    Math.max(box.y - point.y, 0, point.y - (box.y + box.height)),
+  );
+
+/**
+ * The pages that may hold a live frame on a touch screen, best first
+ * (#22966, #23116): those of the mount window (`mountWindow`), and those
+ * live before (`previous`) still within `keepWindow`. First the page the
+ * person tapped (`pinned`, while it is within `keepWindow`), then the page
+ * in view; below 50% (`lowZoom`) then the other pages on screen, those
+ * already live first (#25260), then the pages already live off screen,
+ * so no page merely nearer the view evicts one; each group by distance
+ * from the view's centre.
+ */
+export function framePriority(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+  {
+    previous = [],
+    pinned = -1,
+    lowZoom = false,
+  }: {
+    previous?: readonly boolean[];
+    pinned?: number;
+    lowZoom?: boolean;
+  },
+): number[] {
+  const near = mountWindow(boxes, visible);
+  const kept = keepWindow(boxes, visible);
+  const inView = pageInView(boxes, visible);
+  const tapped = pinned >= 0 && kept[pinned] === true ? pinned : -1;
+  const centre = {
+    x: visible.x + visible.width / 2,
+    y: visible.y + visible.height / 2,
+  };
+  const held = (index: number) => previous[index] === true && kept[index];
+  const onScreen = (index: number) => overlap(boxes[index]!, visible) > 0;
+  const rank = (index: number) =>
+    index === tapped
+      ? 0
+      : index === inView
+        ? 1
+        : !lowZoom
+          ? 2
+          : onScreen(index)
+            ? held(index)
+              ? 2
+              : 3
+            : held(index)
+              ? 4
+              : 5;
+  return boxes
+    .map((box, index) => ({ index, distance: distanceTo(box, centre) }))
+    .filter(
+      ({ index }) =>
+        index === tapped || index === inView || near[index] || held(index),
+    )
+    .sort(
+      (a, b) =>
+        rank(a.index) - rank(b.index) ||
+        a.distance - b.distance ||
+        a.index - b.index,
+    )
+    .map(({ index }) => index);
+}
+
+/**
+ * Which pages keep live frames on a touch screen (#22966, #23116): those
+ * `framePriority` ranks, in its order, while their summed `rasterCost` stays
+ * within `budget`; so the farthest go first when the budget runs out. A page
+ * that was live (`previous`) stays live while it is within `keepWindow`: at
+ * 50% and up unless nearer pages need its room, so scrolling back and forth
+ * over the window's edge does not start it again; below 50% unless the
+ * tapped page or a page on screen needs it. The rest draw placeholders, so
+ * the layout never moves.
+ *
+ * At 50% and up the page in view, and a tapped page, are live even when
+ * they alone cost more than the budget (#22966). Below 50% (`lowZoom`) each
+ * page costs no more than its clipped frame (`touchFrameHeight`), a share
+ * of the budget (`PLAN_TOUCH_LOW_ZOOM_SHARES`), and nothing goes over it:
+ * a tapped page and the page in view are live together, and the pages
+ * after them while they fit (#25260). Only a page so wide that even its
+ * least clip (`PLAN_TOUCH_MIN_CLIP_HEIGHT`) is over budget is live alone,
+ * when it is the first.
+ */
+export function liveFrames(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+  {
+    budget,
+    maxHeight,
+    pixelRatio,
+    previous = [],
+    pinned = -1,
+    lowZoom = false,
+  }: {
+    budget: number;
+    maxHeight: number;
+    pixelRatio: number;
+    previous?: readonly boolean[];
+    /** The page the person tapped to load, or -1. */
+    pinned?: number;
+    /** Below 50% (`touchLowZoom`). */
+    lowZoom?: boolean;
+  },
+): boolean[] {
+  const order = framePriority(boxes, visible, { previous, pinned, lowZoom });
+  const inView = pageInView(boxes, visible);
+  const tapped = pinned >= 0 && keepWindow(boxes, visible)[pinned] === true;
+  const live = boxes.map(() => false);
+  let spent = 0;
+  for (const index of order) {
+    const box = boxes[index]!;
+    const cost = rasterCost(
+      box,
+      touchFrameHeight(box.width, { budget, maxHeight, pixelRatio, lowZoom }),
+      pixelRatio,
+    );
+    const first = (tapped && index === pinned) || index === inView;
+    const forced = lowZoom ? spent === 0 && first : first;
+    if (!forced && spent + cost > budget) continue;
+    live[index] = true;
+    spent += cost;
+  }
+  return live;
+}
+
+/** How long a touch screen's canvas is still before it starts a new frame
+ *  below 50% (#23116), in ms. */
+export const PLAN_TOUCH_LOAD_SETTLE_MS = 300;
+
+/**
+ * Which of the frames `liveFrames` wants a touch screen mounts below 50%
+ * (#23116), from those it has mounted: a page loading a frame briefly holds
+ * several times its settled memory, and frames started one after another
+ * while the canvas scrolls add up faster than WebKit frees them. So a wanted
+ * page that is mounted stays, one that is no longer wanted unloads at once,
+ * and one new frame starts at a time: the first wanted page in `order`
+ * (`framePriority`), once no frame is still loading (`loading`) and the
+ * canvas has been still (`settled`), or at once for the tapped page
+ * (`pinned`), which still waits for a frame already loading.
+ */
+export function gateFrames(
+  wanted: readonly boolean[],
+  order: readonly number[],
+  mounted: readonly boolean[],
+  {
+    loading,
+    settled,
+    pinned = -1,
+  }: { loading: boolean; settled: boolean; pinned?: number },
+): boolean[] {
+  const next = wanted.map((on, index) => on && mounted[index] === true);
+  if (loading) return next;
+  const start = order.find((index) => wanted[index] && !next[index]);
+  if (start !== undefined && (settled || start === pinned)) next[start] = true;
+  return next;
+}
+
+/** What each page draws on a touch screen (#23116): a live frame, the
+ *  titled "Tap to load" placeholder, or neither (an empty box). */
+export interface TouchFrames {
+  live: boolean[];
+  /** In the mount window but not live: the titled placeholder. */
+  tapToLoad: boolean[];
+}
+
+/**
+ * Which pages a touch screen draws live, and which draw the titled "Tap to
+ * load" placeholder (#23116): the budget decides the live frames
+ * (`liveFrames`), at every zoom, and the pages of the mount window it leaves
+ * out draw the placeholder. A page outside the window draws neither.
+ */
+export function touchFrames(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+  budget: Parameters<typeof liveFrames>[2],
+): TouchFrames {
+  const near = mountWindow(boxes, visible);
+  const live = liveFrames(boxes, visible, budget);
+  return { live, tapToLoad: near.map((on, index) => on && !live[index]) };
+}
+
+/**
+ * The part of `box` on screen (`visible`), in content px from the box's
+ * top-left, or null when none of it is (#25260). A "Tap to load" box
+ * draws its title and hint at the top of this part, so a tall box whose
+ * top is scrolled out of view still says what it is.
+ */
+export function shownPart(
+  box: CanvasRect,
+  visible: CanvasRect,
+): CanvasRect | null {
+  const left = Math.max(box.x, visible.x);
+  const top = Math.max(box.y, visible.y);
+  const right = Math.min(box.x + box.width, visible.x + visible.width);
+  const bottom = Math.min(box.y + box.height, visible.y + visible.height);
+  if (right <= left || bottom <= top) return null;
+  return {
+    x: left - box.x,
+    y: top - box.y,
+    width: right - left,
+    height: bottom - top,
+  };
+}
+
+/**
+ * The page the person is looking at: the one with the most of its box in
+ * view (the first, on a tie), or -1 when none is.
+ */
+export function pageInView(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+): number {
+  let best = -1;
+  let most = 0;
+  boxes.forEach((box, index) => {
+    const area = overlap(box, visible);
+    if (area > most) {
+      most = area;
+      best = index;
+    }
+  });
+  return best;
+}

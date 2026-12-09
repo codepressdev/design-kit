@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
- * Checks what `npm publish` would ship: the CLI, the kit tool, the schema and
- * the README, and none of the tests or fixtures. It packs the package for
+ * Checks what `npm publish` would ship: the CLI, the kit tool, the schema,
+ * the README and the plan canvas (its source, and `dist/canvas`, which
+ * `pnpm run build:canvas` must have written first), and none of the tests or
+ * fixtures. It packs the package for
  * real and reads the packed package.json, which must keep the `design-kit`
  * bin, and it fails when `npm publish --dry-run` auto-corrects package.json
  * (publish rewrites what it corrects in the manifest it sends to the
@@ -60,6 +62,14 @@ try {
     "src/vite.d.ts",
     "src/next.mjs",
     "src/next.d.ts",
+    "canvas/src/index.ts",
+    "canvas/src/react.ts",
+    "canvas/src/canvas.css",
+    "dist/canvas/index.mjs",
+    "dist/canvas/index.d.ts",
+    "dist/canvas/react.mjs",
+    "dist/canvas/react.d.ts",
+    "dist/canvas/canvas.css",
     "schema/design-kit.config.schema.json",
     "skills/design-kit-setup/SKILL.md",
     "skills/storybook-setup/SKILL.md",

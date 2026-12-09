@@ -30,12 +30,24 @@
       "types": "./src/next.d.ts",
       "default": "./src/next.mjs"
     },
+    "./canvas": {
+      "types": "./dist/canvas/index.d.ts",
+      "default": "./dist/canvas/index.mjs"
+    },
+    "./canvas/react": {
+      "types": "./dist/canvas/react.d.ts",
+      "default": "./dist/canvas/react.mjs"
+    },
+    "./canvas/canvas.css": "./dist/canvas/canvas.css",
+    "./canvas/src/*": "./canvas/src/*",
     "./schema.json": "./schema/design-kit.config.schema.json",
     "./package.json": "./package.json"
   },
   "files": [
     "bin/",
     "src/",
+    "canvas/src/",
+    "dist/",
     "schema/",
     "skills/",
     "README.md",
@@ -45,25 +57,40 @@
     "node": ">=20"
   },
   "scripts": {
+    "build:canvas": "node scripts/build-canvas.mjs",
     "test": "TZ=UTC LC_ALL=en_US.UTF-8 node --test test/*.test.mjs",
     "test:browser": "node --test test/browser/*.test.mjs",
-    "lint": "oxlint --ignore-pattern 'test/fixtures/**' .",
+    "lint": "oxlint --ignore-pattern 'test/fixtures/**' --ignore-pattern 'dist/**' .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "pack:check": "node scripts/check-pack.mjs"
   },
   "peerDependencies": {
-    "@playwright/test": ">=1.40.0"
+    "@playwright/test": ">=1.40.0",
+    "react": "^18.0.0 || ^19.0.0",
+    "react-dom": "^18.0.0 || ^19.0.0"
   },
   "peerDependenciesMeta": {
     "@playwright/test": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
       "optional": true
     }
   },
   "devDependencies": {
     "@playwright/test": "1.58.2",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "esbuild": "0.27.4",
     "oxlint": "^1.51.0",
     "prettier": "^3.8.1",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "typescript": "^5.9.3",
     "yaml": "2.8.3"
   },
   "keywords": [
@@ -71,7 +98,8 @@
     "storybook",
     "mockups",
     "playwright",
-    "design-system"
+    "design-system",
+    "canvas"
   ],
   "author": "CodePress",
   "license": "MIT",

@@ -1,0 +1,798 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from "react";
+import { flushSync } from "react-dom";
+import {
+  wheelPixels,
+  wheelZoomFactor,
+  type PanZoomMetrics,
+  type PanZoomPoint,
+  type PanZoomScroll,
+  type PanZoomView,
+} from "./panZoomModel.ts";
+
+/** One canvas's arithmetic: `panZoomModel` with its rules applied. */
+export interface PanZoomOps<M extends PanZoomMetrics> {
+  resolveView: (
+    view: PanZoomView,
+    metrics: M,
+  ) => { scale: number; x: number; y: number };
+  zoomTo: (
+    view: PanZoomView,
+    metrics: M,
+    scale: number,
+    point: PanZoomPoint,
+  ) => PanZoomView;
+  panBy: (view: PanZoomView, metrics: M, dx: number, dy: number) => PanZoomView;
+  fitView: (view: PanZoomView, metrics: M) => PanZoomView;
+  pinchTo: (
+    start: { scale: number; x: number; y: number },
+    from: PanZoomPoint,
+    to: PanZoomPoint,
+    ratio: number,
+  ) => PanZoomView;
+  settleView: (view: PanZoomView, metrics: M) => PanZoomView;
+  zoomStep: (scale: number, direction: 1 | -1) => number;
+  scrollForView: (
+    drawn: { scale: number; x: number; y: number },
+    metrics: M,
+  ) => PanZoomScroll;
+  viewAtScroll: (
+    view: PanZoomView,
+    metrics: M,
+    scroll: PanZoomScroll,
+  ) => PanZoomView;
+}
+
+export type PanZoomUpdate<M extends PanZoomMetrics> = (
+  next: (view: PanZoomView, metrics: M) => PanZoomView,
+) => void;
+
+/** A canvas's zoom and pan, held above it so they outlive it. */
+export interface PanZoomController<M extends PanZoomMetrics> {
+  view: PanZoomView;
+  metrics: M;
+  /** The scale drawn now (Fit's, when fitting). */
+  scale: number;
+  setMetrics: (metrics: M) => void;
+  update: PanZoomUpdate<M>;
+  zoomIn: () => void;
+  zoomOut: () => void;
+  fit: () => void;
+  /** On a touch screen, where the canvas has scrolled to and its view does
+   *  not yet say: the next `update` starts from it. Absent (a controller
+   *  made by hand), the canvas keeps its own. */
+  pendingScroll?: MutableRefObject<PanZoomScroll | null>;
+}
+
+/**
+ * A canvas's view state for the session. A new `resetKey` keeps the zoom and
+ * goes back to where `initialView` starts. Never stored.
+ */
+export function usePanZoomView<M extends PanZoomMetrics>(
+  ops: PanZoomOps<M>,
+  initialView: PanZoomView,
+  emptyMetrics: M,
+  resetKey = "",
+): PanZoomController<M> {
+  const [view, setView] = useState(initialView);
+  const [metrics, setMetricsState] = useState(emptyMetrics);
+  const metricsRef = useRef(metrics);
+  metricsRef.current = metrics;
+  const pendingScroll = useRef<PanZoomScroll | null>(null);
+  const [seenKey, setSeenKey] = useState(resetKey);
+  if (seenKey !== resetKey) {
+    setSeenKey(resetKey);
+    pendingScroll.current = null;
+    setView((current) => ({
+      ...current,
+      x: initialView.x,
+      y: initialView.y,
+    }));
+  }
+  const update = useCallback<PanZoomUpdate<M>>(
+    (next) => {
+      // A scroll the view has not taken in yet is where the canvas is now.
+      const scrolled = pendingScroll.current;
+      pendingScroll.current = null;
+      setView((current) => {
+        const m = metricsRef.current;
+        return next(
+          scrolled ? ops.viewAtScroll(current, m, scrolled) : current,
+          m,
+        );
+      });
+    },
+    [ops],
+  );
+  const setMetrics = useCallback((next: M) => {
+    setMetricsState((current) =>
+      (Object.keys(next) as (keyof M)[]).every(
+        (key) => current[key] === next[key],
+      )
+        ? current
+        : next,
+    );
+  }, []);
+  const scale = ops.resolveView(view, metrics).scale;
+  return useMemo(() => {
+    const centre = () => ({
+      x: metricsRef.current.viewWidth / 2,
+      y: metricsRef.current.viewHeight / 2,
+    });
+    const step = (direction: 1 | -1) =>
+      update((current, m) =>
+        ops.zoomTo(
+          current,
+          m,
+          ops.zoomStep(ops.resolveView(current, m).scale, direction),
+          centre(),
+        ),
+      );
+    return {
+      view,
+      metrics,
+      scale,
+      setMetrics,
+      update,
+      zoomIn: () => step(1),
+      zoomOut: () => step(-1),
+      fit: () => update(ops.fitView),
+      pendingScroll,
+    };
+  }, [ops, view, metrics, scale, setMetrics, update]);
+}
+
+/** Whether an element is something the person types in or presses. */
+function isKeyOwner(target: EventTarget | null | undefined): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  return Boolean(
+    target.closest("input, textarea, select, button, a[href], [role=tab]"),
+  );
+}
+
+/** Whether a key press belongs to something the person is typing in or
+ *  pressing, rather than to the canvas. Heard on `window`, a key from inside
+ *  a shadow root is retargeted to its host (#25258): an open root still names
+ *  the field first in the event's path, and a closed one hides which of its
+ *  elements has focus, so a focused custom element keeps its own keys. */
+function ownsKeys(event: KeyboardEvent): boolean {
+  const path = event.composedPath?.() ?? [];
+  if (isKeyOwner(path[0] ?? event.target)) return true;
+  const target = event.target;
+  return (
+    target instanceof HTMLElement &&
+    target === target.ownerDocument.activeElement &&
+    target.localName.includes("-")
+  );
+}
+
+/** Whether the main pointer is a finger, followed live (#10356). */
+export { useCoarsePointer } from "./useCoarsePointer.ts";
+
+/** A wheel at `point` (canvas px): a pan, or a zoom with ctrl/meta. */
+export interface PanZoomWheelInput {
+  deltaX: number;
+  deltaY: number;
+  deltaMode: number;
+  zoom: boolean;
+  point: PanZoomPoint;
+}
+
+export type PanZoomGesturePhase = "start" | "change" | "end";
+
+/** A two-finger pinch's steps. A `move` is drawn at the next frame; a
+ *  `step` is a move drawn before the call returns, for fingers whose next
+ *  reading depends on it (a page's, measured in the frame the canvas
+ *  moves). `cancel` ends one like `end`, from where the canvas cannot be
+ *  drawn at once (an unmount). */
+export type PanZoomPinchPhase = "start" | "move" | "step" | "end" | "cancel";
+
+/**
+ * A two-finger pinch on a touch screen. `source` is whose fingers they are
+ * (the canvas's own, or one page's): only its steps move the pinch. `point`
+ * is the fingers' midpoint (canvas px) and `ratio` how far apart they are
+ * over how far they were at its start.
+ */
+export type PanZoomPinch = (
+  phase: PanZoomPinchPhase,
+  source: unknown,
+  point?: PanZoomPoint,
+  ratio?: number,
+) => void;
+
+/** A pinch in progress. */
+interface PinchState {
+  source: unknown;
+  /** The view drawn when it started, and the scroll then. */
+  start: { scale: number; x: number; y: number };
+  scroll: PanZoomScroll;
+  /** The fingers' midpoint at its start and now, and their spread now. */
+  from: PanZoomPoint;
+  to: PanZoomPoint;
+  ratio: number;
+  moved: boolean;
+  /** The view last drawn. */
+  view: PanZoomView;
+  frame: number | null;
+}
+
+/**
+ * A canvas's gestures, on the element `viewportRef` names.
+ *
+ * Wheel and two-finger scroll pan; ⌘/Ctrl + wheel and pinch zoom around the
+ * pointer, through the wheel (Chromium, WebView2) and through WebKit's
+ * gesture events, and a pinch that arrives as both is counted once. The
+ * listeners are not passive and prevent the default, so the window itself
+ * never zooms or scrolls. A drag pans, and so does Space + drag; a
+ * double-click toggles Fit and 100%.
+ *
+ * On a touch screen (`touch`) a plain wheel is left to the viewport's own
+ * scrolling; see `useNativeScrollPan`. Two fingers there pinch (#11912):
+ * the content under their midpoint stays under it as they spread, close or
+ * move together (`pinchTo`), wherever the canvas could also rest
+ * (`settleView`): content that fits the view, or whose end is in sight, stays
+ * in its room, as it does for every other zoom. For as long as the fingers
+ * are down the canvas is drawn by the transform of `contentRef`'s element
+ * alone, written once a frame: nothing scrolls natively (the touches' default
+ * is prevented), no scroll is set, and React state does not change, so the
+ * scale, and what follows from it, holds still. WebKit's own gesture events
+ * for the same fingers are ignored. When a finger lifts, the view drawn last
+ * is committed once, with the scroll that draws it, so nothing moves then.
+ * The caller leaves `transform` out of the content's style while `pinching`.
+ *
+ * From the first finger down on the canvas itself, the viewport carries
+ * `data-touching`, which the caller uses to keep frames inside it from
+ * taking the second. A finger whose element left the canvas before it
+ * lifted (a page's still, replaced by its frame on that tap, #23055) still
+ * ends it: its `touchend` fires on that detached element and never bubbles
+ * here, so it is heard there.
+ */
+export function usePanZoomInput<M extends PanZoomMetrics>({
+  viewportRef,
+  ops,
+  update,
+  scale,
+  touch,
+  ownsWheel,
+  spaceActive,
+  contentRef,
+  metrics,
+  onPinchDraw,
+}: {
+  viewportRef: RefObject<HTMLElement | null>;
+  ops: PanZoomOps<M>;
+  update: PanZoomUpdate<M>;
+  /** The scale drawn now. */
+  scale: number;
+  touch: boolean;
+  /** A wheel the canvas leaves alone (it is not prevented either). */
+  ownsWheel?: (event: WheelEvent, zoom: boolean) => boolean;
+  /** Whether Space is this canvas's to take now; always, when absent. */
+  spaceActive?: () => boolean;
+  /** The element a pinch moves by its transform (its origin `0 0`). Absent
+   *  or empty, two fingers do not pinch. */
+  contentRef?: RefObject<HTMLElement | null>;
+  /** What the canvas measured, which a pinch is held within. */
+  metrics?: M;
+  /** Each frame a pinch draws, with the view drawn and the canvas's scroll,
+   *  for what else follows the view; null when the pinch ends, before the
+   *  view is committed. */
+  onPinchDraw?: (view: PanZoomView | null, scroll: PanZoomScroll) => void;
+}) {
+  const touchRef = useRef(touch);
+  touchRef.current = touch;
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  const ownsWheelRef = useRef(ownsWheel);
+  ownsWheelRef.current = ownsWheel;
+  const spaceActiveRef = useRef(spaceActive);
+  spaceActiveRef.current = spaceActive;
+
+  // A pinch in progress (Safari's gestures): its start scale, and whether
+  // it owns zooming, so a ctrl-wheel from the same pinch is not counted twice.
+  const gestureRef = useRef<{ startScale: number } | null>(null);
+  const onPinchDrawRef = useRef(onPinchDraw);
+  onPinchDrawRef.current = onPinchDraw;
+  const metricsRef = useRef(metrics);
+  metricsRef.current = metrics;
+  // A two-finger pinch in progress, and how many fingers are down on the
+  // canvas itself.
+  const pinchRef = useRef<PinchState | null>(null);
+  const touchesRef = useRef(0);
+  const [pinching, setPinching] = useState(false);
+
+  const viewportPoint = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = viewportRef.current?.getBoundingClientRect();
+      return { x: clientX - (rect?.left ?? 0), y: clientY - (rect?.top ?? 0) };
+    },
+    [viewportRef],
+  );
+
+  const wheel = useCallback(
+    (input: PanZoomWheelInput) => {
+      const { dx, dy } = wheelPixels(
+        input.deltaX,
+        input.deltaY,
+        input.deltaMode,
+        viewportRef.current?.clientHeight ?? 800,
+      );
+      if (input.zoom) {
+        if (gestureRef.current || pinchRef.current) return;
+        update((current, m) =>
+          ops.zoomTo(
+            current,
+            m,
+            ops.resolveView(current, m).scale * wheelZoomFactor(dy),
+            input.point,
+          ),
+        );
+      } else if (!touchRef.current) {
+        // On a touch screen the canvas scrolls itself.
+        update((current, m) => ops.panBy(current, m, -dx, -dy));
+      }
+    },
+    [ops, update, viewportRef],
+  );
+
+  const gesture = useCallback(
+    (phase: PanZoomGesturePhase, scale: number, point: PanZoomPoint) => {
+      // Fingers on the canvas are the pinch's (below): WebKit's gesture for
+      // the same fingers must not write the view too.
+      if (pinchRef.current || touchesRef.current > 0) {
+        gestureRef.current = null;
+        return;
+      }
+      if (phase === "start") {
+        gestureRef.current = { startScale: scaleRef.current };
+        return;
+      }
+      const started = gestureRef.current;
+      if (phase === "end") {
+        gestureRef.current = null;
+        return;
+      }
+      if (!started) return;
+      update((current, m) =>
+        ops.zoomTo(current, m, started.startScale * scale, point),
+      );
+    },
+    [ops, update],
+  );
+
+  const drawPinch = useCallback(() => {
+    const state = pinchRef.current;
+    const viewport = viewportRef.current;
+    const content = contentRef?.current;
+    if (!state || !viewport || !content) return;
+    const under = ops.pinchTo(state.start, state.from, state.to, state.ratio);
+    const m = metricsRef.current;
+    const view = m ? ops.settleView(under, m) : under;
+    const scroll = { left: viewport.scrollLeft, top: viewport.scrollTop };
+    // The content's own box is where it was, less any scroll since (one
+    // already under way when the fingers landed).
+    const left = state.start.x - (scroll.left - state.scroll.left);
+    const top = state.start.y - (scroll.top - state.scroll.top);
+    content.style.transform = `translate(${view.x - left}px, ${view.y - top}px) scale(${view.scale})`;
+    state.view = view;
+    onPinchDrawRef.current?.(view, scroll);
+  }, [ops, viewportRef, contentRef]);
+
+  const pinch = useCallback<PanZoomPinch>(
+    (phase, source, point, ratio = 1) => {
+      const active = pinchRef.current;
+      if (phase === "start") {
+        const viewport = viewportRef.current;
+        const content = contentRef?.current;
+        if (!touchRef.current || !viewport || !content || !point) return;
+        // With the person's own fingers on the canvas the pinch is theirs:
+        // a page cannot start one over it.
+        if (source !== viewport && touchesRef.current > 0) return;
+        // A pinch that never said it ended (another's, or this source's own
+        // last): it ends as drawn, and this one starts from there.
+        if (active) pinch("end", active.source);
+        const box = viewport.getBoundingClientRect();
+        const rect = content.getBoundingClientRect();
+        const start = {
+          scale: scaleRef.current,
+          x: rect.left - box.left,
+          y: rect.top - box.top,
+        };
+        pinchRef.current = {
+          source,
+          start,
+          scroll: { left: viewport.scrollLeft, top: viewport.scrollTop },
+          from: point,
+          to: point,
+          ratio: 1,
+          moved: false,
+          view: { fit: false, ...start },
+          frame: null,
+        };
+        gestureRef.current = null;
+        setPinching(true);
+        return;
+      }
+      if (!active || active.source !== source) return;
+      if (phase === "move" || phase === "step") {
+        if (point) active.to = point;
+        active.ratio = ratio;
+        active.moved = true;
+        if (phase === "step") {
+          if (active.frame !== null) cancelAnimationFrame(active.frame);
+          active.frame = null;
+          drawPinch();
+        } else if (active.frame === null)
+          active.frame = requestAnimationFrame(() => {
+            active.frame = null;
+            if (pinchRef.current === active) drawPinch();
+          });
+        return;
+      }
+      if (active.frame !== null) cancelAnimationFrame(active.frame);
+      active.frame = null;
+      // The last sample is drawn before it is committed, so the committed
+      // view is the one on screen.
+      drawPinch();
+      pinchRef.current = null;
+      const viewport = viewportRef.current;
+      onPinchDrawRef.current?.(null, {
+        left: viewport?.scrollLeft ?? 0,
+        top: viewport?.scrollTop ?? 0,
+      });
+      // Two fingers that never moved, or that drew the view they started
+      // on, leave it as it was (Fit too).
+      const drew =
+        active.moved &&
+        (Math.abs(active.view.scale - active.start.scale) >
+          active.start.scale * 0.001 ||
+          Math.abs(active.view.x - active.start.x) > 0.5 ||
+          Math.abs(active.view.y - active.start.y) > 0.5);
+      const commit = () => {
+        if (drew) update((_, m) => ops.settleView(active.view, m));
+        setPinching(false);
+      };
+      // One commit, before the next paint: the scale, the extents and the
+      // scroll change together, so no frame is drawn between them.
+      if (phase === "end") flushSync(commit);
+      else commit();
+    },
+    [ops, update, viewportRef, contentRef, drawPinch],
+  );
+
+  // React may write the content's style while a pinch is drawn (the caller
+  // drops its own transform as the pinch starts): the pinch's is put back
+  // before the paint.
+  useLayoutEffect(() => {
+    if (pinchRef.current) drawPinch();
+  });
+  // A canvas unmounted mid-pinch (a tab switch) commits what it drew, to
+  // the view held above it.
+  const endPinchRef = useRef(pinch);
+  endPinchRef.current = pinch;
+  useEffect(
+    () => () => {
+      const state = pinchRef.current;
+      if (state) endPinchRef.current("cancel", state.source);
+    },
+    [],
+  );
+
+  // Two fingers on the canvas itself. Not passive, so the fingers' default
+  // (a native scroll, the window's own zoom) can be prevented.
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || !touch) return;
+    let pair: { a: number; b: number; distance: number } | null = null;
+    const measure = (a: Touch, b: Touch) => ({
+      point: viewportPoint(
+        (a.clientX + b.clientX) / 2,
+        (a.clientY + b.clientY) / 2,
+      ),
+      distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+    });
+    // Each finger's element, heard for the finger's end in case it is
+    // detached first.
+    const ends = new Set<EventTarget>();
+    const onDetachedEnd = (event: Event) => {
+      const target = event.currentTarget;
+      if (!target) return;
+      // Heard until the last finger on it lifts: two fingers on one still
+      // may lift either side of its replacement.
+      const still = Array.from((event as TouchEvent).touches ?? []).some(
+        (each) => each.target === target,
+      );
+      if (!still) {
+        target.removeEventListener("touchend", onDetachedEnd);
+        target.removeEventListener("touchcancel", onDetachedEnd);
+        ends.delete(target);
+      }
+      // Still in the canvas, the event bubbles to `onTouch` itself.
+      if (target instanceof Node && viewport.contains(target)) return;
+      onTouch(event as TouchEvent);
+    };
+    const onTouch = (event: TouchEvent) => {
+      if (event.type === "touchstart")
+        for (const each of Array.from(event.changedTouches ?? [])) {
+          const target = each.target;
+          if (!target || ends.has(target)) continue;
+          ends.add(target);
+          target.addEventListener("touchend", onDetachedEnd);
+          target.addEventListener("touchcancel", onDetachedEnd);
+        }
+      const touches = Array.from(event.touches).filter(
+        (each) => each.target instanceof Node && viewport.contains(each.target),
+      );
+      touchesRef.current = touches.length;
+      viewport.toggleAttribute("data-touching", touches.length > 0);
+      // A page's pinch whose end never came (its page reloaded, or stopped
+      // answering): a finger on the canvas itself ends it, as drawn.
+      const others = pinchRef.current;
+      if (others && others.source !== viewport && touches.length > 0)
+        pinch("end", others.source);
+      if (pair) {
+        const held = pair;
+        const a = touches.find((each) => each.identifier === held.a);
+        const b = touches.find((each) => each.identifier === held.b);
+        if (a && b) {
+          if (event.cancelable) event.preventDefault();
+          const now = measure(a, b);
+          pinch(
+            "move",
+            viewport,
+            now.point,
+            held.distance > 0 ? now.distance / held.distance : 1,
+          );
+          return;
+        }
+        pair = null;
+        pinch("end", viewport);
+      }
+      const [a, b] = touches;
+      if (!a || !b) return;
+      if (event.cancelable) event.preventDefault();
+      const now = measure(a, b);
+      pair = { a: a.identifier, b: b.identifier, distance: now.distance };
+      pinch("start", viewport, now.point);
+    };
+    const names = ["touchstart", "touchmove", "touchend", "touchcancel"];
+    for (const name of names)
+      viewport.addEventListener(name, onTouch as EventListener, {
+        passive: false,
+      });
+    return () => {
+      for (const name of names)
+        viewport.removeEventListener(name, onTouch as EventListener);
+      for (const target of ends) {
+        target.removeEventListener("touchend", onDetachedEnd);
+        target.removeEventListener("touchcancel", onDetachedEnd);
+      }
+      ends.clear();
+      touchesRef.current = 0;
+      viewport.removeAttribute("data-touching");
+      if (pair) pinch("cancel", viewport);
+    };
+  }, [viewportRef, touch, pinch, viewportPoint]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const onWheel = (event: WheelEvent) => {
+      const zoom = event.ctrlKey || event.metaKey;
+      if (ownsWheelRef.current?.(event, zoom)) return;
+      // On a touch screen a plain wheel scrolls the canvas natively.
+      if (touchRef.current && !zoom) return;
+      event.preventDefault();
+      wheel({
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        deltaMode: event.deltaMode,
+        zoom,
+        point: viewportPoint(event.clientX, event.clientY),
+      });
+    };
+    // WebKit's pinch over the canvas itself.
+    const onGesture = (event: Event) => {
+      event.preventDefault();
+      const gestureEvent = event as Event & {
+        scale?: number;
+        clientX?: number;
+        clientY?: number;
+      };
+      gesture(
+        event.type.slice(7) as PanZoomGesturePhase,
+        typeof gestureEvent.scale === "number" ? gestureEvent.scale : 1,
+        viewportPoint(gestureEvent.clientX ?? 0, gestureEvent.clientY ?? 0),
+      );
+    };
+    viewport.addEventListener("wheel", onWheel, { passive: false });
+    const names = ["gesturestart", "gesturechange", "gestureend"];
+    for (const name of names) viewport.addEventListener(name, onGesture);
+    return () => {
+      viewport.removeEventListener("wheel", onWheel);
+      for (const name of names) viewport.removeEventListener(name, onGesture);
+    };
+  }, [viewportRef, wheel, gesture, viewportPoint]);
+
+  // Space + drag pans anywhere on the canvas.
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  useEffect(() => {
+    const down = (event: KeyboardEvent) => {
+      if (event.key !== " " || event.repeat || ownsKeys(event)) return;
+      if (spaceActiveRef.current && !spaceActiveRef.current()) return;
+      event.preventDefault();
+      setSpaceHeld(true);
+    };
+    const up = (event: KeyboardEvent) => {
+      if (event.key === " ") setSpaceHeld(false);
+    };
+    const release = () => setSpaceHeld(false);
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    window.addEventListener("blur", release);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", release);
+    };
+  }, []);
+
+  const dragRef = useRef<{ id: number; x: number; y: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const onPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0 && event.button !== 1) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    dragRef.current = {
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+    };
+    setDragging(true);
+  };
+  const onPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.id !== event.pointerId) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    dragRef.current = { ...drag, x: event.clientX, y: event.clientY };
+    update((current, m) => ops.panBy(current, m, dx, dy));
+  };
+  const endDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    if (dragRef.current?.id !== event.pointerId) return;
+    dragRef.current = null;
+    setDragging(false);
+  };
+  const onDoubleClick = (event: ReactMouseEvent<HTMLElement>) => {
+    const point = viewportPoint(event.clientX, event.clientY);
+    update((current, m) =>
+      current.fit ? ops.zoomTo(current, m, 1, point) : ops.fitView(current, m),
+    );
+  };
+
+  return {
+    wheel,
+    gesture,
+    pinch,
+    pinching,
+    viewportPoint,
+    spaceHeld,
+    dragging,
+    onPointerDown,
+    onPointerMove,
+    endDrag,
+    onDoubleClick,
+  };
+}
+
+/** How long the canvas's scroll must be still before its view takes it in. */
+const SCROLL_SETTLE_MS = 150;
+
+const near = (a: PanZoomScroll | null, b: PanZoomScroll) =>
+  a !== null && Math.abs(a.left - b.left) < 1 && Math.abs(a.top - b.top) < 1;
+
+/**
+ * A touch screen's canvas (#10356): the pan is the viewport's scroll. A
+ * scroll is handed to the view once it has been still for a moment (and to
+ * any zoom before then, through `pendingScroll`), so a fling is never set
+ * back by its own echo; a view change from anywhere else (a zoom, Fit) sets
+ * the scroll. Off a touch screen the viewport never scrolls: its view holds
+ * the pan.
+ *
+ * Returns the viewport's `onScroll`.
+ */
+export function useNativeScrollPan<M extends PanZoomMetrics>({
+  viewportRef,
+  ops,
+  update,
+  view,
+  scale,
+  metrics,
+  touch,
+  pendingScroll,
+}: {
+  viewportRef: RefObject<HTMLElement | null>;
+  ops: PanZoomOps<M>;
+  update: PanZoomUpdate<M>;
+  view: PanZoomView;
+  /** The scale drawn now. */
+  scale: number;
+  metrics: M;
+  touch: boolean;
+  pendingScroll: MutableRefObject<PanZoomScroll | null>;
+}): (viewport: HTMLElement) => void {
+  const metricsRef = useRef(metrics);
+  metricsRef.current = metrics;
+  const settledScrollRef = useRef<PanZoomScroll | null>(null);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onTouchScroll = (viewport: HTMLElement) => {
+    const at = { left: viewport.scrollLeft, top: viewport.scrollTop };
+    pendingScroll.current = at;
+    if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = setTimeout(() => {
+      scrollTimerRef.current = null;
+      if (pendingScroll.current !== at) return;
+      settledScrollRef.current = at;
+      update((current) => current);
+    }, SCROLL_SETTLE_MS);
+  };
+  // A canvas that goes (a tab switch) before its scroll was still hands that
+  // scroll to the view now: a view held above it would otherwise outlive it
+  // still saying where it was before the scroll (#11401).
+  const updateRef = useRef(update);
+  updateRef.current = update;
+  useEffect(
+    () => () => {
+      if (!scrollTimerRef.current) return;
+      clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = null;
+      if (pendingScroll.current) updateRef.current((current) => current);
+    },
+    [pendingScroll],
+  );
+  // Only a new view, scale or mode sets the scroll; content changing size
+  // does not, so content that resizes mid-fling never stops it.
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    if (!touch) {
+      // Off a touch screen the canvas never scrolls; its view holds the pan.
+      viewport.scrollTop = 0;
+      viewport.scrollLeft = 0;
+      return;
+    }
+    const m = metricsRef.current;
+    // A scroll the view has not taken in yet still stands.
+    const current = pendingScroll.current
+      ? ops.viewAtScroll(view, m, pendingScroll.current)
+      : view;
+    const want = ops.scrollForView(ops.resolveView(current, m), m);
+    const settledAt = settledScrollRef.current;
+    settledScrollRef.current = null;
+    const now = { left: viewport.scrollLeft, top: viewport.scrollTop };
+    if (near(settledAt, want) || near(now, want)) return;
+    viewport.scrollTo({ left: want.left, top: want.top, behavior: "instant" });
+  }, [viewportRef, ops, view, scale, touch, pendingScroll]);
+
+  return (viewport) => {
+    if (touch) {
+      onTouchScroll(viewport);
+      return;
+    }
+    // The canvas moves by its transform alone: content that scrolls an
+    // element into view must not scroll the canvas out from under it.
+    viewport.scrollTop = 0;
+    viewport.scrollLeft = 0;
+  };
+}

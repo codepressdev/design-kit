@@ -1,0 +1,2485 @@
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type Dispatch,
+  type MutableRefObject,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
+import { createPortal } from "react-dom";
+import {
+  useCoarsePointer,
+  useNativeScrollPan,
+  usePanZoomInput,
+  usePanZoomView,
+  type PanZoomController,
+  type PanZoomOps,
+  type PanZoomPinch,
+} from "./usePanZoom.ts";
+import {
+  CANVAS_LABEL,
+  CANVAS_PAD,
+  EMPTY_CANVAS_METRICS,
+  INITIAL_CANVAS_VIEW,
+  fitView,
+  focusView,
+  PLAN_TOUCH_LIVE_BUDGET,
+  layoutPages,
+  movePage,
+  mountWindow,
+  panBy,
+  pageBaseWidth,
+  pageInView,
+  pageSizeKey,
+  pageStartSize,
+  pinchTo,
+  resolveView,
+  sameView,
+  scrollForView,
+  scrollLayout,
+  settleView,
+  framePriority,
+  gateFrames,
+  keepWindow,
+  PLAN_TOUCH_LOAD_SETTLE_MS,
+  PLAN_TOUCH_LOW_ZOOM_BUDGET,
+  shownPart,
+  touchFrameHeight,
+  touchFrames,
+  touchLowZoom,
+  viewAtScroll,
+  viewportLabel,
+  visibleContent,
+  zoomStep,
+  zoomTo,
+  type CanvasMetrics,
+  type CanvasRect,
+  type CanvasView,
+  type PageViewport,
+} from "./canvasModel.ts";
+import { isChromium } from "./engine.ts";
+import { cx, LinkIcon, PlanSkeleton } from "./parts.tsx";
+import {
+  PLAN_PAGE_TOUCH_MAX_HEIGHT,
+  PLAN_WHEEL_LATCH_MS,
+  parsePlanBridgeMessage,
+  planFrameHeight,
+  planPinchDrawn,
+} from "./planBridge.ts";
+
+/** What a page's `render` draws its frame with: the canvas sizes it and
+ *  listens to its bridge through `ref`. An `<iframe>` also takes `reveal`
+ *  into its style and `onLoad` (#11454): it is drawn once its page has said
+ *  its size or loaded, over the loading placeholder until then, never on a
+ *  timer (#19694). What else
+ *  a page draws in its place (a note, an error) uses `style` alone. */
+export interface PlanCanvasFrame {
+  ref: (frame: HTMLIFrameElement | null) => void;
+  style: CSSProperties;
+  reveal: CSSProperties;
+  onLoad: () => void;
+}
+
+/** One page on the canvas, labelled the way Figma labels a frame. */
+export interface PlanCanvasPage {
+  /** A new key starts the page's frame afresh. */
+  key: string;
+  /** The page itself, across new keys: its last size is kept under it, so
+   *  a frame that restarts keeps its place until it says its new size.
+   *  Absent, the key. */
+  id?: string;
+  title: string;
+  /** Beside the title, e.g. the page's age. */
+  meta?: string | null;
+  /** Ends the label, e.g. the page's own links (#10110). */
+  actions?: ReactNode;
+  /** Its top-left in content px at 100% zoom; absent or null, after the
+   *  previous page in a row (#10110). */
+  placement?: { x: number; y: number } | null;
+  /** The size the page was drawn for (#11392): its frame is exactly this
+   *  wide, and this tall when `height` is given; absent or null, the
+   *  canvas's width, widened once to the page's own. */
+  viewport?: PageViewport | null;
+  /** The viewport is the host's layout, not the page's own: its label omits it. */
+  hideSize?: boolean;
+  render: (frame: PlanCanvasFrame) => ReactNode;
+}
+
+/** A page's frame size, as it last drew it. */
+interface PageSize {
+  width: number;
+  height: number;
+}
+
+/** How long a page's frame loads before its box says so, with Try again
+ *  (#19694). */
+export const PLAN_STILL_LOADING_MS = 8_000;
+
+/** How long a touch screen's canvas is still before it starts a new frame
+ *  below 50% (#23116): a host's test override
+ *  (`window.__CODEPRESS_PLAN_TOUCH_LOAD_SETTLE_MS__`, a number of ms), else
+ *  `PLAN_TOUCH_LOAD_SETTLE_MS`. */
+export function planTouchLoadSettleMs(): number {
+  const override =
+    typeof window === "undefined"
+      ? undefined
+      : (window as { __CODEPRESS_PLAN_TOUCH_LOAD_SETTLE_MS__?: unknown })
+          .__CODEPRESS_PLAN_TOUCH_LOAD_SETTLE_MS__;
+  return typeof override === "number" && override >= 0
+    ? override
+    : PLAN_TOUCH_LOAD_SETTLE_MS;
+}
+
+/** The "Still loading" delay: a host's test override
+ *  (`window.__CODEPRESS_PLAN_STILL_LOADING_MS__`, a number of ms), else
+ *  `PLAN_STILL_LOADING_MS`. */
+export function planStillLoadingMs(): number {
+  const override =
+    typeof window === "undefined"
+      ? undefined
+      : (window as { __CODEPRESS_PLAN_STILL_LOADING_MS__?: unknown })
+          .__CODEPRESS_PLAN_STILL_LOADING_MS__;
+  return typeof override === "number" && override >= 0
+    ? override
+    : PLAN_STILL_LOADING_MS;
+}
+
+/** How long a finger rests on a page's label before it picks the page up
+ *  (#22281); a swipe sooner pans the canvas. */
+export const PLAN_PAGE_PRESS_MS = 250;
+
+/** The press delay: a host's test override
+ *  (`window.__CODEPRESS_PLAN_PAGE_PRESS_MS__`, a number of ms), else
+ *  `PLAN_PAGE_PRESS_MS`. */
+export function planPagePressMs(): number {
+  const override =
+    typeof window === "undefined"
+      ? undefined
+      : (window as { __CODEPRESS_PLAN_PAGE_PRESS_MS__?: unknown })
+          .__CODEPRESS_PLAN_PAGE_PRESS_MS__;
+  return typeof override === "number" && override >= 0
+    ? override
+    : PLAN_PAGE_PRESS_MS;
+}
+
+/** How far from the canvas's edge a dragged page starts panning it, and the
+ *  most it pans per frame (screen px). */
+const PAGE_DRAG_EDGE = 40;
+const PAGE_DRAG_EDGE_SPEED = 18;
+
+/** A page moved on the canvas (#22281): where it settles, and the pages
+ *  after it pinned where they are drawn (see `movePage`). */
+export interface PlanCanvasMove {
+  placement: { x: number; y: number };
+  carried: {
+    id: string;
+    placement: { x: number; y: number };
+    from: { x: number; y: number } | null;
+  }[];
+}
+
+const samePlacement = (
+  a: { x: number; y: number } | null | undefined,
+  b: { x: number; y: number } | null | undefined,
+) =>
+  a == null || b == null
+    ? (a ?? null) === (b ?? null)
+    : Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) < 0.5;
+
+/** The plan canvas's arithmetic, for the shared pan and zoom hooks. */
+const PLAN_OPS: PanZoomOps<CanvasMetrics> = {
+  resolveView,
+  zoomTo,
+  panBy,
+  fitView,
+  pinchTo,
+  settleView,
+  zoomStep,
+  scrollForView,
+  viewAtScroll,
+};
+
+/** The view that shows one page (its `id`, else its key), and whether that
+ *  page has measured itself yet, or null when it is not on the canvas: the
+ *  canvas says, as it is laid out now. `measureKey` is what its measuring
+ *  is kept under: its id and declared viewport (#11392), as its size is. */
+type PageFocuser = (
+  id: string,
+) => { view: CanvasView; measured: boolean; measureKey: string } | null;
+
+/** The canvas's zoom and pan, held above it so they outlive a tab switch,
+ *  with the size each page last drew at (#11220): a canvas mounted again
+ *  lays its pages out where they were, so its mount window is the one the
+ *  person left. A controller without them (made by hand) keeps its own.
+ *
+ *  `focusPage` shows one page whole (#11401), and `focused` names it until
+ *  the view moves any other way (a pan, a zoom, Fit), then null. A page that
+ *  has not measured itself yet (one far from the view, its frame not yet
+ *  started) is shown at the size it is laid out at, and shown again, once,
+ *  when it first measures, unless the view has moved since. `measuredPages`
+ *  are the pages that have, held with their sizes and keyed as they are: by
+ *  id, and by declared viewport too (#11392), so a page whose viewport
+ *  changed has not measured until it measures again. */
+export type PlanCanvasController = PanZoomController<CanvasMetrics> & {
+  pageSizes?: Record<string, PageSize>;
+  setPageSizes?: Dispatch<SetStateAction<Record<string, PageSize>>>;
+  measuredPages?: Record<string, true>;
+  setMeasuredPages?: Dispatch<SetStateAction<Record<string, true>>>;
+  focusPage?: (id: string) => void;
+  focused?: string | null;
+  /** The page to show again now that it has measured itself, or null. */
+  refocus?: string | null;
+  /** Shows `refocus` again, unless the view has moved since it was shown. */
+  refocusPage?: (id: string) => void;
+  focuser?: MutableRefObject<PageFocuser | null>;
+  /** #25494: the page a `?node=` link pointed at, marked on the canvas
+   *  (a ring and a Linked chip) until another page or the empty canvas is
+   *  clicked. Unlike `focused` it outlives a pan or a zoom. */
+  linked?: string | null;
+  setLinked?: (id: string | null) => void;
+};
+
+/**
+ * The canvas's view state for the session. A new `resetKey` (a new publish)
+ * keeps the zoom and goes back to the top. Never stored.
+ */
+export function usePlanCanvasView(resetKey = ""): PlanCanvasController {
+  const view = usePanZoomView(
+    PLAN_OPS,
+    INITIAL_CANVAS_VIEW,
+    EMPTY_CANVAS_METRICS,
+    resetKey,
+  );
+  const [pageSizes, setPageSizes] = useState<Record<string, PageSize>>({});
+  const [measuredPages, setMeasuredPages] = useState<Record<string, true>>({});
+  const focuser = useRef<PageFocuser | null>(null);
+  // `pending`: shown at the size it was laid out at before it measured.
+  const [focus, setFocus] = useState<{
+    id: string;
+    measureKey: string;
+    view: CanvasView;
+    pending: boolean;
+  } | null>(null);
+  const { update } = view;
+  const [linked, setLinked] = useState<string | null>(null);
+  const focusPage = useCallback(
+    (id: string) => {
+      const next = focuser.current?.(id);
+      if (!next) return;
+      update(() => next.view);
+      setFocus({
+        id,
+        measureKey: next.measureKey,
+        view: next.view,
+        pending: !next.measured,
+      });
+    },
+    [update],
+  );
+  // The second showing is decided against the view as it stands when it is
+  // applied: a touch pan not yet taken in, or a pan queued meanwhile, is the
+  // person moving on, and stands. A scroll that only echoes the view (the
+  // canvas set it) draws the same view, so it is no pan.
+  const focusRef = useRef(focus);
+  focusRef.current = focus;
+  const refocusPage = useCallback(
+    (id: string) => {
+      const shown = focusRef.current;
+      const next = focuser.current?.(id);
+      if (!next || shown?.id !== id) return;
+      update((current) =>
+        sameView(current, shown.view) ? next.view : current,
+      );
+      // Likewise the focus: another page shown meanwhile keeps its own.
+      setFocus((current) =>
+        current === shown
+          ? { id, measureKey: next.measureKey, view: next.view, pending: false }
+          : current,
+      );
+    },
+    [update],
+  );
+  const focused = focus && sameView(view.view, focus.view) ? focus.id : null;
+  // The page shown before it measured is shown again from its measured box,
+  // once (the canvas does, once it has laid that box out); a pan, a zoom,
+  // Fit or another page shown first (no longer `focused`) drops that.
+  // Measured under the key it has now, as the canvas lays it out (#11392):
+  // a viewport declared, changed or cleared while it was waiting to measure
+  // is a new key, measured when its new frame says its size.
+  const measureKey = focus
+    ? (focuser.current?.(focus.id)?.measureKey ?? focus.measureKey)
+    : null;
+  const refocus =
+    focus?.pending &&
+    focused === focus.id &&
+    measureKey !== null &&
+    measuredPages[measureKey]
+      ? focus.id
+      : null;
+  // The view leaving the one the page was shown at drops that for good: a
+  // view that later comes back never shows the page again by itself.
+  useEffect(() => {
+    if (focus?.pending && focused !== focus.id)
+      setFocus((current) =>
+        current === focus ? { ...current, pending: false } : current,
+      );
+  }, [focus, focused]);
+  return useMemo(
+    () => ({
+      ...view,
+      pageSizes,
+      setPageSizes,
+      measuredPages,
+      setMeasuredPages,
+      focusPage,
+      focused,
+      refocus,
+      refocusPage,
+      focuser,
+      linked,
+      setLinked,
+    }),
+    [
+      view,
+      pageSizes,
+      measuredPages,
+      focusPage,
+      refocusPage,
+      focused,
+      refocus,
+      linked,
+    ],
+  );
+}
+
+/**
+ * The canvas's transform nudge and its settling (see PlanCanvas): once the
+ * view (`viewKey`) has been still for 150 ms, or on `request` (a page's
+ * first size), the scale is drawn a hair off (`nudge`) for two frames, then
+ * the view is `settled`. Requests are counted, not flagged (#11454): one
+ * that lands in the same render as the previous nudge's end would leave a
+ * flag unchanged, its frames never scheduled again, and the canvas stuck
+ * mid-nudge, never settled.
+ *
+ * While `frozen` (a pinch is drawing the transform itself, #11912) the scale
+ * is never drawn off and the view is not settled; the nudge runs once after.
+ */
+export function useTransformNudge(
+  viewKey: string,
+  frozen = false,
+): {
+  nudge: boolean;
+  settled: boolean;
+  request: () => void;
+} {
+  const [asked, setAsked] = useState(0);
+  const [done, setDone] = useState(0);
+  const [settled, setSettled] = useState(false);
+  const request = useCallback(() => {
+    setSettled(false);
+    setAsked((count) => count + 1);
+  }, []);
+  useEffect(() => {
+    setSettled(false);
+    if (frozen) return;
+    const timer = setTimeout(() => setAsked((count) => count + 1), 150);
+    return () => clearTimeout(timer);
+  }, [viewKey, frozen]);
+  useEffect(() => {
+    // A request made while frozen waits here, and runs when that ends.
+    if (asked === 0 || frozen) return;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        setDone(asked);
+        setSettled(true);
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [asked, frozen]);
+  // Settled only once the last request's nudge has run, never between.
+  return {
+    nudge: !frozen && asked !== done,
+    settled: !frozen && settled && asked === done,
+    request,
+  };
+}
+
+/** Whether `element` is inside a hidden view (#11454), where Space is not
+ *  the canvas's: one kept mounted behind another (the Plans view behind the
+ *  thread, the Overview behind Technical), or hidden by a class (Home over
+ *  the thread), where the engine can say. */
+function inHiddenView(element: Element): boolean {
+  if (element.closest("[hidden]") !== null) return true;
+  return (
+    typeof element.checkVisibility === "function" && !element.checkVisibility()
+  );
+}
+
+/**
+ * What the canvas has seen of one frame's wheels (#14205): whether the
+ * frame's bridge has forwarded one, and the wheels it took from the frame
+ * itself that the bridge may yet forward.
+ */
+interface FrameWheels {
+  forwarded: boolean;
+  taken: { deltaX: number; deltaY: number; zoom: boolean; at: number }[];
+}
+
+const frameWheels = new WeakMap<HTMLIFrameElement, FrameWheels>();
+
+const wheelsOf = (frame: HTMLIFrameElement): FrameWheels => {
+  let wheels = frameWheels.get(frame);
+  if (!wheels) {
+    wheels = { forwarded: false, taken: [] };
+    frameWheels.set(frame, wheels);
+  }
+  return wheels;
+};
+
+/** The most wheels held back, for a bridge to say again, per frame. */
+const MAX_TAKEN_WHEELS = 8;
+/**
+ * How long a wheel the canvas took from a frame can wait for its bridge's
+ * message (ms): the two arrive within a task or two of each other. A taken
+ * wheel older than this was never a bridge's, so it cannot swallow a later
+ * wheel that happens to have the same delta.
+ */
+const FRAME_WHEEL_ECHO_MS = 1_000;
+
+/**
+ * A wheel over a page's frame that is not the canvas's. WebKit also hands a
+ * wheel the page did not use to this document, at the frame. A frame whose
+ * bridge has forwarded a wheel owns its wheels: the bridge forwards each, so
+ * this one would be a second. A frame whose bridge has not (the page defeats
+ * it, a nested frame it cannot reach, a page that has no bridge) forwards
+ * nothing, so the canvas takes what is handed up. The first wheel from a
+ * frame can arrive here before its bridge's message does, so the canvas
+ * remembers what it took and drops the message that says the same.
+ */
+function frameOwnsWheel(event: WheelEvent, zoom: boolean): boolean {
+  if (!(event.target instanceof HTMLIFrameElement)) return false;
+  const wheels = wheelsOf(event.target);
+  if (wheels.forwarded) return true;
+  wheels.taken.push({
+    deltaX: event.deltaX,
+    deltaY: event.deltaY,
+    zoom,
+    at: performance.now(),
+  });
+  if (wheels.taken.length > MAX_TAKEN_WHEELS) wheels.taken.shift();
+  return false;
+}
+
+/**
+ * Whether a wheel its bridge forwarded is still to be applied: false when it
+ * is one the canvas already took from the frame (see `frameOwnsWheel`). Either
+ * way the frame's bridge is known to forward from now on.
+ */
+function acceptForwardedWheel(
+  frame: HTMLIFrameElement,
+  wheel: { deltaX: number; deltaY: number; zoom: boolean },
+): boolean {
+  const wheels = wheelsOf(frame);
+  wheels.forwarded = true;
+  // Each message accounts for one wheel taken: a burst taken before the first
+  // message is paid off one message at a time, and the rest wait.
+  const now = performance.now();
+  wheels.taken = wheels.taken.filter(
+    (seen) => now - seen.at < FRAME_WHEEL_ECHO_MS,
+  );
+  const match = wheels.taken.findIndex(
+    (seen) =>
+      seen.zoom === wheel.zoom &&
+      Math.abs(seen.deltaX - wheel.deltaX) < 1 &&
+      Math.abs(seen.deltaY - wheel.deltaY) < 1,
+  );
+  if (match === -1) return true;
+  wheels.taken.splice(match, 1);
+  return false;
+}
+
+/**
+ * The plan's pages on a pannable, zoomable canvas (#10088) on a dotted
+ * ground: each at its placement, or after the previous one in a row
+ * (#10110). Each page's frame is as tall as its page, which says so
+ * through the bridge (`planBridge.ts`); a page that never does keeps its
+ * frame the canvas's height and scrolls inside it, as before.
+ *
+ * Wheel and two-finger scroll pan, over a page too (its bridge forwards
+ * them); ⌘/Ctrl + wheel and pinch zoom around the pointer. Dragging the
+ * empty canvas pans it, and so does Space + drag anywhere. A double-click on
+ * the empty canvas toggles Fit and 100%. Clicks and keys inside a page are
+ * the page's own.
+ *
+ * On a touch screen (a coarse pointer) the canvas scrolls natively instead
+ * (#10356): a swipe anywhere, over a page too, pans it with the OS's
+ * momentum, and it scrolls sideways only when the zoomed pages are wider
+ * than it. Zoom and Fit keep their place by setting the scroll. There a
+ * page's frame is at most `touchMaxHeight` tall, and a taller page scrolls
+ * inside it (#11220). Two fingers pinch (#11912), on the canvas or on one
+ * page (its bridge forwards them): see `usePanZoomInput`. While they are
+ * down the canvas's state holds still, so the pages' fill height, the mount
+ * window and the transform nudge do too.
+ *
+ * Only the pages within one viewport of the view keep their frames mounted
+ * (#11220); the others draw a placeholder at their last size, so the
+ * layout and the scroll never move, and start their frames again when they
+ * come back near the view. On a touch screen those frames also share a
+ * memory budget, `touchLiveBudget` device px of frame (#22966; see
+ * `liveFrames`): the page in view first, then the nearest, and a page that
+ * was live stays so within one more viewport while the budget allows.
+ * Below 50% the budget is `touchLowZoomBudget`, and each page's frame is
+ * clipped to a share of it (#23116, #25260, `touchFrameHeight`), so the
+ * page in view and its neighbour, or a tapped page, are live together; a
+ * taller page scrolls inside. A page near the view that is not live draws a
+ * placeholder titled "Tap to load": a tap on it (or Enter or Space) loads it
+ * live in place at the same zoom, first in the budget (`liveFrames`'s
+ * `pinned`), and the farthest others unload until the total fits. Below 50%
+ * new frames start one at a time, once the canvas has been still for
+ * `touchLoadSettleMs` (`gateFrames`; a tapped page does not wait for that);
+ * a page waiting its turn shows its title and "Loading…".
+ *
+ * A canvas kept mounted in a hidden view (#11454) measures 0×0; it keeps
+ * its last size then, so its pages are not laid out again at the least
+ * width and the view is unchanged when it shows again. Hidden, it takes no
+ * Space.
+ *
+ * With `onMovePage` (Edit mode on a host that records moves, #22281), each
+ * page's label is a drag handle (⠿): dragging it moves the page, zoom
+ * accounted for, over a dashed outline of where it was, and a pointer near
+ * the canvas's edge pans it. On a touch screen a finger rests on the label
+ * for `planPagePressMs()` first; a swipe sooner pans. The drop settles at the
+ * nearest free spot at or below it (`movePage`) and shows there at once; the
+ * host records it, and a move it could not record goes back.
+ */
+export function PlanCanvas({
+  pages,
+  view: heldView,
+  fallbackMs = 2_000,
+  stillLoadingMs,
+  touchMaxHeight = PLAN_PAGE_TOUCH_MAX_HEIGHT,
+  touchLiveBudget = PLAN_TOUCH_LIVE_BUDGET,
+  touchLowZoomBudget = PLAN_TOUCH_LOW_ZOOM_BUDGET,
+  touchLoadSettleMs,
+  wheelLatchMs = PLAN_WHEEL_LATCH_MS,
+  coarsePointer,
+  onPageInView,
+  onMovePage,
+  linkedPageId,
+  onPressPage,
+}: {
+  pages: PlanCanvasPage[];
+  /** Held above, so the zoom outlives this canvas; its own otherwise. */
+  view?: PlanCanvasController;
+  /** How long a page has to report its size before it scrolls inside. */
+  fallbackMs?: number;
+  /** How long a frame loads before its box says "Still loading this page…"
+   *  with Try again (#19694); absent, `planStillLoadingMs()`. */
+  stillLoadingMs?: number;
+  /** The tallest a page's frame grows on a touch screen. */
+  touchMaxHeight?: number;
+  /** How much page frame, in device px, a touch screen keeps live at once
+   *  (#22966): `PLAN_TOUCH_LIVE_BUDGET`. */
+  touchLiveBudget?: number;
+  /** The same below 50% (#23116): `PLAN_TOUCH_LOW_ZOOM_BUDGET`. */
+  touchLowZoomBudget?: number;
+  /** Below 50% on a touch screen, how long the canvas is still before it
+   *  starts a new frame (#23116); absent, `planTouchLoadSettleMs()`. */
+  touchLoadSettleMs?: number;
+  /** How long after a wheel pans the canvas its pages' frames take no wheel
+   *  (#15779): the bridge's gesture latch, `PLAN_WHEEL_LATCH_MS`. */
+  wheelLatchMs?: number;
+  /** Draw as on a touch screen (true) or not (false) whatever the pointer
+   *  says; absent, the `(pointer: coarse)` media query. For a story, whose
+   *  capture has no touch. */
+  coarsePointer?: boolean;
+  /** The page with the most of it in view (its `id`, else its key), or null
+   *  when none is, whenever that changes once the canvas is laid out. */
+  onPageInView?: (id: string | null) => void;
+  /** #22281: records a page's move (its `id`, else its key); resolves true
+   *  once recorded, false to put it back. Absent, no page is dragged. */
+  onMovePage?: (id: string, move: PlanCanvasMove) => Promise<boolean>;
+  /** #25494: the page to mark as linked (a ring and a Linked chip); absent,
+   *  the controller's `linked`. */
+  linkedPageId?: string | null;
+  /** #25494: a page was clicked or tapped (its `id`, else its key): its
+   *  frame, inside it too, or its label; null for the empty canvas. A pan,
+   *  a scroll or a pinch is none. Any other page than the linked one clears
+   *  the controller's mark first. */
+  onPressPage?: (id: string | null) => void;
+}) {
+  const ownView = usePlanCanvasView();
+  const controller = heldView ?? ownView;
+  const { metrics, setMetrics, update } = controller;
+  const linked =
+    linkedPageId !== undefined ? linkedPageId : (controller.linked ?? null);
+  // #25494: a click on another page, or on the empty canvas, ends the mark;
+  // it never moves to the page clicked.
+  const linkedRef = useRef(linked);
+  linkedRef.current = linked;
+  const setLinkedRef = useRef(controller.setLinked);
+  setLinkedRef.current = controller.setLinked;
+  const onPressPageRef = useRef(onPressPage);
+  onPressPageRef.current = onPressPage;
+  const pressPage = useCallback((id: string | null) => {
+    if (linkedRef.current !== null && id !== linkedRef.current)
+      setLinkedRef.current?.(null);
+    onPressPageRef.current?.(id);
+  }, []);
+  // A page framed with no bridge says nothing of its clicks; the window
+  // losing focus to its frame does (#25494). A bridged frame says both, and
+  // a second press on the same page changes nothing.
+  const pagesRef = useRef(pages);
+  pagesRef.current = pages;
+  useEffect(() => {
+    let timer: number | null = null;
+    const onBlur = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        const active = document.activeElement;
+        if (!(active instanceof HTMLIFrameElement)) return;
+        const viewport = viewportRef.current;
+        if (!viewport?.contains(active)) return;
+        const holder = active.closest<HTMLElement>(
+          "[data-page-key], [data-frame-key]",
+        );
+        const key = holder?.dataset.pageKey ?? holder?.dataset.frameKey;
+        const page = pagesRef.current.find((each) => each.key === key);
+        if (page) pressPage(page.id ?? page.key);
+      }, 0);
+    };
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [pressPage]);
+  // Where the last press on the canvas went down: a click that ends far from
+  // it was a drag (a pan), not a click on the empty canvas.
+  const pressStart = useRef<{ x: number; y: number } | null>(null);
+  const ownPendingScroll = useRef<{ left: number; top: number } | null>(null);
+  const pendingScroll = controller.pendingScroll ?? ownPendingScroll;
+  const drawn = resolveView(controller.view, metrics);
+  const coarse = useCoarsePointer();
+  const touch = coarsePointer ?? coarse;
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const insetRef = useRef<HTMLDivElement>(null);
+  // #23116: on a touch screen the pages' frames are drawn in a layer of their
+  // own beside the content, drawn at the same place and scale (`FrameLayer`).
+  const frameLayerRef = useRef<HTMLDivElement | null>(null);
+  const [frameLayer, setFrameLayer] = useState<HTMLDivElement | null>(null);
+  const frameLayerCallback = useCallback((layer: HTMLDivElement | null) => {
+    frameLayerRef.current = layer;
+    setFrameLayer(layer);
+  }, []);
+
+  // Measured before paint, so the first frame is drawn at the right width.
+  // Until then no page mounts its frame: none is yet known to be near.
+  const [measured, setMeasured] = useState(false);
+  // In a hidden view (#11454): measured 0×0, so no page falls back (to the
+  // canvas's height) until it shows and can say its size.
+  const [viewHidden, setViewHidden] = useState(false);
+  const measureRef = useRef<() => void>(() => {});
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    const content = contentRef.current;
+    if (!viewport || !content) return;
+    setMeasured(true);
+    const measure = () => {
+      // Hidden (#11454): not a size to lay the pages out at.
+      if (viewport.clientWidth === 0 && viewport.clientHeight === 0) {
+        setViewHidden(true);
+        return;
+      }
+      setViewHidden(false);
+      setMetrics({
+        viewWidth: viewport.clientWidth,
+        viewHeight: viewport.clientHeight,
+        contentWidth: content.offsetWidth,
+        contentHeight: content.offsetHeight,
+        insetBottom: insetRef.current?.offsetHeight ?? 0,
+      });
+    };
+    measureRef.current = measure;
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    observer.observe(content);
+    if (insetRef.current) observer.observe(insetRef.current);
+    return () => observer.disconnect();
+  }, [setMetrics]);
+
+  // Wheel, pinch, drag, Space + drag and double-click, over the canvas
+  // itself; over a page, its bridge sends the wheel and the pinch (`wheel`,
+  // `gesture`). While Space is held, a sheet over the pages takes the pointer
+  // from them.
+  // While a wheel is panning the canvas (#15779), its pages' frames take no
+  // wheel (`data-wheeling` on the viewport), for as long as the bridge's
+  // gesture latch: a scroll area sliding under the pointer must not start
+  // scrolling in the middle of the gesture. The wheel then lands on the
+  // canvas, which pans it, and a pinch there zooms as it does anywhere.
+  const wheelingTimer = useRef<number | null>(null);
+  const markWheeling = useCallback(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    viewport.setAttribute("data-wheeling", "true");
+    if (wheelingTimer.current !== null)
+      window.clearTimeout(wheelingTimer.current);
+    wheelingTimer.current = window.setTimeout(() => {
+      wheelingTimer.current = null;
+      viewportRef.current?.removeAttribute("data-wheeling");
+    }, wheelLatchMs);
+  }, [wheelLatchMs]);
+  useEffect(
+    () => () => {
+      if (wheelingTimer.current !== null)
+        window.clearTimeout(wheelingTimer.current);
+    },
+    [],
+  );
+  const sizerRef = useRef<HTMLDivElement>(null);
+  // What the sizer's ground was last rendered with: a pinch draws it by hand
+  // and puts this back when it ends.
+  const groundRef = useRef({ size: "", position: "" });
+  const {
+    wheel,
+    gesture,
+    pinch,
+    pinching,
+    viewportPoint,
+    spaceHeld,
+    dragging,
+    onPointerDown,
+    onPointerMove,
+    endDrag,
+    onDoubleClick,
+  } = usePanZoomInput({
+    viewportRef,
+    ops: PLAN_OPS,
+    update,
+    scale: drawn.scale,
+    touch,
+    ownsWheel: (event, zoom) => {
+      const owned = frameOwnsWheel(event, zoom);
+      if (!owned && !zoom && !touch) markWheeling();
+      return owned;
+    },
+    // Hidden behind another view, Space is the page's in front.
+    spaceActive: () =>
+      viewportRef.current !== null && !inHiddenView(viewportRef.current),
+    contentRef,
+    metrics,
+    // The frames' layer and the dotted ground follow the pages through a
+    // pinch.
+    onPinchDraw: (view, scroll) => {
+      const layer = frameLayerRef.current;
+      if (layer && view)
+        layer.style.transform = contentRef.current?.style.transform ?? "";
+      const sizer = sizerRef.current;
+      if (!sizer) return;
+      const size = view ? Math.max(8, 16 * view.scale) : 0;
+      sizer.style.backgroundSize = view
+        ? `${size}px ${size}px`
+        : groundRef.current.size;
+      sizer.style.backgroundPosition = view
+        ? `${view.x + scroll.left}px ${view.y + scroll.top}px`
+        : groundRef.current.position;
+    },
+  });
+
+  // A wheel a page's bridge forwarded for the canvas.
+  const panWheel = useCallback(
+    (input: Parameters<typeof wheel>[0]) => {
+      if (!input.zoom && !touch) markWheeling();
+      wheel(input);
+    },
+    [wheel, markWheeling, touch],
+  );
+
+  const baseWidth = pageBaseWidth(metrics);
+  // A page that has not said its size fills the canvas's height.
+  const fillHeight = Math.max(
+    240,
+    (metrics.viewHeight - 2 * CANVAS_PAD - CANVAS_LABEL) / drawn.scale,
+  );
+  // Each page says the size it draws at; until it has, it is laid out at the
+  // size it starts at. The sizes are held with the view when it is held, so
+  // they outlive this canvas too.
+  const [ownSizes, setOwnSizes] = useState<Record<string, PageSize>>({});
+  const sizes = controller.pageSizes ?? ownSizes;
+  const setSizes = controller.setPageSizes ?? setOwnSizes;
+  // #11401: the pages that have measured themselves (reported their size,
+  // or given up on it), held with the sizes when they are.
+  const [ownMeasured, setOwnMeasured] = useState<Record<string, true>>({});
+  const measuredPages = controller.measuredPages ?? ownMeasured;
+  const setMeasuredPages = controller.setMeasuredPages ?? setOwnMeasured;
+  const onMeasured = useCallback(
+    (id: string) =>
+      setMeasuredPages((current) =>
+        current[id] ? current : { ...current, [id]: true },
+      ),
+    [setMeasuredPages],
+  );
+  const onSize = useCallback(
+    (key: string, size: PageSize) => {
+      setSizes((current) =>
+        current[key]?.width === size.width &&
+        current[key]?.height === size.height
+          ? current
+          : { ...current, [key]: size },
+      );
+    },
+    [setSizes],
+  );
+  const sizeOf = (page: PlanCanvasPage) =>
+    sizes[pageSizeKey(page.id ?? page.key, page.viewport)] ?? startSize(page);
+  const startSize = (page: PlanCanvasPage) =>
+    pageStartSize(page.viewport, baseWidth, fillHeight);
+  // #22281: a page moved here is drawn where it was dropped while the host
+  // records it, until the host's own placement for it changes (it took the
+  // move, or something else placed it) or it says the move failed.
+  const [moves, setMoves] = useState<
+    Record<
+      string,
+      {
+        placement: { x: number; y: number };
+        base: { x: number; y: number } | null;
+      }
+    >
+  >({});
+  const placementOf = (page: PlanCanvasPage) => {
+    const move = moves[page.id ?? page.key];
+    return move && samePlacement(move.base, page.placement)
+      ? move.placement
+      : page.placement;
+  };
+  const layoutInput = pages.map((page) => ({
+    ...sizeOf(page),
+    placement: placementOf(page),
+  }));
+  const layout = layoutPages(layoutInput);
+  // A move the host has since placed otherwise is dropped (drawn from the
+  // host's placement already, above).
+  const liveMoves = Object.fromEntries(
+    Object.entries(moves).filter(([id, move]) => {
+      const page = pages.find((each) => (each.id ?? each.key) === id);
+      return page !== undefined && samePlacement(move.base, page.placement);
+    }),
+  );
+  if (Object.keys(liveMoves).length !== Object.keys(moves).length)
+    setMoves(liveMoves);
+  // The content's size is the layout's: measured as soon as it changes,
+  // before paint, not when the observer next reports. A view set just after
+  // (a page shown again once it measures, #11401) then scrolls within the
+  // content's real extents on a touch screen.
+  useLayoutEffect(() => {
+    measureRef.current();
+  }, [layout.width, layout.height]);
+  const dots = Math.max(8, 16 * drawn.scale);
+
+  // A touch screen's canvas (#10356): the pan is the viewport's scroll. A
+  // view change from anywhere else (a zoom, Fit, a new publish) sets it;
+  // pages changing size do not, so a page that reports its size mid-fling
+  // never stops it.
+  const extents = scrollLayout(metrics, drawn.scale);
+
+  // #11220: the pages near the view keep their frames. On a touch screen
+  // the view takes in a scroll only once it is still, so until then the
+  // window and the page in view follow the scroll itself, re-drawn only when
+  // a page enters or leaves the window or the view. A scroll taken under an
+  // earlier view is the view's now.
+  const boxes = pages.map((page, index) => ({
+    ...(layout.positions[index] ?? { x: 0, y: 0 }),
+    ...sizeOf(page),
+  }));
+  const drawnKey = `${drawn.x}:${drawn.y}:${drawn.scale}`;
+  const visibleAt = (scroll: { left: number; top: number } | null) =>
+    visibleContent(
+      touch && scroll
+        ? { x: extents.left - scroll.left, y: extents.top - scroll.top }
+        : drawn,
+      drawn.scale,
+      metrics,
+    );
+  const [touchScroll, setTouchScroll] = useState<{
+    at: { left: number; top: number };
+    view: string;
+  } | null>(null);
+  const liveScroll =
+    touchScroll && touchScroll.view === drawnKey ? touchScroll.at : null;
+  const visible = visibleAt(liveScroll);
+  // A canvas with no size (not laid out) cannot tell; every page mounts.
+  const laidOut = metrics.viewWidth > 0 && metrics.viewHeight > 0;
+  // #23116: below 50% a touch screen spends the low-zoom budget, and each
+  // page's frame is clipped to a share of it (#25260, `touchFrameHeight`,
+  // a function of its width alone, so the layout never follows the live set).
+  const lowZoom = touch && touchLowZoom(drawn.scale);
+  const pixelRatio =
+    typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
+  const budget = lowZoom ? touchLowZoomBudget : touchLiveBudget;
+  const frameHeightFor = (width: number) =>
+    touchFrameHeight(width, {
+      budget,
+      maxHeight: touchMaxHeight,
+      pixelRatio,
+      lowZoom,
+    });
+  // The most fingers down on the canvas at once since the last time none
+  // was: a tap is a one-finger gesture, so a placeholder's tap made while
+  // another finger is (or was) down anywhere on the canvas loads nothing.
+  const fingersRef = useRef({ down: new Set<number>(), most: 0 });
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || !touch) return;
+    const fingers = fingersRef.current;
+    const onDown = (event: PointerEvent) => {
+      // The first finger of a gesture: whatever an end never cleared goes.
+      if (event.isPrimary) {
+        fingers.down.clear();
+        fingers.most = 0;
+      }
+      fingers.down.add(event.pointerId);
+      fingers.most = Math.max(fingers.most, fingers.down.size);
+    };
+    // On the window, after the page's own handlers: a pointer's end is
+    // heard there even when the element it lifted from was replaced.
+    const onUp = (event: PointerEvent) => {
+      fingers.down.delete(event.pointerId);
+      if (fingers.down.size === 0) fingers.most = 0;
+    };
+    viewport.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      viewport.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      fingers.down.clear();
+      fingers.most = 0;
+    };
+  }, [viewportRef, touch]);
+  // #23116: the page the person tapped "Tap to load" on (its id, else its
+  // key): first in the budget, until it drifts out of the keep area or
+  // another page is tapped.
+  const [pinnedId, setPinnedId] = useState<string | null>(null);
+  const loadPage = useCallback((id: string) => {
+    if (fingersRef.current.most > 1) return;
+    setPinnedId(id);
+  }, []);
+  const pinned =
+    pinnedId === null
+      ? -1
+      : pages.findIndex((page) => (page.id ?? page.key) === pinnedId);
+  if (
+    pinnedId !== null &&
+    laidOut &&
+    (pinned < 0 || !keepWindow([boxes[pinned]!], visible)[0])
+  )
+    setPinnedId(null);
+  // #22966: on a touch screen the window's frames share a memory budget,
+  // and a page live before stays so a little longer (`liveFrames`), so the
+  // live set depends on the last one, held here.
+  const [touchLive, setTouchLive] = useState<boolean[]>([]);
+  const framesAt = (rect: ReturnType<typeof visibleContent>) =>
+    touch
+      ? touchFrames(boxes, rect, {
+          budget,
+          maxHeight: touchMaxHeight,
+          pixelRatio,
+          previous: touchLive,
+          pinned,
+          lowZoom,
+        })
+      : { live: mountWindow(boxes, rect), tapToLoad: boxes.map(() => false) };
+  const frames = laidOut
+    ? framesAt(visible)
+    : { live: boxes.map(() => measured), tapToLoad: boxes.map(() => false) };
+  // #23116: below 50% the wanted frames start one at a time, once the canvas
+  // has been still (`gateFrames`). A page counts as loading from the moment
+  // it mounts until its frame has drawn (or said it is slow, or drew no
+  // frame), as each page reports (`onFrameDone`).
+  const [doneFrames, setDoneFrames] = useState<Record<string, true>>({});
+  const onFrameDone = useCallback(
+    (id: string, done: boolean) =>
+      setDoneFrames((current) => {
+        if (done === (current[id] === true)) return current;
+        const next = { ...current };
+        if (done) next[id] = true;
+        else delete next[id];
+        return next;
+      }),
+    [],
+  );
+  const settleMs = touchLoadSettleMs ?? planTouchLoadSettleMs();
+  const [still, setStill] = useState(true);
+  const stillRef = useRef(true);
+  const stillTimer = useRef<number | null>(null);
+  const markMoving = useCallback(() => {
+    if (stillTimer.current !== null) window.clearTimeout(stillTimer.current);
+    if (stillRef.current) {
+      stillRef.current = false;
+      setStill(false);
+    }
+    stillTimer.current = window.setTimeout(() => {
+      stillTimer.current = null;
+      stillRef.current = true;
+      setStill(true);
+    }, settleMs);
+  }, [settleMs]);
+  useEffect(
+    () => () => {
+      if (stillTimer.current !== null) window.clearTimeout(stillTimer.current);
+    },
+    [],
+  );
+  // A new zoom moves the canvas as a scroll does.
+  const lastScale = useRef(drawn.scale);
+  useEffect(() => {
+    if (lastScale.current === drawn.scale) return;
+    lastScale.current = drawn.scale;
+    if (touch) markMoving();
+  }, [drawn.scale, touch, markMoving]);
+  const near =
+    touch && laidOut && lowZoom
+      ? gateFrames(
+          frames.live,
+          framePriority(boxes, visible, {
+            previous: touchLive,
+            pinned,
+            lowZoom,
+          }),
+          touchLive,
+          {
+            loading: pages.some(
+              (page, index) =>
+                touchLive[index] === true && !doneFrames[page.id ?? page.key],
+            ),
+            settled: still,
+            pinned,
+          },
+        )
+      : frames.live;
+  // Wanted, but waiting its turn to start: "Loading…".
+  const waiting = frames.live.map((on, index) => on && !near[index]);
+  if (
+    touch &&
+    laidOut &&
+    (near.length !== touchLive.length ||
+      near.some((on, index) => on !== touchLive[index]))
+  )
+    setTouchLive(near);
+  const inViewIndex = laidOut ? pageInView(boxes, visible) : -1;
+  // What a scroll position decides: the window (its live frames and its
+  // "Tap to load" placeholders), and the page in view.
+  const bits = (list: boolean[]) => list.map((on) => (on ? 1 : 0)).join("");
+  const windowKey = (rect: ReturnType<typeof visibleContent>) => {
+    const at = framesAt(rect);
+    return `${bits(at.live)}|${bits(at.tapToLoad)}|${pageInView(boxes, rect)}`;
+  };
+  const currentKey = laidOut ? windowKey(visible) : "";
+  const windowAt = useRef<(scroll: { left: number; top: number }) => string>(
+    () => "",
+  );
+  windowAt.current = (scroll) => windowKey(visibleAt(scroll));
+  // The page in view, or null once the canvas is laid out and none is (the
+  // view rests between pages): no page's new content then moves the view.
+  const inViewPage = pages[inViewIndex];
+  const inView = inViewPage ? (inViewPage.id ?? inViewPage.key) : null;
+  const onPageInViewRef = useRef(onPageInView);
+  onPageInViewRef.current = onPageInView;
+  useEffect(() => {
+    if (laidOut) onPageInViewRef.current?.(inView);
+  }, [laidOut, inView]);
+
+  // #11401: the view that shows a page, as the canvas is laid out now. A
+  // held controller asks for it; one made by hand is focused here.
+  const ownFocuser = useRef<PageFocuser | null>(null);
+  const focuser = controller.focuser ?? ownFocuser;
+  focuser.current = (id) => {
+    const index = pages.findIndex((page) => (page.id ?? page.key) === id);
+    const box = boxes[index];
+    const measureKey = pageSizeKey(id, pages[index]?.viewport);
+    return laidOut && box
+      ? {
+          // The content as laid out now: a page that has just said its
+          // size has grown it before the canvas measures it again.
+          view: focusView(
+            box,
+            {
+              ...metrics,
+              contentWidth: layout.width,
+              contentHeight: layout.height,
+            },
+            touch,
+          ),
+          measured: measuredPages[measureKey] === true,
+          measureKey,
+        }
+      : null;
+  };
+  const heldFocusPage = controller.focusPage;
+  // After this render has laid out the page's measured box (#11401).
+  const refocus = controller.refocus ?? null;
+  const refocusPage = controller.refocusPage;
+  useEffect(() => {
+    if (refocus !== null) refocusPage?.(refocus);
+  }, [refocus, refocusPage]);
+  // A page's `#cp-page:` link: only ever one of this canvas's own pages.
+  const onFocusPage = useCallback(
+    (id: string) => {
+      if (heldFocusPage) return heldFocusPage(id);
+      const next = ownFocuser.current?.(id);
+      if (next) update(() => next.view);
+    },
+    [heldFocusPage, update],
+  );
+
+  const nativeScroll = useNativeScrollPan({
+    viewportRef,
+    ops: PLAN_OPS,
+    update,
+    view: controller.view,
+    scale: drawn.scale,
+    metrics,
+    touch,
+    pendingScroll,
+  });
+
+  // #22281: a page dragged by its label. `pageDrag` is what is drawn: the
+  // page's place before (content px) and where it is now; `dragRef` is the
+  // gesture. A touch press waits `planPagePressMs()` before it picks the page
+  // up; moving sooner pans the canvas instead.
+  // A move can move the content's origin (below).
+  const followOrigin = useRef(false);
+  const originRef = useRef(layout.origin);
+  const [pageDrag, setPageDrag] = useState<{
+    index: number;
+    from: { x: number; y: number };
+    at: { x: number; y: number };
+  } | null>(null);
+  const dragRef = useRef<{
+    index: number;
+    id: string;
+    pointerId: number;
+    mode: "press" | "drag" | "pan";
+    grab: { x: number; y: number };
+    from: { x: number; y: number };
+    at: { x: number; y: number };
+    client: { x: number; y: number };
+    timer: number | null;
+    frame: number | null;
+    detach: () => void;
+  } | null>(null);
+  const moveRef = useRef(onMovePage);
+  moveRef.current = onMovePage;
+  const latest = useRef({ layout, layoutInput, pages, scale: drawn.scale });
+  latest.current = { layout, layoutInput, pages, scale: drawn.scale };
+  // The content's own px under a point on screen, as it is drawn now.
+  const contentPoint = useCallback((clientX: number, clientY: number) => {
+    const rect = contentRef.current?.getBoundingClientRect();
+    const scale = latest.current.scale || 1;
+    return rect
+      ? { x: (clientX - rect.left) / scale, y: (clientY - rect.top) / scale }
+      : { x: 0, y: 0 };
+  }, []);
+  const follow = useCallback(() => {
+    const drag = dragRef.current;
+    if (!drag || drag.mode !== "drag") return;
+    const point = contentPoint(drag.client.x, drag.client.y);
+    drag.at = { x: point.x - drag.grab.x, y: point.y - drag.grab.y };
+    setPageDrag({ index: drag.index, from: drag.from, at: drag.at });
+  }, [contentPoint]);
+  // Near the canvas's edge, the canvas pans under the page each frame.
+  const edgePan = useCallback(() => {
+    const drag = dragRef.current;
+    const viewport = viewportRef.current;
+    if (!drag || drag.mode !== "drag" || !viewport) return;
+    const rect = viewport.getBoundingClientRect();
+    // A canvas with no size (hidden, not laid out) has no edge to pan at.
+    if (rect.width === 0 || rect.height === 0) {
+      drag.frame = requestAnimationFrame(edgePan);
+      return;
+    }
+    const push = (low: number, high: number, at: number) => {
+      if (at < low + PAGE_DRAG_EDGE)
+        return -Math.ceil(
+          (Math.min(PAGE_DRAG_EDGE, low + PAGE_DRAG_EDGE - at) /
+            PAGE_DRAG_EDGE) *
+            PAGE_DRAG_EDGE_SPEED,
+        );
+      if (at > high - PAGE_DRAG_EDGE)
+        return Math.ceil(
+          (Math.min(PAGE_DRAG_EDGE, at - (high - PAGE_DRAG_EDGE)) /
+            PAGE_DRAG_EDGE) *
+            PAGE_DRAG_EDGE_SPEED,
+        );
+      return 0;
+    };
+    const sx = push(rect.left, rect.right, drag.client.x);
+    const sy = push(rect.top, rect.bottom, drag.client.y);
+    if (sx !== 0 || sy !== 0) {
+      if (touch) viewport.scrollBy(sx, sy);
+      else update((current, m) => panBy(current, m, -sx, -sy));
+      follow();
+    }
+    drag.frame = requestAnimationFrame(edgePan);
+  }, [touch, update, follow]);
+  const pickUp = useCallback(() => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    drag.mode = "drag";
+    setPageDrag({ index: drag.index, from: drag.from, at: drag.at });
+    drag.frame = requestAnimationFrame(edgePan);
+  }, [edgePan]);
+  const endPageDrag = useCallback((commit: boolean) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    drag.detach();
+    if (drag.timer !== null) window.clearTimeout(drag.timer);
+    if (drag.frame !== null) cancelAnimationFrame(drag.frame);
+    setPageDrag(null);
+    const record = moveRef.current;
+    if (!commit || drag.mode !== "drag" || !record) return;
+    const { layout: laid, layoutInput: input, pages: list } = latest.current;
+    const page = list[drag.index];
+    const was = laid.positions[drag.index];
+    if (!page || !was) return;
+    // Null: no free spot within the canvas's range; the page goes back.
+    const move = movePage(input, laid, drag.index, drag.at);
+    if (
+      !move ||
+      samePlacement(move.placement, {
+        x: was.x + laid.origin.x,
+        y: was.y + laid.origin.y,
+      })
+    )
+      return;
+    const idOf = (each: PlanCanvasPage) => each.id ?? each.key;
+    const shown: Record<
+      string,
+      {
+        placement: { x: number; y: number };
+        base: { x: number; y: number } | null;
+      }
+    > = {
+      [drag.id]: { placement: move.placement, base: page.placement ?? null },
+    };
+    for (const carried of move.carried) {
+      const each = list[carried.index];
+      if (each)
+        shown[idOf(each)] = {
+          placement: carried.placement,
+          base: each.placement ?? null,
+        };
+    }
+    followOrigin.current = true;
+    setMoves((current) => ({ ...current, ...shown }));
+    const putBack = () => {
+      followOrigin.current = true;
+      setMoves((current) =>
+        Object.fromEntries(
+          Object.entries(current).filter(
+            ([id, entry]) =>
+              !shown[id] ||
+              !samePlacement(entry.placement, shown[id].placement),
+          ),
+        ),
+      );
+    };
+    record(drag.id, {
+      placement: move.placement,
+      carried: move.carried.flatMap((carried) => {
+        const each = list[carried.index];
+        return each
+          ? [
+              {
+                id: idOf(each),
+                placement: carried.placement,
+                from: carried.from,
+              },
+            ]
+          : [];
+      }),
+    }).then((ok) => {
+      if (!ok) putBack();
+    }, putBack);
+  }, []);
+  const grabPage = useCallback(
+    (index: number, event: ReactPointerEvent<HTMLElement>) => {
+      const page = latest.current.pages[index];
+      const at = latest.current.layout.positions[index];
+      if (!moveRef.current || !page || !at || dragRef.current) return;
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      // The label's own links are theirs.
+      if ((event.target as Element).closest("a,button")) return;
+      event.stopPropagation();
+      event.preventDefault();
+      const label = event.currentTarget;
+      try {
+        label.setPointerCapture(event.pointerId);
+      } catch {
+        // A pointer the engine no longer tracks: the window still hears it.
+      }
+      const point = contentPoint(event.clientX, event.clientY);
+      const onMove = (moved: PointerEvent) => {
+        const drag = dragRef.current;
+        if (!drag || moved.pointerId !== drag.pointerId) return;
+        const last = drag.client;
+        drag.client = { x: moved.clientX, y: moved.clientY };
+        if (drag.mode === "press") {
+          if (Math.hypot(moved.clientX - start.x, moved.clientY - start.y) < 8)
+            return;
+          drag.mode = "pan";
+          if (drag.timer !== null) window.clearTimeout(drag.timer);
+          drag.timer = null;
+        }
+        if (drag.mode === "pan") {
+          // The label takes no native touch scroll (`touch-none`): a swipe
+          // that starts on it pans the canvas by hand.
+          viewportRef.current?.scrollBy(
+            last.x - moved.clientX,
+            last.y - moved.clientY,
+          );
+          return;
+        }
+        follow();
+      };
+      const onUp = (up: PointerEvent) => {
+        if (up.pointerId === dragRef.current?.pointerId) endPageDrag(true);
+      };
+      const onCancel = (cancel: PointerEvent) => {
+        if (cancel.pointerId === dragRef.current?.pointerId) endPageDrag(false);
+      };
+      const onKey = (key: KeyboardEvent) => {
+        if (key.key !== "Escape") return;
+        key.preventDefault();
+        key.stopPropagation();
+        endPageDrag(false);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("keydown", onKey, true);
+      const start = { x: event.clientX, y: event.clientY };
+      dragRef.current = {
+        index,
+        id: page.id ?? page.key,
+        pointerId: event.pointerId,
+        mode: "press",
+        grab: { x: point.x - at.x, y: point.y - at.y },
+        from: at,
+        at,
+        client: start,
+        timer: null,
+        frame: null,
+        detach: () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onCancel);
+          window.removeEventListener("keydown", onKey, true);
+        },
+      };
+      if (event.pointerType === "touch") {
+        dragRef.current.timer = window.setTimeout(() => {
+          const drag = dragRef.current;
+          if (drag?.mode !== "press") return;
+          drag.timer = null;
+          pickUp();
+        }, planPagePressMs());
+      } else {
+        pickUp();
+      }
+    },
+    [contentPoint, follow, pickUp, endPageDrag],
+  );
+  // Recording stops (Edit off) or the canvas goes: any drag ends, unrecorded.
+  const movable = onMovePage !== undefined;
+  useEffect(() => {
+    if (!movable) endPageDrag(false);
+  }, [movable, endPageDrag]);
+  useEffect(() => () => endPageDrag(false), [endPageDrag]);
+  // The pages' bounding box starts at its top-left page, so a move can move
+  // the content's origin: the view follows it, so no other page jumps.
+  useLayoutEffect(() => {
+    const before = originRef.current;
+    originRef.current = layout.origin;
+    const following = followOrigin.current;
+    followOrigin.current = false;
+    if (!following) return;
+    const dx = (layout.origin.x - before.x) * drawn.scale;
+    const dy = (layout.origin.y - before.y) * drawn.scale;
+    if (dx === 0 && dy === 0) return;
+    if (touch) viewportRef.current?.scrollBy(-dx, -dy);
+    else
+      update((current) => ({
+        ...current,
+        x: current.x + dx,
+        y: current.y + dy,
+      }));
+    // Only what a move changes; `drawn.scale` and `update` are read as they are.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layout.origin.x, layout.origin.y, moves]);
+
+  // Chromium can drop a transform change to a cross-origin frame (made
+  // while it loads, or mid-wheel) and keep mapping presses into it through
+  // the old transform until the next change. Once the view has been still
+  // for a moment, and once a page has loaded (its first size), the scale is
+  // redrawn a hair off for two frames, which resends the whole transform.
+  // Only in Chromium (#11454): in WebKit a new scale re-rasterises the
+  // frames' tiles, so the scale is never redrawn there; the view still
+  // settles on the same schedule.
+  const [chromium] = useState(isChromium);
+  // On a touch screen the pan is a native scroll, which Chromium maps into
+  // the frames itself (a tap after a scroll lands where it should); only a
+  // new scale is a transform change.
+  const viewKey = touch
+    ? `${drawn.scale}`
+    : `${drawn.x}:${drawn.y}:${drawn.scale}`;
+  const {
+    nudge,
+    settled,
+    request: onLoaded,
+  } = useTransformNudge(viewKey, pinching);
+
+  const dotsImage = "radial-gradient(currentColor 1px, transparent 1.5px)";
+  const drawnScale = drawn.scale * (nudge && chromium ? 1.0001 : 1);
+  groundRef.current = {
+    size: `${dots}px ${dots}px`,
+    position: `${extents.left}px ${extents.top}px`,
+  };
+  // On a touch screen the content and the frames' layer are drawn alike.
+  const touchContentStyle: CSSProperties = {
+    left: extents.left,
+    top: extents.top,
+    width: layout.width,
+    height: layout.height,
+    // A pinch draws the transform itself (`usePanZoomInput`).
+    ...(pinching
+      ? { willChange: "transform" }
+      : { transform: `scale(${drawnScale})` }),
+    transformOrigin: "0 0",
+  };
+  return (
+    <div
+      ref={viewportRef}
+      data-testid="plan-canvas"
+      // Its sideways drags pan it: a closed phone drawer does not open from
+      // one (useRailSwipe); the drawer's edge still does.
+      data-rail-swipe-ignore
+      // Pans by itself; never one of the column's sideways scrollers.
+      data-allow-x-scroll
+      data-scale={drawn.scale}
+      data-fit={controller.view.fit || undefined}
+      data-settled={settled || undefined}
+      data-touch={touch || undefined}
+      data-pinching={pinching || undefined}
+      data-page-dragging={pageDrag !== null || undefined}
+      onPointerDown={touch ? undefined : onPointerDown}
+      onPointerMove={touch ? undefined : onPointerMove}
+      onPointerUp={touch ? undefined : endDrag}
+      onPointerCancel={touch ? undefined : endDrag}
+      onDoubleClick={onDoubleClick}
+      onPointerDownCapture={(event) => {
+        pressStart.current = { x: event.clientX, y: event.clientY };
+      }}
+      onClick={(event) => {
+        // A page's own click stops at its box; this is the empty canvas's.
+        const start = pressStart.current;
+        if (
+          start &&
+          Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4
+        )
+          return;
+        pressPage(null);
+      }}
+      onScroll={(event) => {
+        const viewport = event.currentTarget;
+        nativeScroll(viewport);
+        if (!touch) return;
+        markMoving();
+        const at = { left: viewport.scrollLeft, top: viewport.scrollTop };
+        if (liveScroll === null || windowAt.current(at) !== currentKey)
+          setTouchScroll({ at, view: drawnKey });
+      }}
+      className={cx(
+        "cpc-canvas",
+        // A finger down on the canvas itself keeps the pages' frames from
+        // taking the next one, as the grab sheet does off a touch screen: a
+        // second finger over a page is then the canvas's, and the two pinch.
+        touch ? "cpc-canvas--touch" : "cpc-canvas--mouse",
+        !touch &&
+          (dragging ? "cpc-grabbing" : spaceHeld ? "cpc-grab" : undefined),
+      )}
+      style={
+        touch
+          ? { touchAction: pinching ? "none" : "pan-x pan-y" }
+          : {
+              backgroundImage: dotsImage,
+              backgroundSize: `${dots}px ${dots}px`,
+              backgroundPosition: `${drawn.x}px ${drawn.y}px`,
+            }
+      }
+    >
+      <div
+        ref={contentRef}
+        data-testid="plan-canvas-content"
+        className="cpc-layer"
+        style={
+          touch
+            ? touchContentStyle
+            : {
+                width: layout.width,
+                height: layout.height,
+                transform: `translate(${drawn.x}px, ${drawn.y}px) scale(${drawnScale})`,
+                transformOrigin: "0 0",
+              }
+        }
+      >
+        {pages.map((page, index) => (
+          <CanvasPage
+            // A new declared viewport starts the page's frame afresh
+            // (#11392): its next measurement decides its width, as for a
+            // page that never had one.
+            key={pageSizeKey(page.key, page.viewport)}
+            page={page}
+            position={layout.positions[index] ?? { x: 0, y: 0 }}
+            // #22281: a carried page keeps its frame wherever it is carried.
+            // Below 50% on a touch screen (#23116) the budget alone decides:
+            // a carried page that is not live is carried as its placeholder.
+            mounted={
+              (pageDrag?.index === index && !lowZoom) || (near[index] ?? true)
+            }
+            // #23116: on a touch screen, a titled "Tap to load" placeholder
+            // instead of an empty box.
+            tapToLoad={
+              (frames.tapToLoad[index] ?? false) ||
+              (waiting[index] ?? false) ||
+              (lowZoom && pageDrag?.index === index)
+            }
+            waiting={waiting[index] ?? false}
+            // #25260: where its "Tap to load" title is drawn, the top of
+            // the part of its box on screen.
+            shown={
+              laidOut && boxes[index] ? shownPart(boxes[index]!, visible) : null
+            }
+            layered={touch}
+            frameLayer={frameLayer}
+            onTapToLoad={loadPage}
+            onFrameDone={onFrameDone}
+            known={
+              sizes[pageSizeKey(page.id ?? page.key, page.viewport)] ?? null
+            }
+            maxHeight={
+              touch
+                ? frameHeightFor(
+                    sizes[pageSizeKey(page.id ?? page.key, page.viewport)]
+                      ?.width ?? startSize(page).width,
+                  )
+                : undefined
+            }
+            onSize={onSize}
+            baseWidth={baseWidth}
+            fillHeight={startSize(page).height}
+            scale={drawn.scale}
+            fallbackMs={fallbackMs}
+            stillLoadingMs={stillLoadingMs ?? planStillLoadingMs()}
+            paused={viewHidden}
+            onLoaded={onLoaded}
+            onMeasured={onMeasured}
+            onFocusPage={onFocusPage}
+            linked={linked !== null && linked === (page.id ?? page.key)}
+            onPress={pressPage}
+            onWheel={panWheel}
+            onGesture={gesture}
+            onPinch={pinch}
+            viewportPoint={viewportPoint}
+            movable={onMovePage !== undefined && !pinching}
+            onGrab={grabPage}
+            index={index}
+            lifted={
+              pageDrag?.index === index
+                ? { x: pageDrag.at.x, y: pageDrag.at.y }
+                : null
+            }
+          />
+        ))}
+        {pageDrag ? (
+          // Where the dragged page was, until it is dropped.
+          <div
+            data-testid="plan-canvas-drag-origin"
+            aria-hidden="true"
+            className="cpc-drag-origin"
+            style={{
+              left: pageDrag.from.x,
+              top: pageDrag.from.y,
+              width: boxes[pageDrag.index]?.width ?? 0,
+              height: boxes[pageDrag.index]?.height ?? 0,
+              borderWidth: 2 / drawn.scale,
+            }}
+          />
+        ) : null}
+      </div>
+      {touch ? (
+        // #23116: the pages' frames, beside the content and drawn at its
+        // place and scale, each over its page's box. WebKit puts a frame on a
+        // layer of its own, and so a transformed parent too, and draws that
+        // parent's own painting at full device resolution whatever its
+        // scale: with the frames in the content, the pages' boxes, labels and
+        // placeholders cost 1/zoom² as much. Here the layer paints nothing.
+        // It is here at every zoom, so no frame ever changes parent (which
+        // reloads it).
+        <div
+          ref={frameLayerCallback}
+          data-testid="plan-canvas-frames"
+          className="cpc-layer cpc-frames"
+          style={touchContentStyle}
+        />
+      ) : null}
+      {!touch && (spaceHeld || dragging) ? (
+        <div data-testid="plan-canvas-grab" className="cpc-sheet" />
+      ) : null}
+      {pageDrag ? (
+        // The frames take no pointer while a page is carried over them.
+        <div
+          data-testid="plan-canvas-page-drag-sheet"
+          className="cpc-sheet cpc-grabbing"
+        />
+      ) : null}
+      {/* How much of the canvas's end the floating composer covers. */}
+      <div ref={insetRef} aria-hidden="true" className="cpc-end-inset" />
+      {/* On a touch screen, the scroll extents: the scaled pages and their
+          room, and no wider than the canvas while the pages fit it. After
+          the pages, so switching modes never remounts their frames. */}
+      {touch ? (
+        <div
+          ref={sizerRef}
+          data-testid="plan-canvas-sizer"
+          aria-hidden="true"
+          className="cpc-sizer"
+          style={{
+            // #22281: a page carried past the pages' end, right or down,
+            // scrolls the canvas on; the ground reaches it too.
+            width: pageDrag
+              ? carriedWidth(
+                  extents,
+                  extents.left +
+                    (pageDrag.at.x + (boxes[pageDrag.index]?.width ?? 0)) *
+                      drawn.scale +
+                    CANVAS_PAD,
+                )
+              : extents.fitsWidth
+                ? "100%"
+                : extents.width,
+            height: pageDrag
+              ? Math.max(
+                  extents.height,
+                  extents.top +
+                    (pageDrag.at.y + (boxes[pageDrag.index]?.height ?? 0)) *
+                      drawn.scale +
+                    CANVAS_PAD,
+                )
+              : extents.height,
+            backgroundImage: dotsImage,
+            backgroundSize: `${dots}px ${dots}px`,
+            backgroundPosition: `${extents.left}px ${extents.top}px`,
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+type FrameState =
+  | { kind: "measuring" }
+  | { kind: "fallback" }
+  | { kind: "sized"; height: number; widened: number | null };
+
+/**
+ * One page: its label, and its frame at the page's own size. The frame
+ * takes the canvas's width until the page says it is wider, then widens to
+ * that once. A page with a declared viewport (#11392) is exactly its width,
+ * never widened, and exactly its height when it gives one.
+ */
+function CanvasPage({
+  page,
+  position,
+  mounted,
+  known,
+  maxHeight,
+  onSize,
+  baseWidth,
+  fillHeight,
+  scale,
+  fallbackMs,
+  stillLoadingMs,
+  paused,
+  onLoaded,
+  onMeasured,
+  onFocusPage,
+  linked = false,
+  onPress,
+  onWheel,
+  onGesture,
+  onPinch,
+  viewportPoint,
+  movable = false,
+  onGrab,
+  index = 0,
+  lifted = null,
+  tapToLoad = false,
+  waiting = false,
+  shown = null,
+  onTapToLoad,
+  onFrameDone,
+  layered = false,
+  frameLayer = null,
+}: {
+  page: PlanCanvasPage;
+  /** #25260: the part of its box on screen, in content px from its
+   *  top-left (`shownPart`), or null: its "Tap to load" title is drawn at
+   *  the top of it, else at the box's top. */
+  shown?: CanvasRect | null;
+  /** #23116: on a touch screen its frame is drawn in the canvas's frames'
+   *  layer (`frameLayer`), over its box, not in it; until that layer is
+   *  there, it draws none. */
+  layered?: boolean;
+  frameLayer?: HTMLElement | null;
+  /** #23116: wanted live, waiting its turn to start: its placeholder says
+   *  "Loading…" in place of "Tap to load". */
+  waiting?: boolean;
+  /** #23116: whether its frame is done loading (drawn, slow, or no frame at
+   *  all), by its id, else its key; not mounted, it is not. */
+  onFrameDone?: (id: string, done: boolean) => void;
+  /** #23116: not mounted on a touch screen, it draws a placeholder titled
+   *  "Tap to load" instead of an empty box; a tap on it (or Enter or Space)
+   *  asks to load it (`onTapToLoad`, with its id, else its key). */
+  tapToLoad?: boolean;
+  onTapToLoad?: (id: string) => void;
+  /** Where the layout put it, in content px. */
+  position: { x: number; y: number };
+  /** #22281: its label is a drag handle that moves it. */
+  movable?: boolean;
+  onGrab?: (index: number, event: ReactPointerEvent<HTMLElement>) => void;
+  /** Its place in the canvas's list, for `onGrab`. */
+  index?: number;
+  /** Being dragged: drawn here (content px), raised above the others. */
+  lifted?: { x: number; y: number } | null;
+  /** Near the view: its frame is drawn; else a placeholder at its size. */
+  mounted: boolean;
+  /** The size the page last drew at, under an earlier key or frame. */
+  known: PageSize | null;
+  /** The tallest its frame grows: a touch screen's cap (below 50%, clipped
+   *  to the budget, #23116), else the bridge's. A declared height is held to
+   *  it too. */
+  maxHeight?: number;
+  /** Says the size it draws at, for the layout. */
+  onSize: (key: string, size: PageSize) => void;
+  baseWidth: number;
+  fillHeight: number;
+  scale: number;
+  fallbackMs: number;
+  stillLoadingMs: number;
+  /** Its view is hidden (#11454): the fallback waits until it shows, so a
+   *  frame started there (a new publish) keeps its known size meanwhile. */
+  paused: boolean;
+  /** The page has said its size, so it has loaded. */
+  onLoaded: () => void;
+  /** The page has measured itself: said its size, or given up on it. */
+  onMeasured: (key: string) => void;
+  /** The page's `#cp-page:` link asks for another page (#11401). */
+  onFocusPage: (id: string) => void;
+  /** #25494: the page a `?node=` link points at: a ring and a Linked chip. */
+  linked?: boolean;
+  /** #25494: the page was clicked: its box, its label, or inside its frame. */
+  onPress?: (id: string) => void;
+  onWheel: (input: {
+    deltaX: number;
+    deltaY: number;
+    deltaMode: number;
+    zoom: boolean;
+    point: { x: number; y: number };
+  }) => void;
+  onGesture: (
+    phase: "start" | "change" | "end",
+    scale: number,
+    point: { x: number; y: number },
+  ) => void;
+  /** Two fingers on the page (#11912), which its bridge forwards. */
+  onPinch: PanZoomPinch;
+  viewportPoint: (clientX: number, clientY: number) => { x: number; y: number };
+}) {
+  const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const onPressRef = useRef(onPress);
+  onPressRef.current = onPress;
+  const pressId = page.id ?? page.key;
+  // The page's pinch in progress: how far apart its fingers were on the
+  // canvas when it started.
+  const pinchRef = useRef<{ spread: number } | null>(null);
+  const onPinchRef = useRef(onPinch);
+  onPinchRef.current = onPinch;
+  useEffect(
+    () => () => {
+      if (pinchRef.current) onPinchRef.current("cancel", pinchRef);
+    },
+    [],
+  );
+  const [state, setState] = useState<FrameState>({ kind: "measuring" });
+  // #11454: the frame shows once its page has said its size or loaded;
+  // until then the box shows the loading placeholder. Never on a timer
+  // (#19694): a frame shown before its page loaded is a white box. A frame
+  // that leaves the window starts afresh, hidden again.
+  const [revealed, setRevealed] = useState(false);
+  const [framed, setFramed] = useState(false);
+  // #19694: a frame still loading after `stillLoadingMs` says so, with Try
+  // again, which starts this frame alone afresh (`attempt` is its key).
+  const [slow, setSlow] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  if (!mounted && revealed) setRevealed(false);
+  if ((revealed || !mounted) && slow) setSlow(false);
+  const baseWidthRef = useRef(baseWidth);
+  baseWidthRef.current = baseWidth;
+  // A page drawn at a declared viewport is never widened, so clearing the
+  // viewport leaves it at the canvas's width, as before (#11392).
+  const viewport = page.viewport ?? null;
+  const declaredRef = useRef(viewport !== null);
+  declaredRef.current = viewport !== null;
+  // The narrowest its frame is: its declared viewport, else the canvas's
+  // page width (#11454, below).
+  const leastWidthRef = useRef(viewport?.width ?? baseWidth);
+  leastWidthRef.current = viewport?.width ?? baseWidth;
+  const sizeKey = pageSizeKey(page.id ?? page.key, viewport);
+
+  // A page has `fallbackMs` of its view being shown, from its frame's
+  // start, to say its size; one that has not takes the fallback height. It
+  // is shown once it has loaded (#19694), not at this timer.
+  useEffect(() => {
+    if (!mounted || paused) return;
+    const timer = setTimeout(() => {
+      setState((current) =>
+        current.kind === "measuring" ? { kind: "fallback" } : current,
+      );
+    }, fallbackMs);
+    return () => clearTimeout(timer);
+  }, [fallbackMs, mounted, paused]);
+  // Its view being shown for `stillLoadingMs` from this attempt's start,
+  // and not yet loaded: the box says so.
+  useEffect(() => {
+    if (!mounted || paused || revealed) return;
+    const timer = setTimeout(() => setSlow(true), stillLoadingMs);
+    return () => clearTimeout(timer);
+  }, [stillLoadingMs, mounted, paused, revealed, attempt]);
+  const retry = useCallback(() => {
+    setSlow(false);
+    setRevealed(false);
+    setAttempt((current) => current + 1);
+  }, []);
+  // The size the page drew at before its frame restarted (a new key, or a
+  // canvas mounted again after a tab switch) holds its place until it says
+  // its new one.
+  // Only under the viewport it was drawn at.
+  const [started] = useState({ size: known, key: sizeKey });
+  const start = started.key === sizeKey ? started.size : null;
+
+  // #23116: the canvas starts one frame at a time below 50%; this one is
+  // done once it has drawn, been slow, or drew no frame.
+  const doneId = page.id ?? page.key;
+  // Layered, with no layer yet: its frame is still to come.
+  const awaitingLayer = layered && frameLayer === null;
+  useEffect(() => {
+    onFrameDone?.(
+      doneId,
+      mounted &&
+        !awaitingLayer &&
+        (frameRef.current === null || revealed || slow),
+    );
+  }, [onFrameDone, doneId, mounted, awaitingLayer, revealed, slow, framed]);
+  useEffect(() => () => onFrameDone?.(doneId, false), [onFrameDone, doneId]);
+
+  const sized = state.kind === "sized";
+  useEffect(() => {
+    if (sized) onLoaded();
+  }, [sized, onLoaded]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const frame = frameRef.current;
+      if (!frame || event.source !== frame.contentWindow) return;
+      const message = parsePlanBridgeMessage(event.data);
+      // A key or a double-click is the Plans view's to hear (#22274,
+      // #22712), not the canvas's.
+      if (!message || message.type === "key" || message.type === "dblclick")
+        return;
+      if (message.type === "focus-page") {
+        onFocusPage(message.page);
+        return;
+      }
+      if (message.type === "press") {
+        onPressRef.current?.(pressId);
+        return;
+      }
+      if (message.type === "size") {
+        // A frame in a hidden view (#11454): the bridge skips one with no
+        // layout, and WebKit keeps one laid out, whose sizes are the page's
+        // and are taken. But a frame that starts there (a new publish while
+        // the thread is in front) is laid out at a sliver of its width. A
+        // page is never narrower than its frame, so a narrower size is not
+        // the page's; it says its real one once shown.
+        if (message.width + 1 < leastWidthRef.current && inHiddenView(frame))
+          return;
+        setRevealed(true);
+        setState((current) => {
+          const widened =
+            current.kind === "sized" && current.widened !== null
+              ? current.widened
+              : !declaredRef.current && message.width > baseWidthRef.current + 1
+                ? message.width
+                : null;
+          return { kind: "sized", height: message.height, widened };
+        });
+        return;
+      }
+      if (message.type === "pinch" && message.phase === "end") {
+        pinchRef.current = null;
+        onPinch("end", pinchRef);
+        return;
+      }
+      // A point in the page is a point in its frame, drawn at the canvas's
+      // scale.
+      const rect = frame.getBoundingClientRect();
+      const ratio = frame.offsetWidth > 0 ? rect.width / frame.offsetWidth : 1;
+      const point = viewportPoint(
+        rect.left + message.clientX * ratio,
+        rect.top + message.clientY * ratio,
+      );
+      if (message.type === "pinch") {
+        // The page measured this step in the frame as it is drawn now: it
+        // says no step until it hears the last was drawn (below).
+        const spread = message.distance * ratio;
+        const held = pinchRef.current;
+        if (message.phase === "move" && held) {
+          onPinch(
+            "step",
+            pinchRef,
+            point,
+            held.spread > 0 ? spread / held.spread : 1,
+          );
+        } else {
+          // Its start, or its first step this canvas hears. A start over a
+          // pinch of its own that never ended starts again from what is
+          // drawn.
+          pinchRef.current = { spread };
+          onPinch("start", pinchRef, point);
+        }
+        if (message.phase === "move") {
+          // Drawn, and laid out, before the page measures its next step.
+          frame.getBoundingClientRect();
+          frame.contentWindow?.postMessage(planPinchDrawn(message.step), "*");
+        }
+        return;
+      }
+      if (message.type === "wheel") {
+        const zoom = message.ctrlKey || message.metaKey;
+        if (
+          !acceptForwardedWheel(frame, {
+            deltaX: message.deltaX,
+            deltaY: message.deltaY,
+            zoom,
+          })
+        )
+          return;
+        // A scroll area in the page has this gesture (#15779): the page
+        // scrolls itself, the canvas stays. (A pinch is never a page's.)
+        if (message.owner === "page" && !zoom) return;
+        onWheel({
+          deltaX: message.deltaX,
+          deltaY: message.deltaY,
+          deltaMode: message.deltaMode,
+          zoom,
+          point,
+        });
+      } else {
+        onGesture(message.phase, message.scale, point);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [onWheel, onGesture, onPinch, viewportPoint, onFocusPage, pressId]);
+
+  const width = viewport
+    ? viewport.width
+    : Math.max(
+        baseWidth,
+        state.kind === "sized"
+          ? (state.widened ?? 0)
+          : state.kind === "measuring" && start
+            ? start.width
+            : 0,
+      );
+  // Held to `maxHeight` before the page has said its size too (#23116):
+  // below 50% the budget costs the frame at its clip, and a frame still
+  // loading, or one that never says, is drawn at that cost, not past it.
+  const height = viewport?.height
+    ? Math.min(viewport.height, maxHeight ?? viewport.height)
+    : state.kind === "sized"
+      ? planFrameHeight(state.height, maxHeight !== undefined, maxHeight)
+      : Math.min(
+          state.kind === "measuring" && start ? start.height : fillHeight,
+          maxHeight ?? Infinity,
+        );
+  useLayoutEffect(() => {
+    onSize(sizeKey, { width, height });
+  }, [onSize, sizeKey, width, height]);
+  // After its size is laid out (above), so a page shown before it measured
+  // is shown again from the box it measured at (#11401).
+  // Kept under its viewport too (#11392), as its size is.
+  const measuring = state.kind === "measuring";
+  useEffect(() => {
+    if (!measuring) onMeasured(sizeKey);
+  }, [measuring, sizeKey, onMeasured]);
+  const ref = useCallback((frame: HTMLIFrameElement | null) => {
+    frameRef.current = frame;
+    setFramed(frame !== null);
+  }, []);
+  const onFrameLoad = useCallback(() => {
+    setRevealed(true);
+    // A page loaded anew has a bridge of its own to hear from (#14205).
+    // (What was taken stays: its wheel's message may still be on its way.)
+    if (frameRef.current) wheelsOf(frameRef.current).forwarded = false;
+    // A page loaded anew is not the one whose fingers were pinching: that
+    // one's end will never come.
+    if (pinchRef.current) {
+      pinchRef.current = null;
+      onPinchRef.current("end", pinchRef);
+    }
+  }, []);
+
+  const frame = (
+    // A new attempt (Try again) is a new frame.
+    <Fragment key={attempt}>
+      {page.render({
+        ref,
+        style: { display: "block", width, height, border: 0 },
+        reveal: {
+          opacity: revealed ? 1 : 0,
+          transition: "opacity 150ms ease-out",
+        },
+        onLoad: onFrameLoad,
+      })}
+    </Fragment>
+  );
+
+  return (
+    <div
+      data-testid="plan-canvas-page"
+      data-page-key={page.key}
+      data-state={state.kind}
+      data-mounted={mounted}
+      data-revealed={revealed}
+      data-slow={slow && framed && !revealed ? true : undefined}
+      data-lifted={lifted ? true : undefined}
+      // Clicks on a page are the page's; this keeps them off the canvas's drag.
+      onPointerDown={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      // #25494: a click on the page's box or label (its frame's layer too,
+      // through the portal) is this page's, never the empty canvas's.
+      onClick={(event) => {
+        event.stopPropagation();
+        onPress?.(page.id ?? page.key);
+      }}
+      data-linked={linked || undefined}
+      // `cpc-bg-background`: the box is drawn in the canvas's background
+      // colour (`--cpc-background`), under its frame until that draws.
+      className={cx("cpc-page cpc-bg-background", lifted && "cpc-lifted")}
+      style={{
+        left: lifted?.x ?? position.x,
+        top: lifted?.y ?? position.y,
+        width,
+        height,
+      }}
+    >
+      {linked ? (
+        // #25494: around the frame, at 2 screen px whatever the zoom, outside
+        // its box so a frame drawn in its own layer never covers it.
+        <div
+          data-testid="plan-canvas-linked"
+          data-part="ring"
+          aria-hidden="true"
+          className="cpc-linked-ring"
+          style={{
+            inset: -3 / scale,
+            borderWidth: 2 / scale,
+            boxShadow: `0 0 0 ${5 / scale}px var(--cpc-linked-glow)`,
+          }}
+        />
+      ) : null}
+      <PageLabel
+        page={page}
+        width={width}
+        scale={scale}
+        movable={movable}
+        linked={linked}
+        lifted={lifted !== null}
+        onPointerDown={
+          movable && onGrab ? (event) => onGrab(index, event) : undefined
+        }
+      />
+      {mounted && layered ? (
+        frameLayer ? (
+          createPortal(
+            // Over its box in the frames' layer, as the box is drawn: raised
+            // with it while carried, which draws its ring and label again
+            // here, above the other pages' frames, as the box does in the
+            // content. Until its page has drawn, the box's loading state and
+            // "Try again" take the touches.
+            <div
+              data-testid="plan-canvas-frame"
+              data-frame-key={page.key}
+              onPointerDown={(event) => event.stopPropagation()}
+              onDoubleClick={(event) => event.stopPropagation()}
+              className={cx("cpc-frame", lifted && "cpc-lifted")}
+              style={{
+                left: lifted?.x ?? position.x,
+                top: lifted?.y ?? position.y,
+                width,
+                height,
+                pointerEvents: revealed ? "auto" : "none",
+              }}
+            >
+              {lifted ? (
+                <PageLabel
+                  page={page}
+                  width={width}
+                  scale={scale}
+                  movable={movable}
+                  linked={linked}
+                  lifted
+                  copy
+                />
+              ) : null}
+              {frame}
+            </div>,
+            frameLayer,
+          )
+        ) : null
+      ) : mounted ? (
+        frame
+      ) : tapToLoad ? (
+        <TapToLoad
+          page={page}
+          waiting={waiting}
+          width={width}
+          height={height}
+          scale={scale}
+          shown={shown}
+          onTapToLoad={onTapToLoad}
+        />
+      ) : (
+        <div
+          data-testid="plan-canvas-placeholder"
+          data-kind="empty"
+          aria-hidden="true"
+          style={{ width, height }}
+        />
+      )}
+      {mounted && framed && !revealed ? (
+        <div
+          data-testid="plan-canvas-loading"
+          aria-hidden="true"
+          className="cpc-loading"
+        >
+          <PlanSkeleton rows={8} />
+        </div>
+      ) : null}
+      {mounted && framed && !revealed && slow ? (
+        // At the frame's top, drawn at the screen's size whatever the zoom
+        // (as the label is) and no wider or taller than the frame's box, so
+        // it stays inside it and clear of the composer at the canvas's end.
+        <div
+          data-testid="plan-canvas-still-loading"
+          className="cpc-still-loading"
+          style={{
+            width: width * scale,
+            maxHeight: height * scale,
+            transform: `scale(${1 / scale})`,
+            transformOrigin: "0 0",
+          }}
+        >
+          <div role="status" className="cpc-still-loading-note">
+            <span>Still loading this page…</span>
+            <button
+              type="button"
+              data-testid="plan-canvas-retry"
+              onClick={retry}
+              className="cpc-retry"
+            >
+              Try again
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * A page's label above its box, drawn at the screen's size whatever the
+ * zoom: its title, size, meta and actions, and while it can be moved a drag
+ * handle. A `copy` (#23116, the label a carried page's frame draws again
+ * above the other frames) only looks the same: it takes no pointer and no
+ * focus and is hidden from assistive technology.
+ */
+function PageLabel({
+  page,
+  width,
+  scale,
+  movable,
+  lifted,
+  onPointerDown,
+  copy = false,
+  linked = false,
+}: {
+  page: PlanCanvasPage;
+  width: number;
+  scale: number;
+  movable: boolean;
+  lifted: boolean;
+  /** #25494: a Linked chip after the title. */
+  linked?: boolean;
+  onPointerDown?: (event: ReactPointerEvent<HTMLElement>) => void;
+  copy?: boolean;
+}) {
+  const viewport = page.viewport ?? null;
+  // A copy carries no test ids: what is found is the page's own label.
+  const testId = (id: string) => (copy ? undefined : id);
+  return (
+    <div
+      data-testid={testId("plan-canvas-label")}
+      data-movable={movable || undefined}
+      title={movable && !copy ? "Drag to move this page" : undefined}
+      aria-hidden={copy || undefined}
+      inert={copy || undefined}
+      onPointerDown={onPointerDown}
+      className={cx(
+        // A container (#22712): its actions say more where it is wide.
+        "cpc-label",
+        lifted && "cpc-label--lifted",
+        copy && "cpc-label--copy",
+        movable && (lifted ? "cpc-label--grabbing" : "cpc-label--grab"),
+      )}
+      style={{
+        width: width * scale,
+        transform: `scale(${1 / scale})`,
+        transformOrigin: "0 100%",
+      }}
+    >
+      {movable ? (
+        <span
+          data-testid={testId("plan-canvas-handle")}
+          aria-hidden="true"
+          className="cpc-label-handle"
+        >
+          ⠿
+        </span>
+      ) : null}
+      {/* One line of whole pieces: what does not fit wraps below and is
+          clipped, so the size is shown whole or not at all, and the age
+          (after it) goes first. The title alone is cut, with an ellipsis,
+          and holds its full text and the size as a tooltip. */}
+      <span className="cpc-label-line">
+        {/* The title and its Linked chip on one line: the title is cut,
+            the chip always shows whole. */}
+        <span className="cpc-label-heading">
+          <span
+            data-testid={testId("plan-canvas-title")}
+            title={
+              viewport && !page.hideSize
+                ? `${page.title} · ${viewportLabel(viewport)}`
+                : page.title
+            }
+            className="cpc-label-title"
+          >
+            {page.title}
+          </span>
+          {linked ? (
+            <span
+              data-testid={testId("plan-canvas-linked")}
+              data-part="chip"
+              title="The page this link points to"
+              className="cpc-linked-chip"
+            >
+              <LinkIcon />
+              Linked
+            </span>
+          ) : null}
+        </span>
+        {viewport && !page.hideSize ? (
+          <span
+            data-testid={testId("plan-canvas-size")}
+            className="cpc-label-part"
+          >
+            · {viewportLabel(viewport)}
+          </span>
+        ) : null}
+        {page.meta ? (
+          <span className="cpc-label-part">· {page.meta}</span>
+        ) : null}
+      </span>
+      {page.actions ? (
+        <span
+          // #25494: an action (Open, Copy link) acts for itself; it is not a
+          // click on the page, so it neither ends a linked mark nor moves the
+          // address under the action's own navigation.
+          onClick={(event) => event.stopPropagation()}
+          className="cpc-label-actions"
+        >
+          {page.actions}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * A page that is not live on a touch screen (#23116): a dashed box at the
+ * page's size, its title and "Tap to load" drawn at the screen's size
+ * whatever the zoom, at the top of the part of the box on screen (`shown`,
+ * #25260), so a tall box scrolled past its top is never blank. A tap on it, not a scroll, a pinch or a two-finger tap
+ * that starts there, loads it in place (`onTapToLoad`); Enter or Space on it
+ * does too.
+ */
+function TapToLoad({
+  page,
+  waiting,
+  width,
+  height,
+  scale,
+  shown = null,
+  onTapToLoad,
+}: {
+  page: PlanCanvasPage;
+  /** Wanted live and waiting its turn: "Loading…". */
+  waiting: boolean;
+  width: number;
+  height: number;
+  scale: number;
+  /** The part of the box on screen, from its top-left; null: all of it. */
+  shown?: CanvasRect | null;
+  onTapToLoad?: (id: string) => void;
+}) {
+  const id = page.id ?? page.key;
+  // A tap: one finger down and up again where it went down, the box not
+  // scrolled meanwhile. A second finger (a pinch), a cancel (the browser
+  // took the touch for a scroll) or a move of more than a few px is none.
+  const tap = useRef<{
+    pointerId: number;
+    x: number;
+    y: number;
+    top: number;
+    left: number;
+    spoiled: boolean;
+  } | null>(null);
+  return (
+    <div
+      data-testid="plan-canvas-placeholder"
+      data-kind="titled"
+      data-tap-to-load
+      data-waiting={waiting || undefined}
+      role="button"
+      tabIndex={0}
+      aria-label={`Load ${page.title}`}
+      style={{ width, height }}
+      className="cpc-tap-to-load"
+      onPointerDown={(event) => {
+        // A first finger starts a new tap, whatever an end never cleared.
+        if (tap.current && !event.isPrimary) {
+          tap.current.spoiled = true;
+          return;
+        }
+        const box = event.currentTarget.getBoundingClientRect();
+        tap.current = {
+          pointerId: event.pointerId,
+          x: event.clientX,
+          y: event.clientY,
+          top: box.top,
+          left: box.left,
+          spoiled: false,
+        };
+      }}
+      onPointerUp={(event) => {
+        const down = tap.current;
+        if (!down || down.pointerId !== event.pointerId) return;
+        tap.current = null;
+        const box = event.currentTarget.getBoundingClientRect();
+        if (
+          down.spoiled ||
+          Math.hypot(event.clientX - down.x, event.clientY - down.y) > 10 ||
+          Math.abs(box.top - down.top) > 4 ||
+          Math.abs(box.left - down.left) > 4
+        )
+          return;
+        onTapToLoad?.(id);
+      }}
+      onPointerCancel={() => {
+        tap.current = null;
+      }}
+      // A keyboard on a tablet loads it as a button does.
+      onKeyDown={(event: ReactKeyboardEvent<HTMLElement>) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        onTapToLoad?.(id);
+      }}
+    >
+      {/* Drawn at the screen's size whatever the zoom, as the label is, at
+          the top of the part of the box on screen and no wider than it. */}
+      <div
+        data-testid="plan-canvas-placeholder-text"
+        className="cpc-tap-to-load-text"
+        style={{
+          left: shown?.x ?? 0,
+          top: shown?.y ?? 0,
+          width: (shown?.width ?? width) * scale,
+          maxHeight: (shown?.height ?? height) * scale,
+          transform: `scale(${1 / scale})`,
+          transformOrigin: "0 0",
+        }}
+      >
+        <span
+          data-testid="plan-canvas-placeholder-title"
+          className="cpc-tap-to-load-title"
+        >
+          {page.title}
+        </span>
+        <span
+          data-testid="plan-canvas-placeholder-hint"
+          className="cpc-tap-to-load-hint"
+        >
+          {waiting ? "Loading…" : "Tap to load"}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** The touch sizer's width while a page is carried (#22281): wide enough to
+ *  reach the carried page's right edge, and never narrower than it is with
+ *  no carry (the canvas while the pages fit it, else their extents). */
+function carriedWidth(
+  extents: { fitsWidth: boolean; width: number },
+  reach: number,
+): number | string {
+  return extents.fitsWidth
+    ? `max(100%, ${Math.round(reach)}px)`
+    : Math.max(extents.width, reach);
+}
