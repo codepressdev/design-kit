@@ -5,6 +5,7 @@
  * (`node:path`, or `path.win32` / `path.posix` in tests), so Windows paths
  * are checked on any machine.
  */
+import { realpathSync } from "node:fs";
 import nodePath from "node:path";
 
 /** A path relative to a root as a page key: its segments joined by `/`. */
@@ -71,4 +72,54 @@ export function displayPath(target, cwd = process.cwd(), path = nodePath) {
     return rel === "" ? "." : `./${rel}`;
   }
   return target.split(path.sep).join("/");
+}
+
+/** File-name stems Windows keeps for devices, whatever the extension: a
+ *  file named `nul.html` cannot be made there, and on other systems would
+ *  be a page no Windows checkout of the folder can hold. */
+const DEVICE_STEMS =
+  /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$/i;
+
+/**
+ * The reserved device name `name` (a file name, or a path's last segment)
+ * uses, such as `nul` for `NUL.tar.gz` or `con .html`, or null.
+ */
+export function reservedDeviceName(name) {
+  if (typeof name !== "string") return null;
+  const base = name.split(/[\\/]/).pop() ?? "";
+  const stem = base.split(".")[0].replace(/[\s]+$/, "");
+  return DEVICE_STEMS.test(stem) ? stem.toLowerCase() : null;
+}
+
+/** The error a reserved name gets, the same from every place that names files. */
+export function reservedNameMessage(name) {
+  const stem = reservedDeviceName(name);
+  return `"${name}" uses "${stem}", a name Windows keeps for a device, so no file can have it there; choose another name.`;
+}
+
+/** Folders whose changes never touch the pages: what discovery never enters
+ *  (`node_modules`, `.git`, and any folder or file whose name starts with a
+ *  dot). True when a watcher's `name`, relative to a root, is under one. */
+export function ignoredWatchPath(name) {
+  if (typeof name !== "string" || name === "") return false;
+  return name
+    .split(/[\\/]/)
+    .some((segment) => segment === "node_modules" || segment.startsWith("."));
+}
+
+/** `target`'s real path: its nearest existing ancestor (itself, when it
+ *  exists) with links resolved, then the rest of the path as written. */
+export function realPathOf(target, path = nodePath) {
+  const rest = [];
+  let at = path.resolve(target);
+  for (;;) {
+    try {
+      return path.join(realpathSync(at), ...rest.reverse());
+    } catch {
+      const parent = path.dirname(at);
+      if (parent === at) return path.resolve(target);
+      rest.push(path.basename(at));
+      at = parent;
+    }
+  }
 }

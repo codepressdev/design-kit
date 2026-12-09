@@ -29,7 +29,7 @@ import {
   openSync,
   realpathSync,
   statSync,
-  watch,
+  watch as fsWatch,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -40,7 +40,14 @@ import { LAYOUT_FILE, httpUrl, pageKind, urlFileText } from "./discover.mjs";
 import { mimeType, pageDocument } from "./documents.mjs";
 import { checkFraming } from "./framing.mjs";
 import { CanvasModel } from "./model.mjs";
-import { isInside, keyToUrlPath, resolveUnder } from "./paths.mjs";
+import {
+  ignoredWatchPath,
+  isInside,
+  keyToUrlPath,
+  reservedDeviceName,
+  reservedNameMessage,
+  resolveUnder,
+} from "./paths.mjs";
 import { RUNTIME_FOR_KIND, runtimeAsset, runtimeFor } from "./runtime.mjs";
 import { viewerAssets, viewerHtml } from "./viewer-shell.mjs";
 
@@ -57,6 +64,9 @@ const MAX_JSON_BYTES = 64 * 1024;
 export const SHARE_URL = "https://codepress.dev";
 
 const SANDBOX_CSP = "sandbox allow-scripts";
+
+/** What `/_canvas/hello` answers as `app`. */
+export const CANVAS_APP = "design-kit-canvas";
 
 /**
  * Listens on `host` at `port`, or the next free port up to `attempts`
@@ -89,7 +99,8 @@ export function listen(
 }
 
 /** A file name a drop may add: its base name, without characters no OS
- *  allows in one, of a page type; or null. */
+ *  allows in one, of a page type; or null. A name Windows keeps for a device
+ *  (`nul.html`) throws a `ReservedNameError`, so the drop says why. */
 export function uploadName(raw) {
   if (typeof raw !== "string") return null;
   const base = raw.split(/[\\/]/).pop() ?? "";
@@ -98,7 +109,16 @@ export function uploadName(raw) {
     .replace(/[<>:"|?*\u0000-\u001f]/g, "-")
     .replace(/^[.\s]+|[.\s]+$/g, "");
   if (!clean || clean.length > 200 || !pageKind(clean)) return null;
+  if (reservedDeviceName(clean)) throw new ReservedNameError(clean);
   return clean;
+}
+
+/** A file name no Windows folder can hold (`con`, `nul`, `com1`…). */
+export class ReservedNameError extends Error {
+  constructor(name) {
+    super(reservedNameMessage(name));
+    this.name = "ReservedNameError";
+  }
 }
 
 /** `dir/name`, or `dir/name (2).ext` and so on when it is taken. */
@@ -150,8 +170,8 @@ function readBody(request, limit) {
  * @param {{ roots: object[], urls?: string[], layoutFile: string,
  *   title?: string, port?: number, host?: string, viewerDir?: string,
  *   cwd?: string, debounceMs?: number, log?: (line: string) => void,
- *   frameCheck?: (url: string) => Promise<{ frame: string, reason?: string }>
- *   }} options
+ *   frameCheck?: (url: string) => Promise<{ frame: string, reason?: string }>,
+ *   watch?: typeof import("node:fs").watch }} options
  */
 export async function startCanvasServer({
   roots,
@@ -165,6 +185,7 @@ export async function startCanvasServer({
   debounceMs = WATCH_DEBOUNCE_MS,
   log = () => {},
   frameCheck = checkFraming,
+  watch = fsWatch,
 }) {
   const assets = await viewerAssets(viewerDir);
   const model = new CanvasModel({ roots, urls, layoutFile, title, cwd });
@@ -233,7 +254,9 @@ export async function startCanvasServer({
 
   // Watching: each folder root recursively, each file root's folder, and the
   // layout file's folder. A folder fs.watch cannot watch is read every
-  // second instead.
+  // second instead. Under a folder root, changes in `node_modules`, `.git`
+  // and dot-folders are ignored, as discovery ignores them, so an install
+  // or a git checkout in the folder reads nothing again.
   const watchers = [];
   const watched = new Set();
   let polling = null;
@@ -258,7 +281,8 @@ export async function startCanvasServer({
     polling.unref?.();
   };
   for (const root of roots) {
-    if (root.type === "dir") watchDir(root.path, true);
+    if (root.type === "dir")
+      watchDir(root.path, true, (name) => !ignoredWatchPath(name));
     else {
       const base = nodePath.basename(root.path);
       watchDir(nodePath.dirname(root.path), false, (name) => name === base);
@@ -392,6 +416,14 @@ export async function startCanvasServer({
           "Content-Type": "text/css; charset=utf-8",
         });
       if (path === "/_canvas/state") return json(response, 200, model.state());
+      // Who this is: another process (an agent's `design-kit canvas mcp`)
+      // looking for a canvas already open on its folder asks here.
+      if (path === "/_canvas/hello")
+        return json(response, 200, {
+          app: CANVAS_APP,
+          pid: process.pid,
+          roots: roots.map((root) => root.real),
+        });
       if (path === "/_canvas/events") {
         response.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
@@ -511,7 +543,14 @@ export async function startCanvasServer({
             return json(response, 409, {
               error: "This canvas has no folder to add files to.",
             });
-          const name = uploadName(url.searchParams.get("name"));
+          let name;
+          try {
+            name = uploadName(url.searchParams.get("name"));
+          } catch (error) {
+            if (error instanceof ReservedNameError)
+              return json(response, 400, { error: error.message });
+            throw error;
+          }
           if (!name)
             return json(response, 400, {
               error:
@@ -596,6 +635,7 @@ export async function startCanvasServer({
     fileToken,
     writeToken,
     rescan,
+    broadcast,
     close,
   };
 }

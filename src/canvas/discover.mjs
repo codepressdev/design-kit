@@ -379,7 +379,7 @@ export function discoverPages({ roots, urls = [], layoutFile }) {
           continue;
         }
         if (layoutFile && full === layoutFile) continue;
-        if (/^canvas\.json\.(bak|tmp)|\.tmp$/.test(entry.name)) continue;
+        if (/^canvas\.json\.(bak|tmp|lock)|\.tmp$/.test(entry.name)) continue;
         seen += 1;
         if (entry.isSymbolicLink()) {
           // A link is followed only to a file inside the root.

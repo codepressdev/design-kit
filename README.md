@@ -933,6 +933,110 @@ so `npx` needs no build step. The React and Mermaid runtimes are prebuilt too
 (`dist/canvas/runtime/`, stored compressed) and load only in the frames of the
 pages that need them, from the local server, never from a CDN.
 
+## Agents on the canvas (`design-kit canvas mcp`)
+
+`design-kit canvas mcp [folder]` is an MCP server (stdio) that lets a coding
+agent put its mockups on your canvas. Configure it once and you never run a
+command: the agent's first call opens the canvas on 127.0.0.1 (port 4747, or
+the next free one) if none is open on the folder yet, and every answer gives
+the address to open, such as `Open http://127.0.0.1:4747/?node=login.html`.
+The folder (default `.`) is made if it is missing.
+
+| Tool                 | What it does                                                                                                                                                                                             |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `canvas_add_page`    | `{ title, html \| jsx \| path \| url, viewport?, placement? }`: writes the page into the folder, named after its title (`Login · v2` → `login-v2.html`), with its title, size and place in `canvas.json` |
+| `canvas_update_page` | `{ key, title?, html \| jsx \| path \| url?, viewport?, placement? }`: changes a page's content (of its own kind) or its entry; `null` clears a field                                                    |
+| `canvas_list_pages`  | the pages as the canvas shows them: key, title, kind, viewport, placement                                                                                                                                |
+| `canvas_remove_page` | `{ key }`: deletes the page's file and its entry                                                                                                                                                         |
+| `canvas_show`        | the canvas's address, and the canvas itself inline where the app shows MCP Apps                                                                                                                          |
+
+- **One canvas per folder.** Every agent session on the same folder shares
+  one viewer: a session uses the one already open on it, whether another
+  session or you started it (`design-kit canvas`), rather than opening
+  another. The open viewer is recorded in a per-user cache folder
+  (`~/.cache/design-kit/canvas-viewers`, or
+  `%LOCALAPPDATA%\design-kit\canvas-viewers`), never in your folder. A
+  viewer a session opened stays open while that session runs; the next call
+  of any other session opens it again. A `design-kit canvas` you start while
+  an agent's viewer is open runs beside it and says so: both show the same
+  folder, and agents keep using the first.
+- **Your moves are kept.** Pages and `canvas.json` are written as a person
+  would write them. Every write of `canvas.json` (a drag in the viewer, a
+  tool, `kit compose --canvas`) reads it again under a short lock
+  (`canvas.json.lock`), so what another process saved meanwhile is kept. A
+  lock is taken over only when its process is gone.
+- **Names stay in the folder.** File names are made from the title (letters,
+  digits and `-`), so a title like `../../x` gives `x.html` in the folder.
+  Names Windows keeps for devices (`con`, `prn`, `aux`, `nul`, `com1`–`com9`,
+  `lpt1`–`lpt9`, with any extension) are refused with why. A `path` already
+  inside the folder is put on the canvas where it is; any other is copied in.
+- **JSX.** `jsx` is written as a `.jsx` file and shown as a React page: a
+  module whose default export is the component, with React, `lucide-react`,
+  `recharts` and Tailwind classes available (see
+  [A canvas of a folder](#a-canvas-of-a-folder-design-kit-canvas)).
+- **MCP Apps.** In apps that show MCP Apps (`io.modelcontextprotocol/ui`:
+  Claude's web and desktop apps, VS Code Copilot, Goose…), `canvas_add_page`
+  and `canvas_show` also show the canvas in the conversation: the viewer with
+  every page inlined, read-only, as `canvas build` writes it
+  (`ui://design-kit/canvas`). Other apps get the address only.
+
+Composed mockups go there too: `design-kit kit compose --frame <id> … --canvas
+./artifacts` writes the page into the folder (as `<frame id>.html`, or as
+`--out` names it inside the folder) with the frame's size as its viewport in
+`canvas.json`. Composing the same frame again replaces that page.
+
+### Claude Code
+
+```bash
+claude mcp add design-kit-canvas -- npx -y @codepress/design-kit canvas mcp ./artifacts
+```
+
+### Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.design-kit-canvas]
+command = "npx"
+args = ["-y", "@codepress/design-kit", "canvas", "mcp", "./artifacts"]
+```
+
+### Cursor (`.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "design-kit-canvas": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@codepress/design-kit",
+        "canvas",
+        "mcp",
+        "${workspaceFolder}/artifacts"
+      ]
+    }
+  }
+}
+```
+
+A relative folder is resolved against the folder the agent starts the server
+in, which is the project for Claude Code and Codex.
+
+### Tell the agent (`AGENTS.md` / `CLAUDE.md`)
+
+```markdown
+## Mockups
+
+Write mockups, screens and diagrams as HTML (or JSX) into ./artifacts with the
+design-kit-canvas MCP tools (canvas_add_page, canvas_update_page): they appear
+on the canvas at once. Give each page the viewport it was drawn for, such as
+{ "width": 390, "height": 844 } for a phone, and tell me the address the tool
+answers with.
+```
+
+The same guidance ships as an agent skill in the package,
+`skills/canvas/SKILL.md`; copy it into `.claude/skills/canvas/` (or your
+agent's skills folder).
+
 ## Canvas (`@codepress/design-kit/canvas`)
 
 The canvas lays HTML pages out side by side on a surface you can pan and zoom,

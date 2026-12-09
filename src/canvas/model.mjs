@@ -7,7 +7,14 @@
 import nodePath from "node:path";
 
 import { discoverPages } from "./discover.mjs";
-import { layoutWritable, readLayout, saveLayout } from "./layout.mjs";
+import {
+  cleanPlacement,
+  cleanViewport,
+  layoutWritable,
+  readLayout,
+  saveLayout,
+  withLayoutLock,
+} from "./layout.mjs";
 import { displayPath } from "./paths.mjs";
 
 /** How the canvas is named when neither `--title` nor `canvas.json` names it. */
@@ -25,9 +32,18 @@ function defaultTitle(roots, urls) {
 export class CanvasModel {
   /**
    * @param {{ roots: object[], urls?: string[], layoutFile: string,
-   *   title?: string, cwd?: string }} options
+   *   title?: string, cwd?: string, lockOptions?: object }} options
    */
-  constructor({ roots, urls = [], layoutFile, title, cwd = process.cwd() }) {
+  constructor({
+    roots,
+    urls = [],
+    layoutFile,
+    title,
+    cwd = process.cwd(),
+    lockOptions = {},
+  }) {
+    /** `withLayoutLock`'s options (tests). */
+    this.lockOptions = lockOptions;
     this.roots = roots;
     this.urls = urls;
     this.layoutFile = layoutFile;
@@ -103,7 +119,11 @@ export class CanvasModel {
     if (layoutWritable(this.layoutRead.status) && this.unsaved.size) {
       if (this.heldFor === "unreadable") {
         try {
-          this.#write(new Map());
+          withLayoutLock(
+            this.layoutFile,
+            () => this.#write(new Map()),
+            this.lockOptions,
+          );
         } catch {
           // Still not writable: kept, and tried again on the next scan.
         }
@@ -204,15 +224,24 @@ export class CanvasModel {
    * read, where the move is kept in memory (see `unsaved`) and `heldFor`
    * says which.
    *
-   * The file is read again first, with no await before the write, so a move
-   * saved meanwhile by another `design-kit canvas` on the same folder, or an
-   * edit to the file, is kept rather than overwritten by this one.
+   * The file is read again first, with no await before the write, and both
+   * happen holding `canvas.json.lock` (`withLayoutLock`), so a move saved
+   * meanwhile by another process on the same folder (a viewer, an agent's
+   * tool), or an edit to the file, is kept rather than overwritten.
    */
   move(key, placement, carried = []) {
     const moves = new Map([
       [key, placement],
       ...carried.map((each) => [each.id, each.placement]),
     ]);
+    return withLayoutLock(
+      this.layoutFile,
+      () => this.#move(moves),
+      this.lockOptions,
+    );
+  }
+
+  #move(moves) {
     this.layoutRead = readLayout(this.layoutFile);
     const status = this.layoutRead.status;
     if (!layoutWritable(status)) {
@@ -227,16 +256,53 @@ export class CanvasModel {
     return { saved: true };
   }
 
-  /** Writes the layout with the held moves (if any) and then `moves`, in
-   *  canvas order so the order holds, and forgets the held moves. */
-  #write(moves) {
+  /**
+   * Sets or removes pages' entries in `canvas.json`: `changes` maps a key to
+   * `{ title?, viewport?, placement? }` (a field given as null is cleared,
+   * one left out is kept) or to null, which removes the entry. A key with no
+   * entry and no page found yet (a file of a kind this canvas does not show)
+   * gets one at the end. Returns what `move` does.
+   *
+   * Like `move`, the file is read again first, with no await before the
+   * write, so what a viewer saved meanwhile is kept.
+   */
+  updateEntries(changes) {
+    return withLayoutLock(
+      this.layoutFile,
+      () => this.#update(changes),
+      this.lockOptions,
+    );
+  }
+
+  #update(changes) {
+    this.layoutRead = readLayout(this.layoutFile);
+    const status = this.layoutRead.status;
+    if (!layoutWritable(status)) return { saved: false, heldFor: status };
+    if (this.unsaved.size && this.heldFor !== "unreadable") this.#drop();
+    this.#write(new Map(), changes);
+    return { saved: true };
+  }
+
+  /** Writes the layout with the held moves (if any), then `moves`, then
+   *  `changes` (see `updateEntries`), in canvas order so the order holds,
+   *  and forgets the held moves. */
+  #write(moves, changes = new Map()) {
     const all = new Map([...this.unsaved, ...moves]);
-    const pages = this.ordered().map(({ entry, page }) => {
-      const next = { ...(entry ?? { key: page.key }) };
-      const at = all.get(next.key);
+    const pages = [];
+    const listed = new Set();
+    for (const { entry, page } of this.ordered()) {
+      const key = entry?.key ?? page.key;
+      listed.add(key);
+      const change = changes.get(key);
+      if (change === null) continue;
+      const next = { ...(entry ?? { key }) };
+      const at = all.get(key);
       if (at) next.placement = { x: Math.round(at.x), y: Math.round(at.y) };
-      return next;
-    });
+      if (change) applyChange(next, change);
+      pages.push(next);
+    }
+    for (const [key, change] of changes)
+      if (change && !listed.has(key)) pages.push(applyChange({ key }, change));
     const layout = { ...this.layout, version: 1, pages };
     saveLayout(this.layoutFile, layout, this.layoutRead.status);
     this.#drop();
@@ -248,4 +314,21 @@ export class CanvasModel {
     this.unsaved.clear();
     this.heldFor = null;
   }
+}
+
+/** `change`'s fields set on (or, given as null, cleared from) `entry`. */
+function applyChange(entry, change) {
+  const fields = {
+    title: (value) =>
+      typeof value === "string" && value.trim() ? value.trim() : undefined,
+    viewport: cleanViewport,
+    placement: cleanPlacement,
+  };
+  for (const [field, clean] of Object.entries(fields)) {
+    if (!(field in change)) continue;
+    const value = change[field] === null ? undefined : clean(change[field]);
+    if (value === undefined) delete entry[field];
+    else entry[field] = value;
+  }
+  return entry;
 }

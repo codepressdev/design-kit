@@ -2,8 +2,8 @@
  * The `design-kit` command line: capture a design kit from a Storybook build
  * and a running app, and compose mockups from it. Run `design-kit --help`.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 
 import { ConfigError, loadConfig } from "./config.mjs";
 
@@ -65,6 +65,9 @@ const USAGE = `usage: design-kit <command> [options]
                     write the canvas as one HTML file that opens offline
   kit <info|find|show|compose> ...
                     look up and compose from a kit (\`design-kit kit --help\`)
+      kit compose … --canvas <folder> [--out <file in it>]
+                    write the composed page into a canvas folder, with the
+                    frame's size in its canvas.json
       [--kit <dir>]   default: DESIGN_KIT_DIR, the config's "out", ./design-kit
   validate          check design-kit.config.json against the v1 schema
       [--config <file>]
@@ -177,7 +180,120 @@ async function capturePagesCommand(argv) {
   });
 }
 
-async function kitCommand(argv, env) {
+/**
+ * `kit compose … --canvas <dir>`: `kit.mjs` ships alone inside every kit,
+ * so the canvas part is here. Takes `--canvas` (and `--out`) out of `argv`:
+ * the page is written into the canvas folder, as `--out` names it (inside
+ * the folder) or as `<frame id>.html`. Returns `{ argv, canvas }` with the
+ * `--out` the kit tool is given, or null when there is no `--canvas`.
+ */
+export function composeCanvasArgs(argv, cwd = process.cwd()) {
+  const at = argv.indexOf("--canvas");
+  if (at === -1) return null;
+  const dir = argv[at + 1];
+  if (dir === undefined || dir.startsWith("--"))
+    throw new ConfigError("--canvas needs a folder");
+  const rest = [...argv.slice(0, at), ...argv.slice(at + 2)];
+  if (!rest.includes("compose"))
+    throw new ConfigError("--canvas goes with kit compose");
+  const frameAt = rest.indexOf("--frame");
+  const frame = frameAt === -1 ? undefined : rest[frameAt + 1];
+  if (!frame) throw new ConfigError("compose needs --frame <id>");
+  const root = resolve(cwd, dir);
+  const outAt = rest.indexOf("--out");
+  let out;
+  if (outAt !== -1) {
+    if (rest[outAt + 1] === undefined)
+      throw new ConfigError("--out needs a value");
+    out = resolve(cwd, rest[outAt + 1]);
+    rest.splice(outAt, 2);
+  }
+  return { argv: rest, frame, root, out, dir };
+}
+
+/**
+ * Throws unless `out` is a file inside the canvas folder `root`, by real
+ * path (a link inside the folder to elsewhere does not count), with no part
+ * of its path a name Windows keeps for a device.
+ */
+async function checkCanvasOut(root, out, given) {
+  const { isInside, realPathOf, reservedDeviceName, reservedNameMessage } =
+    await import("./canvas/paths.mjs");
+  // Compared by real path: the folder and --out may be spelled through
+  // different links (/tmp and /private/tmp on macOS, a cwd reached by a
+  // linked folder), and a link inside the folder may lead out of it.
+  const realRoot = realPathOf(root);
+  const realOut = realPathOf(out);
+  const inside = relative(realRoot, realOut);
+  if (
+    !inside ||
+    inside.startsWith("..") ||
+    isAbsolute(inside) ||
+    !isInside(realRoot, realOut)
+  )
+    throw new ConfigError(
+      `--out ${relative(process.cwd(), out) || out} is not inside the canvas folder ${given}`,
+    );
+  // A link at the name (one that points nowhere yet included) would take
+  // the write wherever it points.
+  let link = false;
+  try {
+    link = lstatSync(out).isSymbolicLink();
+  } catch {
+    // Nothing there yet.
+  }
+  if (link)
+    throw new ConfigError(
+      `--out ${relative(process.cwd(), out) || out} is a link; give a file name in the canvas folder ${given}`,
+    );
+  for (const segment of inside.split(/[\\/]/))
+    if (reservedDeviceName(segment))
+      throw new ConfigError(reservedNameMessage(segment));
+}
+
+/** After a compose into a canvas: the page's entry in `canvas.json`, with
+ *  the frame's size as its viewport. */
+async function placeComposedPage({ root, out, frame, kitDir }, io) {
+  const { loadKit } = await import("./kit.mjs");
+  const row = loadKit(kitDir).byId?.get(frame);
+  const viewport =
+    Number.isFinite(row?.width) && row.width > 0
+      ? {
+          width: row.width,
+          ...(Number.isFinite(row?.height) && row.height > 0
+            ? { height: row.height }
+            : {}),
+        }
+      : null;
+  const { resolveRoots, layoutPath } = await import("./canvas/discover.mjs");
+  const { CanvasModel } = await import("./canvas/model.mjs");
+  const { toKey, realPathOf } = await import("./canvas/paths.mjs");
+  const { roots } = resolveRoots([root]);
+  const model = new CanvasModel({
+    roots,
+    layoutFile: layoutPath(roots),
+  });
+  model.scan();
+  // By real path, as checkCanvasOut compared them.
+  const key = toKey(relative(realPathOf(root), realPathOf(out)));
+  const result = model.updateEntries(
+    new Map([[key, viewport ? { viewport } : {}]]),
+  );
+  if (!result.saved)
+    io.err(
+      `design-kit: ${key} is in the canvas folder, but canvas.json could not take its size (${result.heldFor})`,
+    );
+  else
+    io.out(
+      `on the canvas as ${key}${viewport ? ` at ${viewport.width}×${viewport.height ?? "auto"}` : ""}`,
+    );
+}
+
+async function kitCommand(
+  argv,
+  env,
+  io = { out: console.log, err: console.error },
+) {
   const { run } = await import("./kit.mjs");
   let defaultDir = resolve("design-kit");
   if (!argv.includes("--kit") && !env.DESIGN_KIT_DIR) {
@@ -189,7 +305,27 @@ async function kitCommand(argv, env) {
     }
     if (!existsSync(defaultDir)) defaultDir = process.cwd();
   }
-  return run(argv, undefined, env, defaultDir);
+  const canvas = composeCanvasArgs(argv);
+  if (!canvas) return run(argv, undefined, env, defaultDir);
+  const { titleFileName } = await import("./canvas/pages.mjs");
+  let out = canvas.out;
+  if (!out) {
+    try {
+      out = resolve(canvas.root, titleFileName(canvas.frame, ".html"));
+    } catch (error) {
+      throw new ConfigError(error.message);
+    }
+  }
+  await checkCanvasOut(canvas.root, out, canvas.dir);
+  mkdirSync(dirname(out), { recursive: true });
+  const code = run([...canvas.argv, "--out", out], undefined, env, defaultDir);
+  if (code !== 0) return code;
+  const kitAt = argv.indexOf("--kit");
+  const kitDir = resolve(
+    kitAt !== -1 ? argv[kitAt + 1] : (env.DESIGN_KIT_DIR ?? defaultDir),
+  );
+  await placeComposedPage({ ...canvas, out, kitDir }, io);
+  return 0;
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env) {

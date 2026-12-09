@@ -30,6 +30,7 @@ export async function buildCanvasHtml({
   viewerDir,
   cwd,
   frameCheck = checkFraming,
+  headExtra,
 }) {
   const model = new CanvasModel({ roots, urls, layoutFile, title, cwd });
   model.scan();
@@ -81,6 +82,7 @@ export async function buildCanvasHtml({
       ...(Object.keys(runtimes).length ? { runtimes } : {}),
     },
     assets,
+    headExtra,
   });
   return { html, state, failed };
 }

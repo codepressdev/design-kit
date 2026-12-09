@@ -60,9 +60,10 @@ const FAVICON =
 /**
  * The viewer's HTML. `config` is what the bundle reads at start
  * (`cpc-viewer-config`); live, the bundle and stylesheet load from the
- * server, and with `assets` (an export) both are inlined.
+ * server, and with `assets` (an export) both are inlined. `headExtra` is
+ * markup put at the end of `<head>`, before the viewer runs.
  */
-export function viewerHtml({ title, config, assets }) {
+export function viewerHtml({ title, config, assets, headExtra = "" }) {
   const head = assets
     ? `<style>${assets.css.replace(/<\/style/gi, "<\\/style")}</style>`
     : '<link rel="stylesheet" href="/_canvas/viewer.css">';
@@ -79,7 +80,7 @@ export function viewerHtml({ title, config, assets }) {
 ${assets ? `<meta name="${EXPORT_MARK}" content="1">\n` : ""}<title>${escapeHtml(title)} · canvas</title>
 <link rel="icon" href="${FAVICON}">
 ${head}
-</head>
+${headExtra ? `${headExtra}\n` : ""}</head>
 <body>
 <div id="cpv-root"></div>
 <script type="application/json" id="cpc-viewer-config">${scriptJson(config)}</script>

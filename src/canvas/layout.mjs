@@ -17,6 +17,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import nodePath from "node:path";
@@ -31,14 +32,16 @@ export const layoutWritable = (status) => !UNWRITTEN.has(status);
 
 const finite = (value) => typeof value === "number" && Number.isFinite(value);
 
-function cleanPlacement(value) {
+/** `{ x, y }` rounded, or undefined when `value` is not a point. */
+export function cleanPlacement(value) {
   if (!value || typeof value !== "object") return undefined;
   return finite(value.x) && finite(value.y)
     ? { x: Math.round(value.x), y: Math.round(value.y) }
     : undefined;
 }
 
-function cleanViewport(value) {
+/** `{ width, height? }` rounded, or undefined when `value` has no width. */
+export function cleanViewport(value) {
   if (!value || typeof value !== "object") return undefined;
   if (!finite(value.width) || value.width <= 0) return undefined;
   const viewport = { width: Math.round(value.width) };
@@ -189,4 +192,86 @@ export function saveLayout(file, layout, status) {
   }
   writeFileAtomic(file, serializeLayout(layout));
   return true;
+}
+
+/** How long a writer waits for another's `canvas.json` lock, and how old a
+ *  lock is when it is taken as left by a writer that died holding it (a
+ *  write holds it for milliseconds). */
+export const LAYOUT_LOCK_WAIT_MS = 3_000;
+export const LAYOUT_LOCK_STALE_MS = 2_000;
+
+/**
+ * Runs `fn` holding `<file>.lock`, so the read, change and write of
+ * `canvas.json` by one process (a viewer saving a drag, an agent's tool,
+ * `kit compose --canvas`) never interleaves with another's: each reads what
+ * the one before it wrote. The lock holds its owner's pid and a token: it
+ * is taken from its owner only when older than `staleMs` and that process
+ * is gone, and an owner removes it only while it still holds its token.
+ * After `waitMs` the write goes ahead without it rather than fail.
+ */
+export function withLayoutLock(
+  file,
+  fn,
+  {
+    waitMs = LAYOUT_LOCK_WAIT_MS,
+    staleMs = LAYOUT_LOCK_STALE_MS,
+    wait = sleepSync,
+    alive = processRunning,
+  } = {},
+) {
+  const lock = `${file}.lock`;
+  const token = `${process.pid}:${Math.random().toString(36).slice(2)}`;
+  const started = Date.now();
+  let held = false;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      writeFileSync(lock, token, { flag: "wx" });
+      held = true;
+      break;
+    } catch (error) {
+      // No folder to lock in, or none writable: nothing to wait for.
+      if (error?.code !== "EEXIST") break;
+    }
+    let age = 0;
+    let holder = "";
+    try {
+      age = Date.now() - statSync(lock).mtimeMs;
+      holder = readFileSync(lock, "utf8");
+    } catch {
+      continue; // released meanwhile
+    }
+    const pid = Number.parseInt(holder, 10);
+    if (age > staleMs && !(Number.isInteger(pid) && alive(pid))) {
+      // Its writer is gone; removed only if it is still that writer's.
+      try {
+        if (readFileSync(lock, "utf8") === holder) rmSync(lock);
+      } catch {
+        // Released meanwhile.
+      }
+      continue;
+    }
+    if (Date.now() - started >= waitMs) break;
+    wait(Math.min(5 * attempt, 50));
+  }
+  try {
+    return fn();
+  } finally {
+    if (held) {
+      try {
+        if (readFileSync(lock, "utf8") === token) rmSync(lock);
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+}
+
+/** Whether process `pid` runs (one of another user's counts). */
+function processRunning(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
 }

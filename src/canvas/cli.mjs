@@ -1,6 +1,7 @@
 /**
  * `design-kit canvas [paths|urls…]` and `design-kit canvas build`.
  */
+import { mkdirSync, statSync } from "node:fs";
 import nodePath from "node:path";
 
 import { ConfigError } from "../config.mjs";
@@ -9,6 +10,7 @@ import { displayPath } from "./paths.mjs";
 
 export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n>] [--open] [--title <text>]
        design-kit canvas build [paths|urls…] --out <file.html> [--title <text>]
+       design-kit canvas mcp [folder] [--port <n>]
 
   canvas            serve a canvas of a folder's pages at http://127.0.0.1:4747
                     (or the next free port), reloading as files change. Pages:
@@ -21,7 +23,14 @@ export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n
       --open        open the canvas in your browser
       --title       the canvas's name (default: canvas.json's, else the folder's)
   canvas build      write the canvas as one self-contained HTML file that
-                    opens offline, with no server`;
+                    opens offline, with no server
+  canvas mcp [folder] [--port <n>]
+                    an MCP server (stdio) for agents: canvas_add_page,
+                    canvas_update_page, canvas_list_pages, canvas_remove_page
+                    and canvas_show write pages into the folder (made if
+                    missing; default .). The first call opens the canvas on
+                    127.0.0.1 if none is open on the folder, and every
+                    answer gives its address`;
 
 /** Splits `argv` into positionals and the options `spec` names. */
 export function parseCanvasArgs(argv, spec) {
@@ -114,17 +123,14 @@ export async function canvasCommand(argv, io = {}) {
     return 0;
   }
 
+  if (argv[0] === "mcp") return mcpCommand(argv.slice(1), io, { cwd, err });
+
   const { options, positionals } = parseCanvasArgs(argv, {
     port: "value",
     open: "flag",
     title: "value",
   });
-  const port = options.port === undefined ? undefined : Number(options.port);
-  if (
-    port !== undefined &&
-    !(Number.isInteger(port) && port >= 0 && port < 65536)
-  )
-    throw new ConfigError("--port takes a port number");
+  const port = portOption(options.port);
   const { roots, urls } = rootsOf(positionals, cwd);
   const { DEFAULT_PORT, startCanvasServer } = await import("./server.mjs");
   const asked = port ?? DEFAULT_PORT;
@@ -154,16 +160,113 @@ export async function canvasCommand(argv, io = {}) {
     const { openBrowserUrl } = await import("../annotate-cli.mjs");
     openBrowserUrl(server.url);
   }
+  // A canvas of one folder is where agents' tools on that folder look
+  // first, so they add pages to this one rather than open another.
+  // A server the caller keeps (`waitForExit: false`, tests) is registered
+  // only in the registry folder it names.
+  const registered =
+    roots.length === 1 &&
+    roots[0].type === "dir" &&
+    !urls.length &&
+    (io.waitForExit !== false || io.registry)
+      ? await registerViewer(roots[0].real, server, io.registry)
+      : {};
+  const claim = registered.claim ?? null;
+  // Both show the same folder; agents keep adding pages through the first.
+  if (registered.other)
+    out(
+      `  another canvas is open on this folder at ${registered.other}; agents' pages go there, and show here too`,
+    );
   io.onServer?.(server);
   if (io.waitForExit === false) return 0;
   await new Promise((resolve) => {
     const stop = () => {
       for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
         process.off(signal, stop);
+      claim?.release();
       server.close().then(resolve);
     };
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
       process.on(signal, stop);
   });
+  return 0;
+}
+
+function portOption(value) {
+  const port = value === undefined ? undefined : Number(value);
+  if (
+    port !== undefined &&
+    !(Number.isInteger(port) && port >= 0 && port < 65536)
+  )
+    throw new ConfigError("--port takes a port number");
+  return port;
+}
+
+/**
+ * Records `server` as the viewer of `rootReal` unless another viewer
+ * already is. Resolves `{ claim }` (released on stop), `{ other }` (the
+ * address of the viewer already open, which agents keep using) or `{}`.
+ */
+async function registerViewer(rootReal, server, registry) {
+  try {
+    const { findOrClaimViewer } = await import("./registry.mjs");
+    const found = await findOrClaimViewer(rootReal, {
+      startWaitMs: 0,
+      ...(registry ? { dir: registry } : {}),
+    });
+    if (found.url) return { other: found.url };
+    if (!found.claim) return {};
+    if (found.claim.ready(server.url, server.port))
+      return { claim: found.claim };
+    found.claim.release();
+    return {};
+  } catch {
+    return {}; // the registry is a convenience; the canvas runs without it
+  }
+}
+
+/**
+ * `design-kit canvas mcp [folder]`: the MCP server on stdin/stdout. `io`
+ * may carry `stdin`/`stdout` (tests), `registry` and `viewerDir`. Resolves
+ * once stdin ends, after closing the viewer it started.
+ */
+async function mcpCommand(argv, io, { cwd, err }) {
+  const { options, positionals } = parseCanvasArgs(argv, { port: "value" });
+  const port = portOption(options.port);
+  if (positionals.length > 1)
+    throw new ConfigError(`canvas mcp takes one folder\n\n${CANVAS_USAGE}`);
+  const folder = nodePath.resolve(cwd, positionals[0] ?? ".");
+  try {
+    mkdirSync(folder, { recursive: true });
+  } catch (error) {
+    throw new ConfigError(`${positionals[0]}: ${error.message}`);
+  }
+  if (!statSync(folder).isDirectory())
+    throw new ConfigError(`${positionals[0]} is not a folder`);
+  const { roots } = rootsOf([folder], cwd);
+  const { CanvasSession, createMcpHandler, serveStdio } =
+    await import("./mcp.mjs");
+  const session = new CanvasSession({
+    root: roots[0],
+    cwd,
+    ...(port === undefined ? {} : { port }),
+    viewerDir: io.viewerDir,
+    ...(io.registry ? { registry: io.registry } : {}),
+    log: (line) => err(`design-kit canvas: ${line}`),
+  });
+  const handler = createMcpHandler({ session });
+  const stop = () => session.close().then(() => process.exit(0));
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const signal of signals) process.on(signal, stop);
+  try {
+    await serveStdio({
+      handler,
+      input: io.stdin ?? process.stdin,
+      output: io.stdout ?? process.stdout,
+    });
+  } finally {
+    for (const signal of signals) process.off(signal, stop);
+    await session.close();
+  }
   return 0;
 }
