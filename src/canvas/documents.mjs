@@ -89,22 +89,106 @@ const RUNTIME_PAGE_STYLE = {
     'html{color-scheme:light}html,body{margin:0;background:#fff}#root{padding:24px;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}#root>svg{display:block;margin:0 auto;max-width:100%;height:auto}',
 };
 
+/** The attribute that marks an exported JSX page's compiled code. */
+export const ARTIFACT_ATTR = "data-cpc-artifact";
+
+/** What the JSX runtime calls an exported page's compiled code. */
+export const ARTIFACT_GLOBAL = "__designKitArtifact";
+
+/** The parameters compiled code runs with (the runtime's `runArtifact`). */
+const ARTIFACT_PARAMS = ["require", "module", "exports"];
+
+/**
+ * `code` (JavaScript) made safe inside an inline `<script>`: each `<` that
+ * starts `<!--`, `<script` or `</script` is written `\x3C`, so the HTML
+ * parser neither ends the script there nor reads the rest differently. In
+ * a string, a template or a regular expression `\x3C` is `<`, so the code
+ * means what it did; anywhere else the result no longer parses, which
+ * `exportedJsx` checks.
+ */
+export function inlineScriptCode(code) {
+  return String(code).replace(/<(?=!--|\/?script)/gi, "\\x3C");
+}
+
+/** The message parsing `code` as a function body gives, or null: `new
+ *  Function` only parses it here, it never runs. */
+function parseError(code) {
+  try {
+    // eslint-disable-next-line no-new-func
+    new Function(...ARTIFACT_PARAMS, code);
+    return null;
+  } catch (error) {
+    return String(error?.message ?? error);
+  }
+}
+
+/**
+ * A JSX page compiled for an export, with `compileArtifact` (the JSX
+ * runtime's own compiler, in Node): `compiled`, what the runtime would have
+ * found compiling it (a syntax error, unsupported imports, or code that
+ * does not load), and `script`, the code as a function for the page's
+ * inline script, or null when there is none to run. The runtime then shows
+ * the same cards it shows live, without eval.
+ */
+export function exportedJsx(file, source, compileArtifact) {
+  const typescript = /\.tsx?$/i.test(file);
+  const result = compileArtifact(source, { typescript });
+  if (!result.ok)
+    return { compiled: { ok: false, error: result.error }, script: null };
+  if (result.unsupported.length)
+    return {
+      compiled: { ok: true, unsupported: result.unsupported },
+      script: null,
+    };
+  const loadError = parseError(result.code);
+  if (loadError)
+    return {
+      compiled: { ok: true, unsupported: [], loadError },
+      script: null,
+    };
+  const code = inlineScriptCode(result.code);
+  if (parseError(code))
+    return {
+      compiled: {
+        ok: true,
+        unsupported: [],
+        loadError: `${file} has "</script" or "<!--" outside a string, which an exported page cannot hold; put it in a string.`,
+      },
+      script: null,
+    };
+  return {
+    compiled: { ok: true, unsupported: [] },
+    script: `window.${ARTIFACT_GLOBAL} = function (${ARTIFACT_PARAMS.join(", ")}) {\n${code}\n};`,
+  };
+}
+
 /**
  * The page a JSX or Mermaid file runs in: its source (as JSON, so no text
  * in it can end the script) and the runtime that draws it, from `src`
- * (live), or the export's placeholder.
+ * (live), or the export's placeholder. `compileArtifact` (an export) puts a
+ * JSX page in compiled (`exportedJsx`).
  */
-function runtimeDocument(page, source, runtimeSrc) {
+function runtimeDocument(page, source, runtimeSrc, compileArtifact) {
   const name = runtimeFor(page.kind);
   const file = page.file ? nodePath.basename(page.file) : page.key;
   const src = runtimeSrc ? ` src="${escapeHtml(runtimeSrc)}"` : "";
+  const exported =
+    name === "jsx" && compileArtifact
+      ? exportedJsx(file, source, compileArtifact)
+      : null;
+  const data = exported
+    ? { file, source, compiled: exported.compiled }
+    : { file, source };
+  const artifact = exported?.script
+    ? `<script ${ARTIFACT_ATTR}>${exported.script}</script>\n`
+    : "";
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(page.title)}</title>
 <style>${RUNTIME_PAGE_STYLE[name]}</style>
-<script type="application/json" id="cpc-page-source">${scriptJson({ file, source })}</script>
+<script type="application/json" id="cpc-page-source">${scriptJson(data)}</script>
 </head><body><div id="root"></div>
-<script${src} ${RUNTIME_ATTR}="${name}"></script>
+${artifact}<script${src} ${RUNTIME_ATTR}="${name}"></script>
 </body></html>`;
 }
 
@@ -221,11 +305,19 @@ function inlineCssUrls(css, dir, resolveAsset) {
  * at, put in a `<base>` so relative files load; `inline` (an export) puts
  * those files in the document instead. `rootReal` is the real path of the
  * page's root. `runtimeSrc(name)` (live) is where a JSX or Mermaid page
- * loads its runtime from.
+ * loads its runtime from. `compileArtifact` (an export) is the JSX
+ * compiler (`jsxCompiler()`), which puts a JSX page in compiled.
  */
 export function pageDocument(
   page,
-  { baseHref, fileHref, inline = false, rootReal, runtimeSrc } = {},
+  {
+    baseHref,
+    fileHref,
+    inline = false,
+    rootReal,
+    runtimeSrc,
+    compileArtifact,
+  } = {},
 ) {
   // A page that has become the sign-in file since it was found is never read.
   if (page.file && isPrivatePath(page.file))
@@ -255,6 +347,7 @@ export function pageDocument(
         page,
         readFileSync(page.file, "utf8"),
         inline ? null : (runtimeSrc?.(runtimeFor(page.kind)) ?? null),
+        inline ? compileArtifact : undefined,
       );
     default:
       return null;

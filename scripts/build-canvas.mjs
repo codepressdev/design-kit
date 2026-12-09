@@ -19,7 +19,10 @@
  *   `canvas build` read with Node's own zlib. They hold React, react-dom,
  *   lucide-react, recharts, Tailwind's browser build and sucrase, and
  *   Mermaid: about 1.8 MB and 3 MB as scripts, which would not fit the
- *   package's size budget uncompressed.
+ *   package's size budget uncompressed;
+ * - `runtime/jsx-compile.mjs`, the same JSX compiler for Node (sucrase
+ *   bundled in, about 300 KB), with which `canvas build` and the MCP App
+ *   compile each JSX page ahead of time, so the page runs without eval.
  *
  * `buildCanvas({ outdir, declarations: false })` is what the canvas's tests
  * load the modules from: the same bundle, without the declarations.
@@ -83,6 +86,7 @@ export async function buildCanvas({
   copyFileSync(join(src, "canvas.css"), join(outdir, "canvas.css"));
   await buildViewer({ outdir });
   await buildRuntimes({ outdir });
+  await buildCompiler({ outdir });
   if (declarations) {
     execFileSync(
       process.execPath,
@@ -171,6 +175,32 @@ export async function buildRuntimes({
     );
   }
   return dir;
+}
+
+/**
+ * The JSX compiler for Node: `runtime/jsx-compile.mjs` in `outdir`, the JSX
+ * runtime's `compile.mjs` with sucrase bundled in, one ES module. `canvas
+ * build` and the MCP App compile each JSX page with it, so the page runs
+ * without eval, and the package still needs no runtime dependency.
+ */
+export async function buildCompiler({
+  outdir = join(root, "dist", "canvas"),
+} = {}) {
+  const { build } = await import("esbuild");
+  const file = join(outdir, "runtime", "jsx-compile.mjs");
+  mkdirSync(dirname(file), { recursive: true });
+  await build({
+    entryPoints: [join(runtime, "compile.mjs")],
+    outfile: file,
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    target: "node20",
+    minify: true,
+    legalComments: "eof",
+    logLevel: "warning",
+  });
+  return file;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

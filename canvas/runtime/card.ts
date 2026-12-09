@@ -118,19 +118,69 @@ export function excerpt(
   return out;
 }
 
+/**
+ * What an exported canvas found when it compiled a JSX page ahead of time:
+ * a syntax error, the imports it does not bundle, or code that compiled
+ * but cannot load (`loadError`, the message running it would give). Its
+ * code, when it loads, is in the page as `window.__designKitArtifact`.
+ */
+export type Precompiled =
+  | {
+      ok: false;
+      error: { message: string; line: number | null; column: number | null };
+    }
+  | { ok: true; unsupported: string[]; loadError?: string };
+
+export interface PageSource {
+  file: string;
+  source: string;
+  /** Set in an exported canvas only. */
+  compiled?: Precompiled;
+}
+
+function precompiled(value: unknown): Precompiled | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const given = value as Record<string, unknown>;
+  if (given.ok === false && given.error && typeof given.error === "object") {
+    const error = given.error as Record<string, unknown>;
+    return {
+      ok: false,
+      error: {
+        message: String(error.message ?? "syntax error"),
+        line: typeof error.line === "number" ? error.line : null,
+        column: typeof error.column === "number" ? error.column : null,
+      },
+    };
+  }
+  if (given.ok === true)
+    return {
+      ok: true,
+      unsupported: Array.isArray(given.unsupported)
+        ? given.unsupported.map(String)
+        : [],
+      ...(typeof given.loadError === "string"
+        ? { loadError: given.loadError }
+        : {}),
+    };
+  return undefined;
+}
+
 /** The page's own source and file name, put in the page by the canvas. */
-export function readSource(): { file: string; source: string } | null {
+export function readSource(): PageSource | null {
   const node = document.getElementById("cpc-page-source");
   if (!node?.textContent) return null;
   try {
     const parsed = JSON.parse(node.textContent) as {
       file?: unknown;
       source?: unknown;
+      compiled?: unknown;
     };
     if (typeof parsed.source !== "string") return null;
+    const compiled = precompiled(parsed.compiled);
     return {
       file: typeof parsed.file === "string" ? parsed.file : "page",
       source: parsed.source,
+      ...(compiled ? { compiled } : {}),
     };
   } catch {
     return null;

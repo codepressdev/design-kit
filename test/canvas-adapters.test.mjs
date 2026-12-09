@@ -23,6 +23,7 @@ import { connect as netConnect, isIP } from "node:net";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { brotliCompressSync } from "node:zlib";
 
 import { createElement } from "react";
@@ -34,6 +35,7 @@ import {
   compileArtifact,
   evaluateArtifact,
   pickComponent,
+  runArtifact,
 } from "../canvas/runtime/compile.mjs";
 import { pastedFileName, pastedKind } from "../canvas/viewer/paste.ts";
 import { withRuntimes } from "../canvas/viewer/runtimes.ts";
@@ -45,7 +47,12 @@ import {
   mermaidTitle,
   resolveRoots,
 } from "../src/canvas/discover.mjs";
-import { pageDocument } from "../src/canvas/documents.mjs";
+import {
+  ARTIFACT_GLOBAL,
+  exportedJsx,
+  inlineScriptCode,
+  pageDocument,
+} from "../src/canvas/documents.mjs";
 import {
   askPinned,
   checkFraming,
@@ -55,6 +62,7 @@ import {
   PRIVATE_ADDRESS_REASON,
 } from "../src/canvas/framing.mjs";
 import { startCanvasServer, uploadName } from "../src/canvas/server.mjs";
+import { buildCompiler } from "../scripts/build-canvas.mjs";
 
 const React = await import("react");
 
@@ -861,8 +869,14 @@ test("canvas build puts each page runtime in the file once, and asks each URL", 
   assert.deepEqual(Object.keys(config.runtimes), ["jsx"]);
   assert.equal(config.runtimes.jsx, "/* jsx runtime */ window.ran = 1;");
   assert.equal(result.html.split("/* jsx runtime */").length, 2);
-  for (const key of ["a.jsx", "b.jsx"])
+  for (const key of ["a.jsx", "b.jsx"]) {
     assert.match(config.docs[key], /<script data-cpc-runtime="jsx"><\/script>/);
+    // Compiled in Node, its code a script before the runtime's.
+    assert.match(
+      config.docs[key],
+      /<script data-cpc-artifact>window\.__designKitArtifact = function \(require, module, exports\) \{[\s\S]*\};<\/script>\n<script data-cpc-runtime="jsx">/,
+    );
+  }
   const link = config.state.pages.find((page) => page.key === "site.url");
   assert.equal(link.frame, "refused");
   // Pages without a runtime add none.
@@ -901,4 +915,123 @@ test("canvas build never asks a private address a .url file names", async () => 
     assert.equal(page.frameReason, PRIVATE_ADDRESS_REASON, page.key);
   }
   assert.deepEqual(forbidden.hits, []);
+});
+
+/** Runs an exported page's script as its frame would, and renders the
+ *  component it defines. */
+function renderExported(script) {
+  const window = {};
+  // eslint-disable-next-line no-new-func
+  new Function("window", script)(window);
+  const Component = pickComponent(
+    runArtifact(window[ARTIFACT_GLOBAL], ARTIFACT_MODULES),
+  );
+  return renderToStaticMarkup(createElement(Component));
+}
+
+const ARTIFACT_MODULES = {
+  react: asModule(React),
+  "react/jsx-runtime": asModule(await import("react/jsx-runtime")),
+};
+
+test("an exported JSX page is compiled in Node into one script whose text cannot end it", () => {
+  const source = `const NOTE = "<!-- note --> <script>window.injected = 1</script>";
+// a comment saying </SCRIPT> and <!--
+const END = \`</script>\${""} and <!--\`;
+export default function Text() {
+  return <p>{NOTE}|{END}|{String(/<\\/script>/i.test("</script>"))}</p>;
+}
+`;
+  const { compiled, script } = exportedJsx("text.jsx", source, compileArtifact);
+  assert.deepEqual(compiled, { ok: true, unsupported: [] });
+  assert.doesNotMatch(script, /<!--|<\/?script/i);
+  assert.equal(
+    renderExported(script),
+    "<p>&lt;!-- note --&gt; &lt;script&gt;window.injected = 1&lt;/script&gt;|&lt;/script&gt; and &lt;!--|true</p>",
+  );
+  // A typed page compiles as TypeScript.
+  const typed = exportedJsx("typed.tsx", TYPED_TSX, compileArtifact);
+  assert.deepEqual(typed.compiled, { ok: true, unsupported: [] });
+  assert.match(renderExported(typed.script), /Typed list/);
+  // Only `<` that would open `<!--`, `<script` or `</script` changes.
+  assert.equal(
+    inlineScriptCode('a < b; "</Script><!--<scripted"; x<y'),
+    'a < b; "\\x3C/Script>\\x3C!--\\x3Cscripted"; x<y',
+  );
+});
+
+test("an exported JSX page that cannot run carries what the runtime's card says, and no script", () => {
+  const broken = exportedJsx(
+    "broken.jsx",
+    "export default function B() {\n  const total = 1 +;\n  return <p>{total}</p>;\n}\n",
+    compileArtifact,
+  );
+  assert.equal(broken.script, null);
+  assert.equal(broken.compiled.ok, false);
+  assert.equal(broken.compiled.error.line, 2);
+  const lodash = exportedJsx(
+    "sorted.jsx",
+    'import _ from "lodash";\nexport default function S() { return <p>{_.sum([1])}</p>; }\n',
+    compileArtifact,
+  );
+  assert.deepEqual(lodash, {
+    compiled: { ok: true, unsupported: ["lodash"] },
+    script: null,
+  });
+  // Compiles, but does not load: as live, where running it throws.
+  const twice = exportedJsx(
+    "twice.jsx",
+    "const a = 1;\nconst a = 2;\nexport default function A() { return <p>{a}</p>; }\n",
+    compileArtifact,
+  );
+  assert.equal(twice.script, null);
+  assert.match(twice.compiled.loadError, /already been declared/);
+  // `</script` outside a string cannot be put in a page as it is.
+  const outside = exportedJsx(
+    "outside.jsx",
+    "const n = 1 </script/.source.length;\nexport default function N() { return <p>{n}</p>; }\n",
+    compileArtifact,
+  );
+  assert.equal(outside.script, null);
+  assert.match(outside.compiled.loadError, /outside a string/);
+});
+
+test("a JSX page's document is compiled in an export and left to the runtime live", () => {
+  const dir = folder("doc");
+  const file = nodePath.join(dir, "hello.jsx");
+  writeFileSync(file, "export default function H() { return <p>hi</p>; }\n");
+  const page = { kind: "jsx", key: "hello.jsx", title: "Hello", file };
+  const exported = pageDocument(page, {
+    inline: true,
+    rootReal: dir,
+    compileArtifact,
+  });
+  const source = JSON.parse(
+    /<script type="application\/json" id="cpc-page-source">([\s\S]*?)<\/script>/.exec(
+      exported,
+    )[1],
+  );
+  assert.deepEqual(source.compiled, { ok: true, unsupported: [] });
+  assert.equal(exported.match(/<script data-cpc-artifact>/g).length, 1);
+  const live = pageDocument(page, {
+    runtimeSrc: (name) => `/_canvas/runtime/${name}.js`,
+    compileArtifact,
+  });
+  assert.doesNotMatch(live, /data-cpc-artifact|"compiled"/);
+  assert.match(
+    live,
+    /<script src="\/_canvas\/runtime\/jsx\.js" data-cpc-runtime="jsx">/,
+  );
+});
+
+test("the JSX compiler's build for Node runs with no package beside it", async () => {
+  // Outside the package: a bare import it still made would not resolve.
+  const file = await buildCompiler({ outdir: folder("compiler") });
+  const built = await import(pathToFileURL(file).href);
+  const result = built.compileArtifact(
+    'import { Plus } from "lucide-react";\nexport default () => <Plus />;\n',
+  );
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.imports, ["react/jsx-runtime", "lucide-react"]);
+  assert.deepEqual(result.unsupported, []);
 });

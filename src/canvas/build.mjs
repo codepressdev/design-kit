@@ -5,8 +5,11 @@
  * network. Pages keep their saved placements; nothing is moved or added.
  *
  * A JSX or Mermaid page's runtime is put in the file once, however many
- * pages use it; the viewer gives it to each of their frames. Each URL page's
- * site is asked whether it may be framed, as the live canvas does.
+ * pages use it; the viewer gives it to each of their frames. A JSX page is
+ * compiled here, in Node, and its code put in its page as a script, so it
+ * runs where a Content-Security-Policy forbids eval (an MCP Apps host).
+ * Each URL page's site is asked whether it may be framed, as the live
+ * canvas does.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import nodePath from "node:path";
@@ -14,7 +17,7 @@ import nodePath from "node:path";
 import { pageDocument } from "./documents.mjs";
 import { checkFraming } from "./framing.mjs";
 import { CanvasModel } from "./model.mjs";
-import { runtimeAsset, runtimeFor } from "./runtime.mjs";
+import { jsxCompiler, runtimeAsset, runtimeFor } from "./runtime.mjs";
 import { SHARE_URL } from "./server.mjs";
 import { viewerAssets, viewerHtml } from "./viewer-shell.mjs";
 
@@ -61,6 +64,10 @@ export async function buildCanvasHtml({
       docs[entry.key] = pageDocument(page, {
         inline: true,
         rootReal: roots[page.root].real,
+        compileArtifact:
+          runtime === "jsx"
+            ? (await jsxCompiler(assets.dir)).compileArtifact
+            : undefined,
       });
     } catch (error) {
       failed.push({ key: entry.key, reason: String(error?.message ?? error) });

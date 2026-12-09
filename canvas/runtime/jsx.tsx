@@ -3,7 +3,9 @@
  * artifact inside its page's sandboxed frame, offline. It carries React,
  * react-dom, lucide-react, recharts and Tailwind's browser build, compiles
  * the page's source (`#cpc-page-source`) with sucrase and mounts its
- * default-exported component in `#root`.
+ * default-exported component in `#root`. In an exported canvas the page
+ * comes compiled (`canvas build` compiles it in Node), so the runtime runs
+ * it without eval.
  *
  * Only a JSX or TSX page loads it (the canvas server serves it, or an
  * exported canvas inlines it once), so other pages and the viewer never do.
@@ -26,6 +28,7 @@ import {
   compileArtifact,
   evaluateArtifact,
   pickComponent,
+  runArtifact,
 } from "./compile.mjs";
 
 const MODULES: Record<string, unknown> = {
@@ -73,6 +76,22 @@ function ErrorCard({ error }: { error: unknown }) {
   return <div ref={ref} />;
 }
 
+declare global {
+  interface Window {
+    /** An exported JSX page's compiled code, put in the page by the canvas. */
+    __designKitArtifact?: Parameters<typeof runArtifact>[0];
+  }
+}
+
+/** The exported page's code as a function, or what kept it from loading. */
+function exportedArtifact(loadError: string | undefined) {
+  if (loadError) throw new Error(loadError);
+  const run = window.__designKitArtifact;
+  if (typeof run !== "function")
+    throw new Error("The page's compiled code did not load.");
+  return run;
+}
+
 function start() {
   const root = document.getElementById("root") ?? document.body;
   const page = readSource();
@@ -84,7 +103,11 @@ function start() {
     return;
   }
   const typescript = /\.tsx?$/i.test(page.file);
-  const compiled = compileArtifact(page.source, { typescript });
+  // An exported canvas compiled the page already, and put its code in the
+  // page as a function: no eval, so it runs where a policy forbids it (an
+  // MCP Apps host). Live, the page is compiled here.
+  const compiled =
+    page.compiled ?? compileArtifact(page.source, { typescript });
   if (!compiled.ok) {
     const { message, line, column } = compiled.error;
     showCard(root, {
@@ -119,7 +142,9 @@ function start() {
   let Component: React.ElementType | null;
   try {
     Component = pickComponent(
-      evaluateArtifact(compiled.code, MODULES),
+      "code" in compiled
+        ? evaluateArtifact(compiled.code, MODULES)
+        : runArtifact(exportedArtifact(compiled.loadError), MODULES),
     ) as React.ElementType | null;
   } catch (error) {
     renderErrorCard(root, error);

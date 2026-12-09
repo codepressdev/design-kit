@@ -5,7 +5,9 @@
  * `pnpm run build:canvas` must have written first), and none of the tests or
  * fixtures, and the local canvas (its server, the prebuilt viewer
  * bundle, `dist/canvas/viewer.js`, and the page runtimes JSX and Mermaid
- * pages load, `dist/canvas/runtime/*.js.br`), within a size budget. It packs the package for
+ * pages load, `dist/canvas/runtime/*.js.br`, and the JSX compiler `canvas
+ * build` runs in Node, `dist/canvas/runtime/jsx-compile.mjs`), within a size
+ * budget. It packs the package for
  * real and reads the packed package.json, which must keep the `design-kit`
  * bin, and it fails when `npm publish --dry-run` auto-corrects package.json
  * (publish rewrites what it corrects in the manifest it sends to the
@@ -80,6 +82,7 @@ try {
     "dist/canvas/viewer.css",
     "dist/canvas/runtime/jsx.js.br",
     "dist/canvas/runtime/mermaid.js.br",
+    "dist/canvas/runtime/jsx-compile.mjs",
     "src/canvas/cli.mjs",
     "src/canvas/server.mjs",
     "src/canvas/build.mjs",

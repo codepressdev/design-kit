@@ -68,9 +68,25 @@ export function compileArtifact(source, { typescript = false } = {}) {
 
 /**
  * Runs compiled code with `modules` (name → module) and returns its
- * exports. A module that is not given throws, naming it.
+ * exports, made a function with `new Function`: the live canvas's way,
+ * which a page under a policy without `'unsafe-eval'` cannot use.
  */
 export function evaluateArtifact(code, modules) {
+  // eslint-disable-next-line no-new-func
+  return runArtifact(new Function(...ARTIFACT_PARAMS, code), modules);
+}
+
+/** The parameters compiled code runs with, in order. */
+export const ARTIFACT_PARAMS = ["require", "module", "exports"];
+
+/**
+ * Runs `run`, compiled code already made a function of `require`, `module`
+ * and `exports` (an exported canvas puts it in the page as a script, so the
+ * page runs under a policy that forbids eval), with `modules` (name →
+ * module), and returns its exports. A module that is not given throws,
+ * naming it.
+ */
+export function runArtifact(run, modules) {
   const exports = {};
   const module = { exports };
   const require = (name) => {
@@ -80,12 +96,7 @@ export function evaluateArtifact(code, modules) {
       unsupportedImport: name,
     });
   };
-  // eslint-disable-next-line no-new-func
-  new Function("require", "module", "exports", code)(
-    require,
-    module,
-    module.exports,
-  );
+  run(require, module, module.exports);
   return module.exports;
 }
 

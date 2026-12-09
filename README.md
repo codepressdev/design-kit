@@ -920,7 +920,9 @@ info popover. A page's key is its path relative to the folder.
 - **One file to send.** `design-kit canvas build [paths] --out canvas.html`
   writes the canvas as one self-contained HTML file, every page inlined, that
   opens from `file://` with no server and no network. The React and Mermaid
-  runtimes are put in the file once, only when a page uses them.
+  runtimes are put in the file once, only when a page uses them. Each JSX
+  page is compiled as the file is written, so it runs where a
+  Content-Security-Policy forbids eval.
 
 ### Share with your team
 
@@ -1008,7 +1010,9 @@ The folder (default `.`) is made if it is missing.
   Claude's web and desktop apps, VS Code Copilot, Goose…), `canvas_add_page`
   and `canvas_show` also show the canvas in the conversation: the viewer with
   every page inlined, read-only, as `canvas build` writes it
-  (`ui://design-kit/canvas`). Other apps get the address only.
+  (`ui://design-kit/canvas`). JSX pages run there too: they come compiled,
+  so the app's default policy, which allows no eval, does not stop them.
+  Other apps get the address only.
 
 Composed mockups go there too: `design-kit kit compose --frame <id> … --canvas
 ./artifacts` writes the page into the folder (as `<frame id>.html`, or as

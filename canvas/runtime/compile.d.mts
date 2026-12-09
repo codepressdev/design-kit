@@ -14,6 +14,11 @@ export declare function evaluateArtifact(
   code: string,
   modules: Record<string, unknown>,
 ): Record<string, unknown>;
+export declare const ARTIFACT_PARAMS: string[];
+export declare function runArtifact(
+  run: (require: unknown, module: unknown, exports: unknown) => void,
+  modules: Record<string, unknown>,
+): Record<string, unknown>;
 export declare function pickComponent(
   exports: Record<string, unknown> | null | undefined,
 ): unknown;
