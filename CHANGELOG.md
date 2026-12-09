@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.23.0
+
+### Minor Changes
+
+- 25f564c: New `design-kit canvas [paths|urls…]` command: a live canvas of a folder's pages (HTML, SVG, images, Markdown, `.url` files and URLs) at http://127.0.0.1:4747. Pages reload as their files change, and a page dragged by its label keeps its place in `canvas.json`. Files dropped on the canvas are added to the folder. `design-kit canvas build --out canvas.html` writes the whole canvas as one HTML file that opens offline. The server listens on 127.0.0.1 only, serves nothing outside the folders you name, and runs every page in a sandboxed frame. The viewer comes prebuilt, so the package still has no runtime dependencies.
+
 ## 0.22.0
 
 ### Minor Changes
