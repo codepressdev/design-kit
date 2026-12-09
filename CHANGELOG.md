@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.2
+
+### Patch Changes
+
+- 4b7ec35: The README now leads with both halves of the package: capturing your UI as a kit, and putting any agent's artifacts on a canvas. A quick start gives the two canvas commands, the file types the canvas shows and the one line that adds its MCP server to Claude Code. The package's own tests run on Node 20 again, and its CI on GitHub now runs the canvas on Linux, macOS and Windows with Node 20 and 22, installing the packed package into an empty project and running `design-kit canvas`, `canvas build` and `canvas mcp` from it.
+
 ## 0.26.1
 
 ### Patch Changes
