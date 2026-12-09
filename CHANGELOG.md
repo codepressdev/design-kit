@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.25.0
+
+### Minor Changes
+
+- 0b12e08: New `design-kit canvas mcp [folder]`: an MCP server (stdio, no dependencies) that lets Claude Code, Codex, Cursor and other agents put pages on the canvas with `canvas_add_page` (HTML, JSX, a file or a URL), `canvas_update_page`, `canvas_list_pages`, `canvas_remove_page` and `canvas_show`. The first call opens the canvas on 127.0.0.1 if none is open on the folder, every session on a folder shares one viewer, and every answer gives the address. In apps that show MCP Apps, the canvas also shows in the conversation. `design-kit kit compose --canvas <folder>` writes a composed page into a canvas folder with the frame's size. File names never leave the folder, and names Windows keeps for devices (`nul.html`) are refused with why, also for files dropped on the canvas. The canvas no longer reads its folder again for changes under `node_modules`, `.git` or dot-folders. The package ships a `canvas` agent skill.
+
 ## 0.24.1
 
 ### Patch Changes
