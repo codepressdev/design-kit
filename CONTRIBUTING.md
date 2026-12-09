@@ -11,7 +11,9 @@ as a commit of its own, with the upstream commit's subject and a
 Release with its changelog. Nothing is merged on this repository directly, so
 a sync never overwrites your work:
 
-1. Open a pull request here as usual. CI runs the unit tests on Node 20 and 22.
+1. Open a pull request here as usual. This repository runs no CI of its own,
+   so run the checks under [Developing](#developing) before you open it. The
+   monorepo tests this tree before it publishes each version.
 2. A maintainer reviews it here. Once it is accepted, they port the change
    into the monorepo with you credited as co-author there.
 3. The next sync brings the change here. The maintainer then closes your pull
