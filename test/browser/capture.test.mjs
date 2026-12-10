@@ -299,8 +299,14 @@ test("a story with an unusable width list, or one holding the main thread before
       storybookDir: join(fixture("storybook-react"), "build"),
     },
   });
-  const previous = process.env.DESIGN_KIT_STORY_TIMEOUT_MS;
-  process.env.DESIGN_KIT_STORY_TIMEOUT_MS = "2000";
+  // The retry's own budget is only a little longer than the first pass's,
+  // so the busy rows cost the test little more in their second attempt.
+  const budgets = {
+    DESIGN_KIT_STORY_TIMEOUT_MS: "2000",
+    DESIGN_KIT_RETRY_TIMEOUT_MS: "2500",
+  };
+  const previous = Object.keys(budgets).map((name) => process.env[name]);
+  Object.assign(process.env, budgets);
   let result;
   try {
     result = await cli([
@@ -314,8 +320,10 @@ test("a story with an unusable width list, or one holding the main thread before
       "hostile-card--zero-widths,hostile-card--busy,hostile-card--busy-after-render,hostile-card--phone-only-held-desktop",
     ]);
   } finally {
-    if (previous === undefined) delete process.env.DESIGN_KIT_STORY_TIMEOUT_MS;
-    else process.env.DESIGN_KIT_STORY_TIMEOUT_MS = previous;
+    Object.keys(budgets).forEach((name, i) => {
+      if (previous[i] === undefined) delete process.env[name];
+      else process.env[name] = previous[i];
+    });
   }
   assert.equal(result.code, 0, result.output);
   // Held at 1280, which it does not list: its widths still arrive, so 1280
@@ -333,6 +341,26 @@ test("a story with an unusable width list, or one holding the main thread before
       ["story:hostile-card--busy@1280", "timeout"],
       ["story:hostile-card--zero-widths@1280", "threw"],
     ],
+  );
+  // Each timeout was captured once more, in a new browser, and held again.
+  // (The story that threw is retried only if a loaded machine timed it out
+  // first, so its attempts are not asserted.)
+  for (const id of [
+    "story:hostile-card--busy-after-render@1280",
+    "story:hostile-card--busy@1280",
+  ])
+    assert.equal(
+      readJson(join(out, "gaps.json")).find((row) => row.id === id).attempts,
+      2,
+      id,
+    );
+  assert.match(result.output, /retry: 0 of \d+ recovered/);
+  // The second attempt ran with the retry's budget.
+  assert.equal(
+    readJson(join(out, "gaps.json")).find(
+      (row) => row.id === "story:hostile-card--busy@1280",
+    ).detail,
+    "no storyRendered within 2500ms",
   );
   // Held after it rendered: the bound on the settle, not the render wait.
   assert.match(
@@ -493,5 +521,49 @@ test("two sourced captures into one kit each rewrite only their own source's fra
       readJson(join(out, "manifest.json")).sources.routes.page_sources,
     ).sort(),
     ["terminal", "web"],
+  );
+});
+
+test("a retry whose deadline has passed is skipped, and the story that timed out keeps its first-pass gap", async () => {
+  const out = join(scratch, "deadline-kit");
+  const config = writeConfig("deadline", {
+    version: 1,
+    stories: {
+      root: fixture("storybook-react"),
+      storybookDir: join(fixture("storybook-react"), "build"),
+    },
+  });
+  const settings = {
+    DESIGN_KIT_STORY_TIMEOUT_MS: "2000",
+    // Long past: the job has no time left for the retry.
+    DESIGN_KIT_RETRY_UNTIL: "1",
+  };
+  const previous = Object.keys(settings).map((name) => process.env[name]);
+  Object.assign(process.env, settings);
+  let result;
+  try {
+    result = await cli([
+      "capture",
+      "stories",
+      "--config",
+      config,
+      "--out",
+      out,
+      "--only",
+      "hostile-card--busy",
+    ]);
+  } finally {
+    Object.keys(settings).forEach((name, i) => {
+      if (previous[i] === undefined) delete process.env[name];
+      else process.env[name] = previous[i];
+    });
+  }
+  assert.equal(result.code, 0, result.output);
+  assert.match(result.output, /retry: skipped; 1 timed-out rows stay gaps/);
+  assert.deepEqual(
+    readJson(join(out, "gaps.json"))
+      .filter((row) => row.id)
+      .map((row) => [row.id, row.reason, row.attempts]),
+    [["story:hostile-card--busy@1280", "timeout", undefined]],
   );
 });

@@ -4,7 +4,12 @@
  * and kit.mjs.
  *
  * DESIGN_KIT_CONCURRENCY caps the browser pages working at once (default 4);
+ * DESIGN_KIT_RETRY_CONCURRENCY caps them in the pass that captures timed-out
+ * rows once more, in a new browser (default half the cores, at least 1);
  * DESIGN_KIT_STORY_TIMEOUT_MS bounds each capture (default 15000);
+ * DESIGN_KIT_RETRY_TIMEOUT_MS bounds each capture of that pass (default twice
+ * the story timeout); DESIGN_KIT_RETRY_UNTIL, Unix seconds, is when that pass
+ * must be done: it starts no story it could not finish by then;
  * DESIGN_KIT_QUIET_MS is how long the DOM must stay unchanged (default 600);
  * DESIGN_KIT_PARAMS_READ_MS bounds reading a failed story's widths (default 1000);
  * DESIGN_KIT_TIMINGS_FILE, when set, receives the per-phase time breakdown.
@@ -25,7 +30,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -989,6 +995,307 @@ async function pool(items, limit, work) {
 }
 
 /**
+ * DESIGN_KIT_RETRY_CONCURRENCY: the lanes of the pass that captures timed-out
+ * rows again (default half the cores, at least 1). A heavy story that missed
+ * its budget beside many others renders in time on a machine that is not
+ * loaded, so the retry runs with few lanes and the same budget and settle rules.
+ */
+export function retryConcurrency(
+  env = process.env,
+  cores = availableParallelism(),
+) {
+  const set = Number.parseInt(env.DESIGN_KIT_RETRY_CONCURRENCY ?? "", 10);
+  return set > 0 ? set : Math.max(1, Math.floor(cores / 2));
+}
+
+/**
+ * A failure the retry pass captures again: a timeout (no storyRendered, a DOM
+ * still changing, a page that stopped answering). A story that threw, is
+ * missing or rendered nothing would do the same again.
+ */
+export const retryable = (failure) => failure?.reason === "timeout";
+
+/**
+ * DESIGN_KIT_RETRY_TIMEOUT_MS: each retry capture's budget (default twice the
+ * story timeout). The first pass keeps its own budget, so a real hang still
+ * costs every story only that; the few rows that timed out get longer.
+ * DESIGN_KIT_RETRY_UNTIL: Unix seconds by which the retry must be done (the
+ * CI job's deadline less the steps after it); unset, the retry has no
+ * deadline. Answers `{timeout, until}`, `until` in milliseconds.
+ */
+export function retryLimits(env = process.env, storyTimeout = 15000) {
+  const timeout = Number.parseInt(env.DESIGN_KIT_RETRY_TIMEOUT_MS ?? "", 10);
+  const until = Number.parseInt(env.DESIGN_KIT_RETRY_UNTIL ?? "", 10);
+  return {
+    timeout: timeout > 0 ? timeout : 2 * storyTimeout,
+    until: until > 0 ? until * 1000 : Infinity,
+  };
+}
+
+/** The longest delay a Node timer keeps: 2^31 - 1 ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+const viewportKey = (viewport) => `${viewport.width}x${viewport.height}`;
+
+/**
+ * Every target story's captures: `capture(story, viewport)` once per planned
+ * viewport, at most `concurrency` stories at once. Then each story with a row
+ * that timed out runs again at `retryLanes`, after `beforeRetry`: its other
+ * captures (rows that rendered, threw or were skipped, and a first capture
+ * that is no row) are reused, so only the timed-out rows are captured again,
+ * with the plan its first pass would have made, by `capture(story, viewport,
+ * "retry")`. A row that fails again is a gap with its latest reason and
+ * `attempts: 2`.
+ *
+ * The retry starts a story only when its timed-out rows, each taking up to
+ * `retryTimeout`, would be done by `retryUntil`, and at `retryUntil` it stops
+ * waiting: a capture can take longer than its budget (render and settle are
+ * timed apart, and a story can reveal more viewports), so a story still being
+ * captured then keeps its first-pass rows, as does one it did not start or
+ * whose retry could not run. The log says how many and why. So a run whose
+ * first pass went badly cannot run past its job's limit.
+ *
+ * Answers the kept captures by kit id, the failures, every capture's timing
+ * record, and the retry pass's rows, rows tried, recoveries, lanes and
+ * seconds.
+ */
+export async function captureAll({
+  targets,
+  planning,
+  concurrency,
+  retryLanes,
+  capture,
+  keep = (result) => result,
+  log = () => {},
+  beforeRetry = async () => {},
+  retryTimeout = Infinity,
+  retryUntil = Infinity,
+  now = Date.now,
+  // Resolves after `ms`, or rejects once `signal` aborts.
+  wait = (ms, signal) => delay(ms, undefined, { signal, ref: false }),
+}) {
+  const attempts = []; // every capture's timing, kept or not
+  // What the timings report needs from a capture, without its result.
+  const attempt = (result) => {
+    const record = {
+      timing: result.timing,
+      failure: result.failure,
+      skipped: result.skipped,
+    };
+    attempts.push(record);
+    return record;
+  };
+
+  // One story's rows: the first capture at the default viewport tells its
+  // declared viewport and own widths; it is kept only when the plan still
+  // has the default viewport in it. `reuse` (from a first pass) holds the
+  // first capture and the row captures by viewport apart, since a story that
+  // declares another viewport can be captured twice at the same one.
+  const captureStory = async (
+    story,
+    reuse = { first: null, rows: new Map() },
+    pass = "first",
+  ) => {
+    const fresh = async (viewport) => {
+      const result = await capture(story, viewport, pass);
+      const record = attempt(result);
+      // Kept as it arrives, so a run holds each shared sheet once.
+      if (result.result) result.result = keep(result.result);
+      return { result, record };
+    };
+    const { result: first, record: firstAttempt } = reuse.first
+      ? { result: reuse.first, record: {} }
+      : await fresh(planning.viewport);
+    const { size: declared, warning } = first.result
+      ? storyViewport(first.result.viewport)
+      : { size: null, warning: null };
+    const viewports = plannedViewports(
+      story.title,
+      declared,
+      planning,
+      first.widths,
+    );
+    const tried = { first, firstIsRow: false, rows: new Map() };
+    const results = new Map();
+    if (
+      !first.skipped &&
+      !declared &&
+      viewports.some(
+        (viewport) =>
+          viewport.width === planning.viewport.width &&
+          viewport.height === planning.viewport.height,
+      )
+    ) {
+      results.set(planning.viewport.width, first);
+      tried.firstIsRow = true;
+    } else if (!first.skipped) firstAttempt.discarded = true;
+    const rows = [];
+    for (const viewport of viewports) {
+      if (!results.has(viewport.width)) {
+        const key = viewportKey(viewport);
+        const result = reuse.rows.get(key) ?? (await fresh(viewport)).result;
+        tried.rows.set(key, result);
+        results.set(viewport.width, result);
+      }
+      const result = results.get(viewport.width);
+      if (result.skipped) continue;
+      rows.push({ id: kitId(story.id, viewport.width), viewport, result });
+    }
+    // A retry that reuses the first capture warned in the first pass.
+    return { rows, tried, warning: reuse.first ? null : warning };
+  };
+
+  const byStory = new Map();
+  let done = 0;
+  let failed = 0;
+  await pool(targets, concurrency, async (story) => {
+    const outcome = await captureStory(story);
+    if (outcome.warning) log(`warning: ${story.id} ${outcome.warning}`);
+    // Only a story the retry runs again needs its captures to reuse.
+    if (!outcome.rows.some((row) => retryable(row.result.failure)))
+      outcome.tried = null;
+    byStory.set(story.id, outcome);
+    failed += outcome.rows.filter((row) => row.result.failure).length;
+    done += 1;
+    if (done % 50 === 0 || done === targets.length) {
+      log(`captured ${done}/${targets.length} stories (${failed} failed)`);
+    }
+  });
+
+  // ── retry ───────────────────────────────────────────────────────────────
+  const timedOut = new Set();
+  const timedOutOf = new Map(); // story id -> its timed-out row ids
+  const again = targets.filter((story) => {
+    const ids = byStory
+      .get(story.id)
+      .rows.filter((row) => retryable(row.result.failure))
+      .map((row) => row.id);
+    for (const id of ids) timedOut.add(id);
+    if (ids.length) timedOutOf.set(story.id, ids);
+    return ids.length > 0;
+  });
+  const retried = new Set(); // row ids the retry captured again
+  const retry = {
+    rows: timedOut.size,
+    tried: 0,
+    recovered: 0,
+    lanes: retryLanes,
+    seconds: 0,
+  };
+  log(
+    timedOut.size
+      ? `retry: ${timedOut.size} timed-out captures of ${again.length} stories to retry at ${retryLanes} lanes`
+      : "retry: 0 to retry",
+  );
+  // Whether a story's timed-out rows, each up to retryTimeout, end in time.
+  const fits = (story) =>
+    retryUntil === Infinity ||
+    now() + timedOutOf.get(story.id).length * retryTimeout <= retryUntil;
+  const seconds = (ms) => Math.round(ms / 1000);
+  if (timedOut.size && !again.some(fits)) {
+    log(
+      `retry: skipped; ${timedOut.size} timed-out rows stay gaps: ${Math.max(0, seconds(retryUntil - now()))}s are left before the retry's deadline, and a row may take ${seconds(retryTimeout)}s`,
+    );
+  } else if (timedOut.size) {
+    const started = now();
+    // A story's retry counts only if it ends before the deadline.
+    let late = false;
+    const stop = new AbortController();
+    const left =
+      retryUntil === Infinity ? Infinity : Math.max(0, retryUntil - now());
+    // A timer longer than about 24.8 days fires at once in Node, and a
+    // deadline that far off is none.
+    const deadline =
+      left > MAX_TIMER_MS
+        ? new Promise(() => {})
+        : wait(left, stop.signal).then(
+            () => {
+              late = true;
+            },
+            () => {},
+          );
+    // The new browser is waited for even past the deadline (it takes
+    // seconds), so the run closes it rather than leave it running.
+    const relaunched = Promise.resolve().then(beforeRetry);
+    const pass = (async () => {
+      await relaunched;
+      await pool(again, retryLanes, async (story) => {
+        if (late || !fits(story)) return;
+        // Every capture but a timed-out row is reused. A first capture that
+        // is no row (the story's own widths or declared viewport left it
+        // out) keeps telling the plan, even when it timed out.
+        const { tried } = byStory.get(story.id);
+        const reuse = {
+          first:
+            tried.firstIsRow && retryable(tried.first.failure)
+              ? null
+              : tried.first,
+          rows: new Map(),
+        };
+        for (const [key, result] of tried.rows)
+          if (!retryable(result.failure)) reuse.rows.set(key, result);
+        let outcome;
+        try {
+          outcome = await captureStory(story, reuse, "retry");
+        } catch (error) {
+          // One story's page failing keeps its first-pass rows, not the pass.
+          if (!late)
+            log(
+              `retry: ${story.id} could not be captured again (${error?.message ?? error}); its first-pass rows stay`,
+            );
+          return;
+        }
+        if (late) return;
+        if (outcome.warning) log(`warning: ${story.id} ${outcome.warning}`);
+        for (const id of timedOutOf.get(story.id)) retried.add(id);
+        byStory.set(story.id, outcome);
+      });
+    })();
+    // Captures still running at the deadline end with the browser.
+    pass.catch(() => {});
+    try {
+      await Promise.race([pass, deadline]);
+    } catch (error) {
+      late = true;
+      log(
+        `retry: stopped: ${error?.message ?? error}; the timed-out rows it had not captured again stay gaps`,
+      );
+    }
+    stop.abort();
+    await relaunched.catch(() => {});
+    retry.seconds = seconds(now() - started);
+    retry.tried = retried.size;
+    for (const story of again)
+      for (const row of byStory.get(story.id).rows)
+        if (retried.has(row.id) && !row.result.failure) retry.recovered += 1;
+    log(
+      `retry: ${retry.recovered} of ${retry.rows} recovered in ${retry.seconds}s`,
+    );
+    if (retry.tried < retry.rows)
+      log(
+        `retry: ${retry.rows - retry.tried} timed-out rows not captured again; they stay gaps: their stories could not finish before the retry's deadline, or the retry stopped`,
+      );
+  }
+
+  const captures = new Map(); // kit id -> {story, viewport, result}
+  const failures = [];
+  for (const story of targets) {
+    for (const { id, viewport, result } of byStory.get(story.id).rows) {
+      if (result.failure) {
+        failures.push({
+          id,
+          ...result.failure,
+          ...(retried.has(id) ? { attempts: 2 } : {}),
+        });
+      } else {
+        captures.set(id, { story, viewport, result: result.result });
+      }
+    }
+  }
+  return { captures, failures, attempts, retry };
+}
+
+/**
  * The viewport a story asks to be captured at, from what extract read in the
  * page. `globals.viewport` wins when it names one (`{value}`, Storybook 8.3
  * and later, and the only form 11 has): the story's own globals first, then
@@ -1195,9 +1502,11 @@ export async function captureStories(config, options = {}) {
     Number.parseInt(process.env.DESIGN_KIT_CONCURRENCY ?? "4", 10) || 4,
   );
   parkLimit = concurrency;
+  const retryLanes = retryConcurrency();
   const timeout =
     Number.parseInt(process.env.DESIGN_KIT_STORY_TIMEOUT_MS ?? "15000", 10) ||
     15000;
+  const limits = retryLimits(process.env, timeout);
 
   const root = stories_.root;
   const fonts = stories_.fonts;
@@ -1259,101 +1568,39 @@ export async function captureStories(config, options = {}) {
     const origin = `http://127.0.0.1:${server.address().port}`;
     const css = fontCss(`${origin}/__fonts/`, fonts, fontNames);
     const playwright = loadPlaywright(config.configDir);
-    browser = await playwright.chromium.launch();
-
-    // One task per story; it can add a second capture (390) or move to the
-    // story's declared viewport once the story's parameters are known.
-    const captures = new Map(); // kit id -> {story, viewport, result}
-    const failures = [];
-    const attempts = []; // every capture's timing, kept or not
-    // Nearly every story loads the same sheets, a few hundred KB of rules
-    // each; kept results share one copy of each (see sheetStore).
+    const launch = () => playwright.chromium.launch();
+    browser = await launch();
     const keepSheetsOnce = sheetStore();
-    // What the timings report needs from a capture, without its result.
-    const attempt = (capture) => {
-      const record = {
-        timing: capture.timing,
-        failure: capture.failure,
-        skipped: capture.skipped,
-      };
-      attempts.push(record);
-      return record;
-    };
-    let done = 0;
-    await pool(targets, concurrency, async (story) => {
-      const first = await captureOne({
-        browser,
-        origin,
-        story,
-        viewport: planning.viewport,
-        timeout,
-        css,
-        families,
-        fixedTime,
-      });
-      const firstAttempt = attempt(first);
-      // The story's declared viewport and own widths are known once it has
-      // loaded at the default one; that first capture is kept only when the
-      // plan still has the default viewport in it.
-      const { size: declared, warning } = first.result
-        ? storyViewport(first.result.viewport)
-        : { size: null, warning: null };
-      if (warning) log(`warning: ${story.id} ${warning}`);
-      const viewports = plannedViewports(
-        story.title,
-        declared,
-        planning,
-        first.widths,
-      );
-      const results = new Map();
-      if (
-        !first.skipped &&
-        !declared &&
-        viewports.some(
-          (viewport) =>
-            viewport.width === planning.viewport.width &&
-            viewport.height === planning.viewport.height,
-        )
-      ) {
-        results.set(planning.viewport.width, first);
-      } else if (!first.skipped) firstAttempt.discarded = true;
-      for (const viewport of viewports) {
-        if (!results.has(viewport.width)) {
-          const capture = await captureOne({
-            browser,
-            origin,
-            story,
-            viewport,
-            timeout,
-            css,
-            families,
-            fixedTime,
-          });
-          attempt(capture);
-          results.set(viewport.width, capture);
-        }
-        const capture = results.get(viewport.width);
-        const id = kitId(story.id, viewport.width);
-        if (capture.skipped) continue;
-        if (capture.failure) {
-          failures.push({ id, ...capture.failure });
-        } else {
-          captures.set(id, {
-            story,
-            viewport,
-            result: {
-              ...capture.result,
-              sheets: keepSheetsOnce(capture.result.sheets),
-            },
-          });
-        }
-      }
-      done += 1;
-      if (done % 50 === 0 || done === targets.length) {
-        log(
-          `captured ${done}/${targets.length} stories (${failures.length} failed)`,
-        );
-      }
+    const { captures, failures, attempts, retry } = await captureAll({
+      targets,
+      planning,
+      concurrency,
+      retryLanes,
+      retryTimeout: limits.timeout,
+      retryUntil: limits.until,
+      log,
+      capture: (story, viewport, pass) =>
+        captureOne({
+          browser,
+          origin,
+          story,
+          viewport,
+          timeout: pass === "retry" ? limits.timeout : timeout,
+          css,
+          families,
+          fixedTime,
+        }),
+      // Nearly every story loads the same sheets, a few hundred KB of rules
+      // each; kept results share one copy of each (see sheetStore).
+      keep: (result) => ({ ...result, sheets: keepSheetsOnce(result.sheets) }),
+      // The retry runs in a new browser: a page a story still holds keeps its
+      // renderer busy until its browser closes, which would load the pass
+      // meant to run without load.
+      beforeRetry: async () => {
+        await browser.close().catch(() => {});
+        idlePages.clear();
+        browser = await launch();
+      },
     });
 
     // ── assemble ───────────────────────────────────────────────────────────
@@ -1522,7 +1769,7 @@ export async function captureStories(config, options = {}) {
       [
         `design kit: ${out}`,
         `stories ${stories.length}, captured ${targets.length} this run, rows ${rows.length}, failed ${storyGaps.length}`,
-        `wall ${wallSeconds.toFixed(1)}s (storybook build ${buildSeconds.toFixed(1)}s), capture-process CPU ${((cpu.user + cpu.system) / 1e6).toFixed(1)}s, concurrency ${concurrency}`,
+        `wall ${wallSeconds.toFixed(1)}s (storybook build ${buildSeconds.toFixed(1)}s), capture-process CPU ${((cpu.user + cpu.system) / 1e6).toFixed(1)}s, concurrency ${concurrency}, retry ${retry.tried} of ${retry.rows} at ${retry.lanes} lanes (${retry.recovered} recovered, ${retry.seconds}s)`,
       ].join("\n"),
     );
     const timings = {
@@ -1530,8 +1777,10 @@ export async function captureStories(config, options = {}) {
       discarded: attempts.filter((a) => a.discarded).length,
       skipped: attempts.filter((a) => a.skipped).length,
       lanes: concurrency,
+      retry,
       quiet_ms: quietMs,
       timeout_ms: timeout,
+      retry_timeout_ms: limits.timeout,
       wall_ms: Date.now() - started,
     };
     log(`capture timings: ${JSON.stringify(timings)}`);

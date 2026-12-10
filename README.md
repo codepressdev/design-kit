@@ -547,10 +547,24 @@ did not start, a forbidden string) or `init` found the repository already set
 up, 2 a config or usage error. A story or page that fails is a
 `gaps.json` row and does not fail the run. That includes a story that holds
 the page's main thread: every wait on its page has a timer outside the page,
-so it becomes a `timeout` gap instead of stalling the run.
+so it becomes a `timeout` gap instead of stalling the run. A story that timed
+out is captured once more after the main pass, in a new browser with fewer
+pages at once, twice the time budget and the same settle rules, since a heavy
+story that missed its budget beside many others usually renders in time on a
+quieter machine. Its other widths are not captured again, and a story that
+threw is not retried. A row that fails again is a gap with its latest reason
+and `attempts: 2`. When `DESIGN_KIT_RETRY_UNTIL` is set, the retry starts a
+story only if its timed-out rows can end by then, and stops waiting when it
+comes: a story it did not start or had not finished keeps its first-pass gaps
+without `attempts`, and the log says how many and why.
 
 Operational knobs: `DESIGN_KIT_CONCURRENCY` (browser pages at once, default
-4), `DESIGN_KIT_STORY_TIMEOUT_MS` (render and, separately, settle budget per
+4), `DESIGN_KIT_RETRY_CONCURRENCY` (browser pages at once in the retry of
+timed-out stories, default half the cores, at least 1),
+`DESIGN_KIT_RETRY_TIMEOUT_MS` (budget per capture in that retry, default
+twice the story budget), `DESIGN_KIT_RETRY_UNTIL` (Unix seconds by which that
+retry must be done; unset, it has no deadline),
+`DESIGN_KIT_STORY_TIMEOUT_MS` (render and, separately, settle budget per
 story, default 15000), `DESIGN_KIT_QUIET_MS` (how long the DOM must stay
 unchanged, default 600), `DESIGN_KIT_PARAMS_READ_MS` (how long a failed capture
 waits to read the story's `designKit.widths`, default 1000), `DESIGN_KIT_TIMINGS_FILE` (per-phase capture times),
