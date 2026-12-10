@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.3
+
+### Patch Changes
+
+- 0b3dd60: `design-kit capture stories` now captures every story that timed out once more after the main pass, in a new browser with fewer pages at once (`DESIGN_KIT_RETRY_CONCURRENCY`, default half the cores), twice the time budget per capture (`DESIGN_KIT_RETRY_TIMEOUT_MS`) and the same settle rules. Heavy stories that missed their budget on a busy machine now render instead of becoming gaps. Only the timed-out widths run again: a story that threw or a width the story leaves out is not retried. A row that fails again stays a `timeout` gap with a new `attempts: 2` field. `DESIGN_KIT_RETRY_UNTIL` (Unix seconds) bounds the retry: it starts a story only when its timed-out rows can end by then and stops waiting when it comes; the rows of a story it did not start or finish stay gaps, with a log line saying how many and why. The log and the timings file report the retry's rows, rows tried, recoveries, lanes and seconds.
+
 ## 0.26.2
 
 ### Patch Changes
