@@ -1,0 +1,17 @@
+{
+  "name": "design-kit-readme-demo-storybook",
+  "private": true,
+  "type": "module",
+  "description": "The fictional Tidepool app's components, as a React + Vite Storybook. The README's kit-compose image is captured from its static build; see docs/media/README.md.",
+  "scripts": {
+    "build-storybook": "storybook build --quiet --disable-telemetry -o storybook-static"
+  },
+  "devDependencies": {
+    "@storybook/react": "8.6.18",
+    "@storybook/react-vite": "8.6.18",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "storybook": "8.6.18",
+    "vite": "6.3.5"
+  }
+}

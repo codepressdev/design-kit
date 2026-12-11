@@ -1,3 +1,6 @@
 test/fixtures/storybook-react/build/
 test/fixtures/kit/
 dist/
+# Local builds of the README demo (docs/media/README.md), never committed.
+docs/media/demo/storybook/storybook-static/
+docs/media/demo/storybook/design-kit/

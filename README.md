@@ -18,6 +18,10 @@ Two tools in one package, with no runtime dependencies:
   redraws a page as its file changes. Claude Code, Codex, Cursor and other
   agents can put pages on it through its MCP server.
 
+<img src="https://raw.githubusercontent.com/codepressdev/design-kit/main/docs/media/canvas-hero.webp" width="900" alt="The design-kit canvas holding six pages of a demo trip-planning app: a desktop and a phone mockup in HTML, a React chart, a Mermaid flow diagram, Markdown review notes and an SVG brand sheet">
+
+_The canvas on a demo folder: HTML mockups at desktop and phone width, a React chart, a Mermaid diagram, Markdown and an SVG._
+
 It runs on Node 20 or later, on macOS, Linux and Windows. Source, issues and
 releases: [codepressdev/design-kit](https://github.com/codepressdev/design-kit).
 
@@ -33,6 +37,10 @@ npx @codepress/design-kit canvas build ./artifacts --out canvas.html
 The first command serves every page in the folder (default `.`) at
 <http://127.0.0.1:4747>, or the next free port, which it prints.
 The second writes the whole canvas as one HTML file that opens offline.
+
+[<img src="https://raw.githubusercontent.com/codepressdev/design-kit/main/docs/media/canvas-demo.webp" width="900" alt="A screen recording of the canvas: zooming into the desktop mockup, panning across the pages, picking the phone page from the Pages menu, then the phone page redrawing with a new itinerary item when its file is saved">](https://github.com/codepressdev/design-kit/blob/main/docs/media/canvas-demo.mp4)
+
+_Pan and zoom, focus a page, and a page redraws in place when its file changes ([MP4](https://github.com/codepressdev/design-kit/blob/main/docs/media/canvas-demo.mp4))._
 
 | File                                    | Shown as                                                                                          |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------- |
@@ -68,6 +76,10 @@ npx design-kit capture stories      # every story → ./design-kit (or "out")
 npx design-kit capture pages        # the configured pages of the running app
 node design-kit/kit.mjs find button # the kit's own tool, no install needed
 ```
+
+<img src="https://raw.githubusercontent.com/codepressdev/design-kit/main/docs/media/kit-compose.webp" width="900" alt="Left: a demo app's App Shell story as the kit captured it from Storybook. Right: the mockup kit.mjs compose made from it, with the captured stat tiles and itinerary card and a hand-drawn Packing list card outlined in a dashed line">
+
+_A story captured from Storybook, and the mockup `kit.mjs compose` makes from it: real components, with the new part dashed._
 
 Playwright is a peer dependency, so the capture drives the Playwright and
 Chromium your project already has. The `kit` commands and the canvas need
@@ -819,6 +831,10 @@ packet to `.design-kit/redlines/` and optionally dispatch your local coding
 agent (`claude`, `codex`, `agy`, or a custom command) or POST to a team webhook
 or CodePress cloud endpoint.
 
+<img src="https://raw.githubusercontent.com/codepressdev/design-kit/main/docs/media/send-to-fix.webp" width="900" alt="The annotator over a demo trip page: a numbered pin on the Book the stay button and a dashed region box around the budget card, each note listed above the toolbar with Send to Fix">
+
+_A pin and a region box, each with its note, ready for **Send to Fix**._
+
 ### Zero-code CLI (any framework)
 
 Attach `<design-kit-annotator>` and the `/__design-kit/fix` receiver to any
@@ -1038,6 +1054,10 @@ command: the agent's first call opens the canvas on 127.0.0.1 (port 4747, or
 the next free one) if none is open on the folder yet, and every answer gives
 the address to open, such as `Open http://127.0.0.1:4747/?node=login.html`.
 The folder (default `.`) is made if it is missing.
+
+<img src="https://raw.githubusercontent.com/codepressdev/design-kit/main/docs/media/canvas-agent.webp" width="900" alt="Left: a canvas_add_page call sent to design-kit canvas mcp and the server's answer with the canvas address. Right: the canvas at that address, showing the new Invite phone page beside the others">
+
+_A `canvas_add_page` call and its answer, beside the canvas at the address it gave._
 
 | Tool                 | What it does                                                                                                                                                                                             |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

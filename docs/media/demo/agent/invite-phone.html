@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Invite · phone</title>
+    <style>
+      :root {
+        --ink: #0f1d2b;
+        --muted: #5b6b7c;
+        --line: #e4e9ef;
+        --sea: #0e7c86;
+        font-family: system-ui, sans-serif;
+        color: var(--ink);
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        background: linear-gradient(
+          180deg,
+          #f9c58d 0%,
+          #f49a7a 34%,
+          #2a7f9e 35%,
+          #0d4f6e 52%,
+          #ffffff 52%
+        );
+      }
+      .top {
+        height: 300px;
+        position: relative;
+      }
+      .sun {
+        position: absolute;
+        right: 64px;
+        top: 70px;
+        width: 64px;
+        height: 64px;
+        border-radius: 50%;
+        background: #ffd88a;
+      }
+      .sheet {
+        flex: 1;
+        background: #fff;
+        border-radius: 28px 28px 0 0;
+        margin-top: 0;
+        padding: 28px 24px 32px;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+      .from {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+      .av {
+        width: 34px;
+        height: 34px;
+        border-radius: 50%;
+        background: var(--sea);
+        color: #fff;
+        font-weight: 700;
+        font-size: 13px;
+        display: grid;
+        place-items: center;
+      }
+      h1 {
+        margin: 0;
+        font-size: 30px;
+        line-height: 1.1;
+        letter-spacing: -0.02em;
+      }
+      .facts {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+      .fact {
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 12px 14px;
+      }
+      .fact b {
+        display: block;
+        font-size: 17px;
+      }
+      .fact span {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .going {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+      .stack {
+        display: flex;
+      }
+      .stack span {
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        border: 2px solid #fff;
+        margin-right: -8px;
+        color: #fff;
+        font-size: 10px;
+        font-weight: 700;
+        display: grid;
+        place-items: center;
+      }
+      .cta {
+        margin-top: auto;
+        display: grid;
+        gap: 10px;
+      }
+      button {
+        font: inherit;
+        font-weight: 600;
+        font-size: 16px;
+        border-radius: 14px;
+        padding: 15px;
+        border: 1px solid var(--line);
+        background: #fff;
+        color: var(--ink);
+      }
+      button.primary {
+        background: var(--sea);
+        border-color: var(--sea);
+        color: #fff;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="top"><div class="sun"></div></div>
+    <section class="sheet">
+      <div class="from"><span class="av">MR</span>Maya invited you</div>
+      <h1>Join the Lisbon offsite</h1>
+      <div class="facts">
+        <div class="fact"><b>May 14 – 18</b><span>4 nights</span></div>
+        <div class="fact"><b>€612</b><span>per person, all in</span></div>
+      </div>
+      <div class="going">
+        <div class="stack">
+          <span style="background: #0e7c86">MR</span
+          ><span style="background: #f2765b">JK</span
+          ><span style="background: #6d5bd0">PS</span
+          ><span style="background: #f4b740">LM</span>
+        </div>
+        6 of 8 are going
+      </div>
+      <div class="cta">
+        <button class="primary">Join the trip</button>
+        <button>Maybe later</button>
+      </div>
+    </section>
+  </body>
+</html>

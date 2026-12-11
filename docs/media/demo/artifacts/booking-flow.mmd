@@ -1,0 +1,13 @@
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "15px", "primaryColor": "#e3f4f5", "primaryBorderColor": "#0e7c86", "primaryTextColor": "#0f1d2b", "lineColor": "#5b6b7c", "secondaryColor": "#fdece7", "tertiaryColor": "#fdf3dc"}, "flowchart": {"nodeSpacing": 28, "rankSpacing": 34}}}%%
+flowchart LR
+  A([New trip]) --> B[Invite]
+  B --> C{All in?}
+  C -- nudge --> B
+  C -- yes --> E[Vote on plans]
+  E --> F[Book stay]
+  F --> G[Split costs]
+  G --> H([Trip day])
+  classDef warm fill:#fdece7,stroke:#f2765b
+  classDef sun fill:#fdf3dc,stroke:#f4b740
+  class C sun
+  class F,G warm

@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "title": "Tidepool \u00b7 Trip planning",
+  "pages": [
+    {
+      "key": "trip-overview.html",
+      "title": "Trip overview \u00b7 desktop",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "placement": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "key": "trip-day-phone.html",
+      "title": "Trip day \u00b7 phone",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "placement": {
+        "x": 1340,
+        "y": 0
+      }
+    },
+    {
+      "key": "review-notes.md",
+      "title": "Design review notes",
+      "viewport": {
+        "width": 600,
+        "height": 500
+      },
+      "placement": {
+        "x": 1790,
+        "y": 0
+      }
+    },
+    {
+      "key": "bookings.tsx",
+      "title": "Bookings chart \u00b7 React",
+      "viewport": {
+        "width": 880,
+        "height": 440
+      },
+      "placement": {
+        "x": 0,
+        "y": 900
+      }
+    },
+    {
+      "key": "booking-flow.mmd",
+      "title": "Booking flow \u00b7 Mermaid",
+      "viewport": {
+        "width": 820,
+        "height": 170
+      },
+      "placement": {
+        "x": 940,
+        "y": 900
+      }
+    },
+    {
+      "key": "brand.svg",
+      "title": "Brand sheet",
+      "viewport": {
+        "width": 560,
+        "height": 420
+      },
+      "placement": {
+        "x": 1820,
+        "y": 660
+      }
+    }
+  ]
+}
