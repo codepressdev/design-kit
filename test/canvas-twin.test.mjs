@@ -207,6 +207,21 @@ test("sanitizing keeps text exactly and closes what it drops (#30016)", () => {
   );
 });
 
+test("an SVG's self-closed shapes stay self-closed, so each draws beside the others, not inside the first (#30019)", () => {
+  assert.equal(
+    sanitizeTwinMarkup(
+      '<svg viewBox="0 0 9 9"><rect width="9" height="9" fill="#eee"/><path d="M0 0L9 9" stroke="#333" /><circle r=3/></svg>',
+      DESKTOP,
+    ),
+    '<svg viewbox="0 0 9 9"><rect width="9" height="9" fill="#eee"/><path d="M0 0L9 9" stroke="#333"/><circle r="3/"></svg>',
+  );
+  // An unquoted value keeps its slash, as the parser reads it.
+  assert.equal(
+    sanitizeTwinMarkup("<svg><path d=M0/></svg><br/>", DESKTOP),
+    '<svg><path d="M0/"></svg><br/>',
+  );
+});
+
 test("a page that draws only once its scripts run is script-only; one with content, or no script, is not (#30016)", () => {
   assert.deepEqual(
     isScriptRenderedHtml(

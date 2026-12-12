@@ -732,10 +732,14 @@ export function compileTwinCss(
 
 // ── HTML ───────────────────────────────────────────────────────────────────
 
-/** A tag rebuilt from its kept attributes, each value double-quoted. */
+/** A tag rebuilt from its kept attributes, each value double-quoted, and
+ *  self-closed where its source was (#30019): the parser honours `/>` on SVG
+ *  and MathML elements, so `<rect/><rect/>` are siblings there, and ignores
+ *  it on HTML ones, as in the live page. */
 function writeTag(
   name: string,
   attributes: { name: string; value: string | null }[],
+  selfClosing = false,
 ): string {
   const attrs = attributes
     .map((attribute) =>
@@ -744,7 +748,13 @@ function writeTag(
         : ` ${attribute.name}="${attribute.value.replace(/"/g, "&quot;")}"`,
     )
     .join("");
-  return `<${name}${attrs}>`;
+  return `<${name}${attrs}${selfClosing ? "/" : ""}>`;
+}
+
+/** Whether a tag's source closes itself: a `/` before its `>` that is not
+ *  the end of an unquoted value (`d=M0/>` is the value `M0/`). */
+function closesItself(raw: string): boolean {
+  return /(?:["'\s]|^<[a-z][^\s/>]*)\/\s*>$/i.test(raw);
 }
 
 /** What a twin keeps of one element's attributes; values as written. */
@@ -835,7 +845,11 @@ export function sanitizeTwinMarkup(html: string, box: TwinBox): string {
       continue;
     }
     if (DROPPED_TAG.has(tag.name)) continue;
-    out += writeTag(tag.name, keptAttributes(tag, box));
+    out += writeTag(
+      tag.name,
+      keptAttributes(tag, box),
+      closesItself(html.slice(tag.start, tag.end)),
+    );
   }
   if (!skipUntil) out += html.slice(at);
   // Text after an unclosed tag the scanner stopped inside is no markup.
