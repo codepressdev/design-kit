@@ -1,5 +1,14 @@
 # @codepress/design-kit
 
+## 0.26.7
+
+### Patch Changes
+
+- b129c6b: A plan canvas with a few large design pages no longer freezes the app when an accessibility client is running (Grammarly, Magnet, Raycast, a password manager, VoiceOver).
+  - `figure --page` no longer leaves a live `aria-modal` in a figure. A figure is a picture (`role="img"`), so a modal dialog drawn in it had no accessible content, and WebKit then searched for a modal again for every object an accessibility client read: with a few such pages on a canvas, seconds of frozen main thread at a time. The attribute is written `data-kit-aria-modal`, and the figure's style sheet selects that name, so the figure looks exactly as before.
+  - The plan bridge does the same in pages made with an earlier kit: inside a kit figure, `aria-modal` is renamed as the page loads.
+  - Each page box on a plan canvas is one tab stop named by its title (`role="group"`), and the next Tab enters its frame. A page reached by the keyboard shows a ring around it at the same width on screen at any zoom.
+
 ## 0.26.6
 
 ### Patch Changes
