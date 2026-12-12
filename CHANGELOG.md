@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.8
+
+### Patch Changes
+
+- dd8340e: A Static Twin draws an inline SVG's shapes as the live page does: self-closed elements such as `<rect/>` and `<path/>` stay self-closed in the twin, so each shape draws beside the others instead of being nested, unseen, inside the first.
+
 ## 0.26.7
 
 ### Patch Changes
