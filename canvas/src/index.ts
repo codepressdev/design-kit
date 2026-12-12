@@ -7,6 +7,7 @@
 export * from "./canvasModel.ts";
 export * from "./planBridge.ts";
 export * from "./planBridgeHtml.ts";
+export * from "./shadowTwin.ts";
 export * from "./engine.ts";
 /** The pan and zoom arithmetic the canvas's is made from, for other content
  *  (an image viewer) under rules of its own (`bindPanZoom`). */

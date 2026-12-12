@@ -1,0 +1,683 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import vm from "node:vm";
+
+import { loadCanvas } from "./helpers/canvas.mjs";
+
+/**
+ * #30016: the Static Twin's compiler (`shadowTwin.ts`), the live pool's
+ * arithmetic (`canvasModel.ts`) and the bridge's new messages
+ * (`planBridge.ts`). The DOM half (shared sheets, the parsed-tree sweep, the
+ * swap) runs in a real browser: `test/browser/canvas-twin.test.mjs`.
+ */
+
+const {
+  compileTwin,
+  compileTwinCss,
+  isScriptRenderedHtml,
+  isRiskyUrl,
+  sanitizeTwinMarkup,
+  twinDrawsSomething,
+  twinFixedToAbsolute,
+  twinMediaMatches,
+  twinSelector,
+  twinViewportToPixels,
+  twinHash,
+  TWIN_INERT_CSS,
+  PLAN_DESKTOP_LIVE_POOL,
+  PLAN_HOVER_HALO_PX,
+  twinWindow,
+  sliceTwinMounts,
+  pagesNearPointer,
+  selectLivePool,
+  touchFrames,
+  PLAN_BRIDGE_SCRIPT,
+  PLAN_SNAPSHOT_MAX_CHARS,
+  parsePlanBridgeMessage,
+  planCapture,
+  planReplayTap,
+  planRestore,
+} = await loadCanvas();
+
+const PHONE = { width: 390, height: 844 };
+const DESKTOP = { width: 1280, height: 800 };
+
+/** Two designs from one kit: the same CSS, drawn at a phone's and a
+ *  desktop's viewport. */
+const SHARED_CSS = `
+:root { --brand: #0090ff; }
+html.dark { color-scheme: dark; --surface: #111; }
+body { margin: 0; background: var(--surface, #fff); }
+.hero { height: 50vh; width: 100vw; }
+.sidebar { display: none; }
+@media (min-width: 768px) { .sidebar { display: block; } .stack { flex-direction: row; } }
+@media (max-width: 767px) { .stack { flex-direction: column; } }
+@media (orientation: portrait) { .tall-only { display: block; } }
+@media (prefers-color-scheme: dark) { .auto { color: white; } }
+`;
+const page = (body) =>
+  `<!doctype html><html class="dark" lang="en"><head><style>${SHARED_CSS}</style></head><body class="app">${body}</body></html>`;
+
+test("a page's @media width, height and orientation queries are decided against its own viewport, not the window's (#30016)", () => {
+  const phone = compileTwin(page("<div class=sidebar></div>"), PHONE);
+  const desktop = compileTwin(page("<div class=sidebar></div>"), DESKTOP);
+  // At 390 px the sidebar's min-width rule is gone and the column rule is in.
+  assert.ok(!phone.css.includes(".sidebar { display: block; }"));
+  assert.ok(phone.css.includes(".stack { flex-direction: column; }"));
+  assert.ok(phone.css.includes(".tall-only { display: block; }"));
+  // At 1280 px the reverse, and no longer portrait.
+  assert.ok(desktop.css.includes(".sidebar { display: block; }"));
+  assert.ok(!desktop.css.includes("flex-direction: column"));
+  assert.ok(!desktop.css.includes(".tall-only"));
+  // A query that is not about the box is left to the browser, as in the frame.
+  for (const twin of [phone, desktop])
+    assert.match(twin.css, /@media \(prefers-color-scheme: dark\)/);
+  assert.equal(twinMediaMatches("@media (min-width: 48rem)", 390, 844), false);
+  assert.equal(twinMediaMatches("@media (width >= 48rem)", 1280, 800), true);
+  assert.equal(
+    twinMediaMatches("@media screen and (40rem <= width < 64rem)", 800, 600),
+    true,
+  );
+  assert.equal(twinMediaMatches("@media print", 1280, 800), false);
+  assert.equal(twinMediaMatches("@media (hover: hover)", 1280, 800), null);
+});
+
+test("viewport units become px of the page's box, in its CSS and its inline styles; class names and strings are left alone (#30016)", () => {
+  const phone = compileTwin(
+    page(
+      '<div class="hero h-\\[100vh\\]" style="min-height: 100dvh; width: 50vw">x</div>',
+    ),
+    PHONE,
+  );
+  assert.ok(phone.css.includes(".hero { height: 422px; width: 390px; }"));
+  assert.match(phone.markup, /style="min-height: 844px; width: 195px"/);
+  assert.match(phone.markup, /class="hero h-\\\[100vh\\\]"/);
+  const desktop = compileTwin(page('<div class="hero">x</div>'), DESKTOP);
+  assert.ok(desktop.css.includes(".hero { height: 400px; width: 1280px; }"));
+  assert.equal(
+    twinViewportToPixels(
+      'a::after{content:"10vh"} .x{margin:2vmin 1vmax}',
+      390,
+      844,
+    ),
+    'a::after{content:"10vh"} .x{margin:7.8px 8.44px}',
+  );
+});
+
+test(":root, html and body (themes included) follow the stand-ins at the same specificity (#30016)", () => {
+  const twin = compileTwin(page("<p>Hi</p>"), DESKTOP);
+  assert.ok(twin.css.includes(".cp-page-root { --brand: #0090ff; }"));
+  assert.ok(twin.css.includes("cp-page-html.dark { color-scheme: dark;"));
+  assert.ok(twin.css.includes("cp-page-body { margin: 0;"));
+  assert.equal(
+    twinSelector(":root:not(.light) body > .x"),
+    ".cp-page-root:not(.light) cp-page-body > .x",
+  );
+  assert.equal(
+    twinSelector(".body-copy, #html, [data-x=body]"),
+    ".body-copy, #html, [data-x=body]",
+  );
+  // The <html> and <body> keep their classes and safe attributes.
+  assert.match(
+    twin.markup,
+    /^<cp-page-html class="cp-page-root dark" lang="en"><cp-page-body class="app"><p>Hi<\/p><\/cp-page-body><\/cp-page-html>$/,
+  );
+  // The base layer comes first, the inert override last.
+  assert.match(twin.css, /^@layer cp-page-base\{/);
+  assert.ok(twin.css.endsWith(TWIN_INERT_CSS));
+});
+
+test("two pages with the same CSS at the same viewport share one transformed sheet; a different viewport is a different one (#30016)", () => {
+  const a = compileTwin(page("<h1>One</h1>"), PHONE);
+  const b = compileTwin(page("<h2>Two</h2>"), PHONE);
+  const c = compileTwin(page("<h1>One</h1>"), DESKTOP);
+  assert.equal(a.cssKey, b.cssKey);
+  assert.equal(a.css, b.css);
+  assert.notEqual(a.cssKey, c.cssKey);
+  assert.equal(twinHash("abc"), twinHash("abc"));
+  assert.notEqual(twinHash("abc"), twinHash("abd"));
+});
+
+test("negative: hostile markup runs nothing in its twin: scripts, frames, handlers and script URLs are dropped, fixed is absolute, animation is off (#30016)", () => {
+  const hostile = `<!doctype html><html onload="window.__xss=1"><head>
+<meta http-equiv="refresh" content="0;url=https://evil.invalid"><base href="https://evil.invalid/">
+<style>.bar { position: fixed; inset: 0; } .spin { will-change: transform; animation: spin 1s infinite; } @import url(https://evil.invalid/x.css);</style>
+</head><body onclick="window.__xss=1">
+<script>window.__xss=1</script>
+<img src=x onerror="window.__xss=1">
+<iframe src="https://evil.invalid"></iframe>
+<object data="https://evil.invalid"><p>inside</p></object><embed src="https://evil.invalid">
+<a href="javascript:window.__xss=1">js</a><a href=" &#106;avascript:alert(1)">entity</a><a href="#cp-page:p2">next</a>
+<div class="bar" style="position:fixed;top:0">bar</div><div class="spin">spin</div>
+<svg><a xlink:href="javascript:alert(1)"><text>svg</text></a><set attributeName="href" to="javascript:alert(1)"/></svg>
+<input autofocus onfocus="window.__xss=1"><noscript><img src=x onerror=alert(1)></noscript>
+<svg><title><img src=x onerror=alert(1)></title></svg>
+</body></html>`;
+  const twin = compileTwin(hostile, DESKTOP);
+  const markup = twin.markup;
+  for (const banned of [
+    /<script/i,
+    /<iframe/i,
+    /<object/i,
+    /<embed/i,
+    /<meta/i,
+    /<base/i,
+    /<noscript/i,
+    /<set\b/i,
+    /\son[a-z]+=/i,
+    /javascript:/i,
+    /autofocus/i,
+    /inside/,
+    /<title/i,
+  ])
+    assert.doesNotMatch(markup, banned, String(banned));
+  assert.match(markup, /<img src="x">/);
+  assert.match(markup, /<a href="#">js<\/a>/);
+  assert.match(markup, /<a href="#">entity<\/a>/);
+  assert.match(markup, /<a href="#cp-page:p2">next<\/a>/);
+  assert.match(markup, /style="position:absolute;top:0"/);
+  assert.match(twin.css, /\.bar \{ position:absolute; inset: 0; \}/);
+  assert.doesNotMatch(twin.css, /position:\s*fixed/);
+  assert.doesNotMatch(twin.css, /@import/);
+  assert.ok(
+    twin.css.includes(
+      "animation:none !important;transition:none !important;will-change:auto !important",
+    ),
+  );
+  assert.equal(
+    twinFixedToAbsolute('.a{position : FIXED}.b{content:"position:fixed"}'),
+    '.a{position:absolute}.b{content:"position:fixed"}',
+  );
+  assert.ok(isRiskyUrl("JaVaScRiPt:alert(1)"));
+  assert.ok(isRiskyUrl("java\tscript:alert(1)"));
+  assert.ok(isRiskyUrl("data:text/html,<script>"));
+  assert.ok(!isRiskyUrl("https://example.com/a.png"));
+  assert.ok(!isRiskyUrl("data:image/png;base64,AAAA"));
+  assert.ok(!isRiskyUrl("#cp-page:p2"));
+});
+
+test("sanitizing keeps text exactly and closes what it drops (#30016)", () => {
+  assert.equal(
+    sanitizeTwinMarkup("<p>a &amp; b</p><script>x</script><b>c</b>", DESKTOP),
+    "<p>a &amp; b</p><b>c</b>",
+  );
+  assert.equal(
+    sanitizeTwinMarkup("<object><object>x</object>y</object><i>z</i>", DESKTOP),
+    "<i>z</i>",
+  );
+});
+
+test("a page that draws only once its scripts run is script-only; one with content, or no script, is not (#30016)", () => {
+  assert.deepEqual(
+    isScriptRenderedHtml(
+      '<html><body><div id="root"></div><script data-cpc-runtime="jsx"></script></body></html>',
+    ),
+    { scriptOnly: true, runtime: "jsx", runsScripts: true },
+  );
+  assert.deepEqual(
+    isScriptRenderedHtml(
+      '<body><div id="root"></div><script>render()</script></body>',
+    ),
+    { scriptOnly: true, runtime: null, runsScripts: true },
+  );
+  // A script a browser would run (inline, src or a module), on a page that
+  // draws without it too, is baked: what it draws may differ from its HTML.
+  for (const runs of [
+    "<body><h1>Rows</h1><script>add()</script></body>",
+    '<body><h1>Rows</h1><script src="app.js"></script></body>',
+    '<body><h1>Rows</h1><script type="application/x-javascript">add()</script></body>',
+    '<body><h1>Rows</h1><script type="text/javascript1.0">add()</script></body>',
+    '<body><h1>Rows</h1><script type="module">add()</script></body>',
+    '<body><h1>Rows</h1><script type="text/javascript">add()</script></body>',
+  ])
+    assert.deepEqual(
+      isScriptRenderedHtml(runs),
+      { scriptOnly: false, runtime: null, runsScripts: true },
+      runs,
+    );
+  // Data blocks and the canvas's own bridge run nothing of the page's.
+  for (const still of [
+    "<body><h1>Rows</h1></body>",
+    '<body><h1>Rows</h1><script type="application/json">{"a":1}</script></body>',
+    '<body><h1>Rows</h1><script type="importmap">{}</script></body>',
+    '<body><h1>Rows</h1><script type="text/template"><p>x</p></script></body>',
+    "<head><script data-codepress-plan-bridge>(function(){})()</script></head><body><h1>Rows</h1></body>",
+  ])
+    assert.equal(isScriptRenderedHtml(still).runsScripts, false, still);
+  for (const drawn of [
+    "<body><h1>Title</h1><script>x()</script></body>",
+    "<body><img src=a.png><script>x()</script></body>",
+    '<body><div style="background: red"></div><script>x()</script></body>',
+    "<body><div id=root></div></body>",
+  ])
+    assert.equal(isScriptRenderedHtml(drawn).scriptOnly, false, drawn);
+  // A baked snapshot (scripts gone) draws once its runtime has drawn.
+  assert.equal(
+    twinDrawsSomething('<html><body><div id="root"></div></body></html>'),
+    false,
+  );
+  assert.equal(
+    twinDrawsSomething(
+      '<html><body><div id="root"><svg></svg></div></body></html>',
+    ),
+    true,
+  );
+});
+
+test("@font-face rules are kept for the document, not the shadow root; @property initial values reach the stand-ins (#30016)", () => {
+  const { css, fonts } = compileTwinCss(
+    "@font-face{font-family:X;src:url(x.woff2)}@property --tw{syntax:'*';inherits:false;initial-value:0}.a{color:red}",
+    DESKTOP,
+  );
+  assert.deepEqual(fonts, ["@font-face{font-family:X;src:url(x.woff2)}"]);
+  assert.doesNotMatch(css, /@font-face/);
+  assert.match(css, /\*,::before,::after,::backdrop\{--tw:0\}/);
+});
+
+// ── The live pool's arithmetic ──────────────────────────────────────────────
+
+/** Twenty 400 × 300 pages, five to a row, 100 px apart. */
+const GRID = Array.from({ length: 20 }, (_, index) => ({
+  x: (index % 5) * 500,
+  y: Math.floor(index / 5) * 400,
+  width: 400,
+  height: 300,
+}));
+const all = GRID.map(() => true);
+
+test("the twin window is the view and one viewport around it, half a viewport below 50% (#30016)", () => {
+  const view = { x: 0, y: 0, width: 900, height: 700 };
+  const wide = twinWindow(GRID, view);
+  const low = twinWindow(GRID, view, { lowZoom: true });
+  assert.ok(wide.filter(Boolean).length > low.filter(Boolean).length);
+  // Two viewports away is out of both.
+  assert.equal(
+    twinWindow([{ x: 3000, y: 0, width: 100, height: 100 }], view)[0],
+    false,
+  );
+  assert.equal(
+    twinWindow([{ x: 1700, y: 0, width: 100, height: 100 }], view)[0],
+    true,
+  );
+  assert.equal(
+    twinWindow([{ x: 1700, y: 0, width: 100, height: 100 }], view, {
+      lowZoom: true,
+    })[0],
+    false,
+  );
+});
+
+test("twins mount at most four per step, nearest the centre first; one no longer wanted goes at once (#30016)", () => {
+  const view = { x: 0, y: 0, width: 2500, height: 1600 };
+  const step1 = sliceTwinMounts(all, [], GRID, view);
+  assert.equal(step1.filter(Boolean).length, 4);
+  const step2 = sliceTwinMounts(all, step1, GRID, view);
+  assert.equal(step2.filter(Boolean).length, 8);
+  const gone = sliceTwinMounts(
+    all.map((_, i) => i !== 0),
+    step2.map(() => true),
+    GRID,
+    view,
+  );
+  assert.equal(gone[0], false);
+  assert.equal(gone.filter(Boolean).length, 19);
+});
+
+test("the pointer's halo: pages within 140 screen px of their edge, nearest first, with the zoom accounted for (#30016)", () => {
+  assert.equal(PLAN_HOVER_HALO_PX, 140);
+  // At 50%, 140 screen px is 280 content px.
+  const near = pagesNearPointer(GRID, { x: 450, y: 150 }, 0.5);
+  assert.deepEqual(near.map((entry) => entry.index).slice(0, 2), [0, 1]);
+  assert.equal(near[0].distance, 25);
+  assert.deepEqual(pagesNearPointer(GRID, { x: 200, y: 100 }, 1)[0], {
+    index: 0,
+    distance: 0,
+  });
+  assert.equal(pagesNearPointer(GRID, { x: 5000, y: 5000 }, 1).length, 0);
+});
+
+test("desktop: at most six live, ranked pinned, hovered, used, halo, focused, clicked, then nearest the centre (#30016)", () => {
+  assert.equal(PLAN_DESKTOP_LIVE_POOL, 6);
+  const view = { x: 0, y: 0, width: 2500, height: 1600 };
+  const centre = selectLivePool(GRID, view, { size: 6, eligible: all });
+  assert.equal(centre.length, 6);
+  const ranked = selectLivePool(GRID, view, {
+    size: 6,
+    eligible: all,
+    pinned: GRID.map((_, i) => i === 19),
+    hovered: 3,
+    halo: [4],
+    focused: 10,
+    recent: [12, 7],
+    held: GRID.map((_, i) => i === 7),
+  });
+  assert.deepEqual(ranked, [19, 3, 7, 4, 10, 12]);
+  // Not eligible (no twin): never pooled.
+  assert.deepEqual(
+    selectLivePool(GRID, view, {
+      size: 6,
+      eligible: GRID.map((_, i) => i < 2),
+    }),
+    [1, 0],
+  );
+});
+
+test("negative: a page used in the last ten seconds is not let go for the halo or the centre, only for a page reached for since (#30016)", () => {
+  const view = { x: 0, y: 0, width: 2500, height: 1600 };
+  const held = GRID.map((_, i) => i < 6);
+  const before = selectLivePool(GRID, view, {
+    size: 6,
+    eligible: all,
+    recent: [0, 1, 2, 3, 4, 5],
+    held,
+    halo: [10, 11, 12],
+  });
+  assert.deepEqual(
+    before.sort((a, b) => a - b),
+    [0, 1, 2, 3, 4, 5],
+  );
+  // Hovering a seventh page is reaching for it: the oldest used one goes.
+  const hovered = selectLivePool(GRID, view, {
+    size: 6,
+    eligible: all,
+    recent: [0, 1, 2, 3, 4, 5],
+    held,
+    hovered: 15,
+  });
+  assert.deepEqual(hovered, [15, 0, 1, 2, 3, 4]);
+});
+
+test("touch: the last tap, then the page in view, within the budget; the first is live whatever it costs (#30016)", () => {
+  const view = { x: 0, y: 0, width: 900, height: 700 };
+  const cost = () => 10;
+  assert.deepEqual(
+    selectLivePool(GRID, view, {
+      size: 2,
+      eligible: all,
+      touch: true,
+      cost,
+      budget: 20,
+      recent: [6],
+    }),
+    [6, 0],
+  );
+  assert.deepEqual(
+    selectLivePool(GRID, view, {
+      size: 2,
+      eligible: all,
+      touch: true,
+      cost,
+      budget: 15,
+      recent: [6],
+    }),
+    [6],
+  );
+  assert.deepEqual(
+    selectLivePool(GRID, view, {
+      size: 2,
+      eligible: all,
+      touch: true,
+      cost: () => 99,
+      budget: 15,
+    }),
+    [0],
+  );
+});
+
+test("touchFrames leaves twin pages to the pool: never live there, never Tap to load (#30016)", () => {
+  const view = { x: 0, y: 0, width: 900, height: 700 };
+  const exclude = GRID.map((_, i) => i % 2 === 0);
+  const frames = touchFrames(GRID, view, {
+    budget: 1e12,
+    maxHeight: 8000,
+    pixelRatio: 1,
+    exclude,
+  });
+  exclude.forEach((twin, i) => {
+    if (!twin) return;
+    assert.equal(frames.live[i], false);
+    assert.equal(frames.tapToLoad[i], false);
+  });
+  assert.ok(frames.live.some(Boolean));
+});
+
+// ── The bridge's new messages ───────────────────────────────────────────────
+
+test("the host reads a DOM snapshot clamped, refuses an oversized one, and reads the restore and replay acks (#30016)", () => {
+  const snapshot = parsePlanBridgeMessage({
+    type: "cp-plan-dom-snapshot",
+    html: "<html><body>x</body></html>",
+    kitStates: { state: [true, "yes", false], tab: [true], panel: null },
+    scroll: {
+      x: -5,
+      y: 120,
+      inner: [{ path: [0, 2], top: 40, left: 0 }, { path: ["x"] }, null],
+    },
+    width: 390,
+    height: 900.2,
+    settled: true,
+  });
+  assert.deepEqual(snapshot, {
+    type: "dom-snapshot",
+    html: "<html><body>x</body></html>",
+    kitStates: {
+      state: [true, false, false],
+      tab: [true],
+      panel: [],
+      details: [],
+    },
+    scroll: { x: 0, y: 120, inner: [{ path: [0, 2], top: 40, left: 0 }] },
+    width: 390,
+    height: 901,
+    settled: true,
+  });
+  // A page that had not loaded (or a bridge that does not say) is not
+  // settled.
+  assert.equal(
+    parsePlanBridgeMessage({
+      type: "cp-plan-dom-snapshot",
+      html: "<html><body>x</body></html>",
+      settled: "yes",
+    }).settled,
+    false,
+  );
+  assert.equal(
+    parsePlanBridgeMessage({
+      type: "cp-plan-dom-snapshot",
+      html: "x".repeat(PLAN_SNAPSHOT_MAX_CHARS + 1),
+    }),
+    null,
+  );
+  assert.equal(
+    parsePlanBridgeMessage({ type: "cp-plan-dom-snapshot", html: 5 }),
+    null,
+  );
+  assert.deepEqual(parsePlanBridgeMessage({ type: "cp-plan-restored" }), {
+    type: "restored",
+  });
+  // Where the page scrolled to (a clipped frame is drawn there).
+  assert.deepEqual(
+    parsePlanBridgeMessage({ type: "cp-plan-restored", scrollY: 120 }),
+    { type: "restored", scrollY: 120 },
+  );
+  assert.deepEqual(
+    parsePlanBridgeMessage({ type: "cp-plan-restored", scrollY: "x" }),
+    { type: "restored" },
+  );
+  assert.deepEqual(
+    parsePlanBridgeMessage({ type: "cp-plan-focus", focused: true }),
+    {
+      type: "focus",
+      focused: true,
+    },
+  );
+  assert.deepEqual(
+    parsePlanBridgeMessage({ type: "cp-plan-focus", focused: "yes" }),
+    {
+      type: "focus",
+      focused: false,
+    },
+  );
+  assert.deepEqual(
+    parsePlanBridgeMessage({ type: "cp-plan-replayed", step: 3, hit: true }),
+    {
+      type: "replayed",
+      step: 3,
+      hit: true,
+    },
+  );
+  assert.equal(parsePlanBridgeMessage({ type: "cp-plan-replayed" }), null);
+  assert.deepEqual(planCapture(), { type: "cp-plan-capture" });
+  assert.deepEqual(planReplayTap(10, 20, 1), {
+    type: "cp-plan-replay-tap",
+    x: 10,
+    y: 20,
+    step: 1,
+  });
+  assert.equal(
+    planRestore({ kitStates: {}, scroll: {} }).type,
+    "cp-plan-restore",
+  );
+});
+
+/** The bridge in a stand-in window: enough for capture, restore and replay. */
+function runTwinBridge(options = {}) {
+  const posted = [];
+  const listeners = {};
+  const parent = { postMessage: (message) => posted.push(message) };
+  const timers = [];
+  const kitEls = [{ hidden: false }, { hidden: true }];
+  const scrolled = [];
+  const clicked = [];
+  const target = {
+    closest: () => null,
+    dispatchEvent: (event) => clicked.push(event.type),
+    click: () => clicked.push("click"),
+  };
+  const root = {
+    getClientRects: () => [1],
+    getBoundingClientRect: () => ({ height: 100 }),
+    scrollHeight: 100,
+    scrollWidth: 390,
+    cloneNode: () => ({
+      getElementsByTagName: () => [],
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      outerHTML: '<html><body><p data-kit-state="a">x</p></body></html>',
+    }),
+    getElementsByTagName: () => [],
+  };
+  const window = {
+    parent,
+    addEventListener: (name, fn) => (listeners[name] ??= []).push(fn),
+    dispatchEvent: () => {},
+    scrollTo: (x, y) => scrolled.push([x, y]),
+    scrollX: 0,
+    scrollY: 0,
+    innerHeight: 100,
+    matchMedia: () => ({ matches: false }),
+    MouseEvent: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+  };
+  const document = {
+    documentElement: root,
+    body: { getElementsByTagName: () => [] },
+    readyState: options.readyState ?? "complete",
+    currentScript: null,
+    addEventListener: () => {},
+    querySelectorAll: (selector) =>
+      selector === "[data-kit-state]" ? kitEls : [],
+    getElementsByTagName: () => [],
+    elementFromPoint: (x, y) => (x === 30 && y === 40 ? target : null),
+    createElement: () => ({ setAttribute() {} }),
+    styleSheets: [],
+  };
+  vm.runInNewContext(PLAN_BRIDGE_SCRIPT, {
+    window,
+    document,
+    setTimeout: (fn) => timers.push(fn),
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    Date: { now: () => 0 },
+    Math,
+    JSON,
+    Number,
+    String,
+    isFinite,
+    getComputedStyle: () => ({}),
+    Event: class {},
+  });
+  const hear = (data) => {
+    for (const fn of listeners.message ?? []) fn({ data, source: parent });
+  };
+  const fire = (name) => {
+    for (const fn of listeners[name] ?? []) fn({ type: name });
+  };
+  /** Runs the timers set so far, and those they set, in turn. */
+  const runTimers = () => {
+    for (let n = 0; n < 50 && timers.length > 0; n += 1) timers.shift()();
+  };
+  return { posted, hear, kitEls, scrolled, clicked, document, fire, runTimers };
+}
+
+test("the bridge says its DOM settled once the page has loaded and gone quiet, even when loading changed nothing it draws (#30016)", () => {
+  const bridge = runTwinBridge({ readyState: "interactive" });
+  bridge.hear({ type: "cp-plan-capture" });
+  const snapshots = () =>
+    bridge.posted.filter((m) => m.type === "cp-plan-dom-snapshot");
+  assert.equal(snapshots().length, 1);
+  assert.equal(snapshots()[0].settled, false);
+  bridge.runTimers();
+  assert.ok(snapshots().every((m) => m.settled === false));
+  // Loaded, with the same DOM: once quiet it is said again, settled.
+  bridge.document.readyState = "complete";
+  bridge.fire("load");
+  bridge.runTimers();
+  assert.equal(snapshots().at(-1).settled, true);
+  assert.equal(snapshots().at(-1).html, snapshots()[0].html);
+  // And once: settled, the same DOM is not said again.
+  const count = snapshots().length;
+  bridge.fire("load");
+  bridge.runTimers();
+  assert.equal(snapshots().length, count);
+});
+
+test("the bridge says its DOM only once the canvas asks, then restores state and replays a tap, saying each (#30016)", () => {
+  const bridge = runTwinBridge();
+  assert.ok(!bridge.posted.some((m) => m.type === "cp-plan-dom-snapshot"));
+  bridge.hear({ type: "cp-plan-capture" });
+  const snap = JSON.parse(
+    JSON.stringify(
+      bridge.posted.find((m) => m.type === "cp-plan-dom-snapshot"),
+    ),
+  );
+  assert.ok(snap, "a snapshot once asked");
+  assert.match(snap.html, /^<!doctype html><html>/);
+  assert.deepEqual(snap.kitStates.state, [false, true]);
+  bridge.hear({
+    type: "cp-plan-restore",
+    kitStates: { state: [true, false] },
+    scroll: { x: 0, y: 64, inner: [] },
+  });
+  assert.deepEqual(
+    bridge.kitEls.map((el) => el.hidden),
+    [true, false],
+  );
+  assert.deepEqual([...bridge.scrolled.at(-1)], [0, 64]);
+  assert.ok(
+    bridge.posted.some(
+      (m) => m.type === "cp-plan-restored" && typeof m.scrollY === "number",
+    ),
+  );
+  bridge.hear({ type: "cp-plan-replay-tap", x: 30, y: 40, step: 7 });
+  assert.deepEqual([...bridge.clicked], ["mousedown", "mouseup", "click"]);
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(bridge.posted.find((m) => m.type === "cp-plan-replayed")),
+    ),
+    { type: "cp-plan-replayed", step: 7, hit: true },
+  );
+});

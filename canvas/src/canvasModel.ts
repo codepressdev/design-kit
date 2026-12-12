@@ -674,10 +674,14 @@ export function framePriority(
     previous = [],
     pinned = -1,
     lowZoom = false,
+    exclude = [],
   }: {
     previous?: readonly boolean[];
     pinned?: number;
     lowZoom?: boolean;
+    /** #30016: pages drawn as Static Twins, which the live pool decides
+     *  (`selectLivePool`): never ranked here. */
+    exclude?: readonly boolean[];
   },
 ): number[] {
   const near = mountWindow(boxes, visible);
@@ -708,7 +712,8 @@ export function framePriority(
     .map((box, index) => ({ index, distance: distanceTo(box, centre) }))
     .filter(
       ({ index }) =>
-        index === tapped || index === inView || near[index] || held(index),
+        exclude[index] !== true &&
+        (index === tapped || index === inView || near[index] || held(index)),
     )
     .sort(
       (a, b) =>
@@ -748,6 +753,7 @@ export function liveFrames(
     previous = [],
     pinned = -1,
     lowZoom = false,
+    exclude = [],
   }: {
     budget: number;
     maxHeight: number;
@@ -757,9 +763,16 @@ export function liveFrames(
     pinned?: number;
     /** Below 50% (`touchLowZoom`). */
     lowZoom?: boolean;
+    /** #30016: pages drawn as Static Twins: never live here, never forced. */
+    exclude?: readonly boolean[];
   },
 ): boolean[] {
-  const order = framePriority(boxes, visible, { previous, pinned, lowZoom });
+  const order = framePriority(boxes, visible, {
+    previous,
+    pinned,
+    lowZoom,
+    exclude,
+  });
   const inView = pageInView(boxes, visible);
   const tapped = pinned >= 0 && keepWindow(boxes, visible)[pinned] === true;
   const live = boxes.map(() => false);
@@ -771,7 +784,9 @@ export function liveFrames(
       touchFrameHeight(box.width, { budget, maxHeight, pixelRatio, lowZoom }),
       pixelRatio,
     );
-    const first = (tapped && index === pinned) || index === inView;
+    const first =
+      exclude[index] !== true &&
+      ((tapped && index === pinned) || index === inView);
     const forced = lowZoom ? spent === 0 && first : first;
     if (!forced && spent + cost > budget) continue;
     live[index] = true;
@@ -833,7 +848,13 @@ export function touchFrames(
 ): TouchFrames {
   const near = mountWindow(boxes, visible);
   const live = liveFrames(boxes, visible, budget);
-  return { live, tapToLoad: near.map((on, index) => on && !live[index]) };
+  const twins = budget.exclude ?? [];
+  return {
+    live,
+    tapToLoad: near.map(
+      (on, index) => on && !live[index] && twins[index] !== true,
+    ),
+  };
 }
 
 /**
@@ -877,4 +898,233 @@ export function pageInView(
     }
   });
   return best;
+}
+
+// ── Static Twins and the live pool (#30016) ────────────────────────────────
+
+/**
+ * How many pages hold a live frame at once with a mouse or trackpad
+ * (#30016): the rest of a plan with HTML draws as Static Twins
+ * (`shadowTwin.ts`).
+ */
+export const PLAN_DESKTOP_LIVE_POOL = 6;
+
+/** How many live frames a touch screen holds for pages with twins, at most
+ *  (#30016): the last-tapped page and the page in view, within the budget. */
+export const PLAN_TOUCH_LIVE_POOL = 2;
+
+/** How many twins mount in one animation frame (#30016), nearest first. */
+export const PLAN_TWINS_PER_FRAME = 4;
+
+/** How near the pointer (screen px from a card's edge) starts a page's
+ *  frame before the pointer reaches it (#30016). */
+export const PLAN_HOVER_HALO_PX = 140;
+
+/** How long a page the person used is never let go by nearness alone
+ *  (#30016), in ms. */
+export const PLAN_RECENT_USE_MS = 10_000;
+
+/** How long after a pan, wheel or pinch ends the live pool moves again
+ *  (#30016), in ms. */
+export const PLAN_POOL_SETTLE_MS = 150;
+
+/** How long a tap made on a twin waits for its frame to replay it (#30016),
+ *  in ms; an older one is dropped. */
+export const PLAN_TAP_REPLAY_MS = 1_500;
+
+/**
+ * Which pages mount their Static Twin (#30016): those whose box meets the
+ * visible content grown by half a viewport on every side below 50%
+ * (`lowZoom`, where the view already covers four times as much), else by a
+ * whole one. The others draw an empty box at their size.
+ */
+export function twinWindow(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+  { lowZoom = false }: { lowZoom?: boolean } = {},
+): boolean[] {
+  const grow = lowZoom ? 0.5 : 1;
+  const near: CanvasRect = {
+    x: visible.x - visible.width * grow,
+    y: visible.y - visible.height * grow,
+    width: visible.width * (1 + 2 * grow),
+    height: visible.height * (1 + 2 * grow),
+  };
+  return boxes.map((box) => touches(box, near));
+}
+
+/**
+ * The twins mounted next (#30016), from those `mounted` now: a page no
+ * longer `wanted` unmounts at once, and at most `perFrame` new ones mount,
+ * the nearest the view's centre first, so a fling across many designs never
+ * builds them all in one frame.
+ */
+export function sliceTwinMounts(
+  wanted: readonly boolean[],
+  mounted: readonly boolean[],
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+  perFrame = PLAN_TWINS_PER_FRAME,
+): boolean[] {
+  const next = wanted.map((on, index) => on && mounted[index] === true);
+  const centre = {
+    x: visible.x + visible.width / 2,
+    y: visible.y + visible.height / 2,
+  };
+  wanted
+    .map((on, index) => ({ on, index }))
+    .filter(({ on, index }) => on && !next[index])
+    .map(({ index }) => ({
+      index,
+      distance: distanceTo(boxes[index]!, centre),
+    }))
+    .sort((a, b) => a.distance - b.distance || a.index - b.index)
+    .slice(0, Math.max(0, perFrame))
+    .forEach(({ index }) => {
+      next[index] = true;
+    });
+  return next;
+}
+
+/**
+ * The pages near a pointer at `point` (content px) on a fine pointer
+ * (#30016): each page whose box is within `halo` screen px of it (so
+ * `halo / scale` content px), nearest first, with its distance in screen
+ * px (0: the pointer is over it).
+ */
+export function pagesNearPointer(
+  boxes: readonly CanvasRect[],
+  point: { x: number; y: number },
+  scale: number,
+  halo = PLAN_HOVER_HALO_PX,
+): { index: number; distance: number }[] {
+  const at = scale > 0 ? scale : 1;
+  return boxes
+    .map((box, index) => ({ index, distance: distanceTo(box, point) * at }))
+    .filter(({ distance }) => distance <= halo)
+    .sort((a, b) => a.distance - b.distance || a.index - b.index);
+}
+
+/** What `selectLivePool` ranks pages by (#30016). Every list holds page
+ *  indexes; a page not `eligible` (no twin) is never in the pool. */
+export interface LivePoolInput {
+  /** How many frames at most. */
+  size: number;
+  /** The pages drawn as twins, which this pool decides. */
+  eligible: readonly boolean[];
+  /** Pages kept live whatever else (`PlanCanvasPage.pinnedLive`). */
+  pinned?: readonly boolean[];
+  /** A touch screen: the last tap and the page in view, nothing nearer. */
+  touch?: boolean;
+  /** The page under the pointer, or -1. */
+  hovered?: number;
+  /** Pages near the pointer, nearest first (`pagesNearPointer`). */
+  halo?: readonly number[];
+  /** The page shown from the Pages menu or a `#cp-page:` link, or -1. */
+  focused?: number;
+  /** Pages the person clicked or tapped, newest first (the last tap first
+   *  on a touch screen). */
+  recent?: readonly number[];
+  /** Pages used in the last `PLAN_RECENT_USE_MS`, or whose frame has focus,
+   *  a selection or an open input: never let go for nearness alone. */
+  held?: readonly boolean[];
+  /** The pool before, for ties: a page already live stays before an equal
+   *  one. */
+  previous?: readonly number[];
+  /** Touch: what each page's frame costs, and the budget they share. The
+   *  first page is live whatever it costs. */
+  cost?: (index: number) => number;
+  budget?: number;
+  /** Desktop: the pages a recent click or the centre may still start, the
+   *  twin window (`twinWindow`); absent, every page. */
+  near?: readonly boolean[];
+}
+
+/**
+ * The pages that hold a live frame (#30016), best first, at most `size`.
+ *
+ * With a mouse or trackpad: pages kept live (`pinned`), then the page under
+ * the pointer, then the pages the person used in the last ten seconds or
+ * whose frame holds focus (`held`, newest first), then the pages within the
+ * pointer's halo, so a frame starts before the pointer arrives, then the
+ * page shown from the Pages menu, then the other pages clicked (newest
+ * first), then the pages on screen nearest its centre. A held page is let go
+ * only for a page the person reached for since (the pointer on it, or a
+ * newer click), never for one merely nearer.
+ *
+ * On a touch screen: pages kept live, then the last-tapped page, then a held
+ * page, then the page with the most of it in view; the first is live
+ * whatever it costs, each after it only while the frames' summed `cost`
+ * stays within `budget`.
+ */
+export function selectLivePool(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+  input: LivePoolInput,
+): number[] {
+  const {
+    size,
+    eligible,
+    pinned = [],
+    touch = false,
+    hovered = -1,
+    halo = [],
+    focused = -1,
+    recent = [],
+    held = [],
+    previous = [],
+    cost,
+    budget = Infinity,
+    near,
+  } = input;
+  const ok = (index: number) =>
+    index >= 0 && index < boxes.length && eligible[index] === true;
+  const nearOk = (index: number) => !near || near[index] === true;
+  const order: number[] = [];
+  const add = (index: number) => {
+    if (ok(index) && !order.includes(index)) order.push(index);
+  };
+  pinned.forEach((on, index) => on && add(index));
+  const heldByUse = recent.filter((index) => held[index] === true);
+  const heldOther = held
+    .map((on, index) => (on ? index : -1))
+    .filter((index) => index >= 0 && !heldByUse.includes(index));
+  if (touch) {
+    if (recent[0] !== undefined) add(recent[0]);
+    heldByUse.forEach(add);
+    heldOther.forEach(add);
+    add(pageInView(boxes, visible));
+  } else {
+    add(hovered);
+    heldByUse.forEach(add);
+    heldOther.forEach(add);
+    halo.forEach(add);
+    if (nearOk(focused)) add(focused);
+    recent.filter(nearOk).forEach(add);
+    const centre = {
+      x: visible.x + visible.width / 2,
+      y: visible.y + visible.height / 2,
+    };
+    boxes
+      .map((box, index) => ({
+        index,
+        distance: distanceTo(box, centre),
+        was: previous.includes(index) ? 0 : 1,
+      }))
+      .filter(({ index }) => overlap(boxes[index]!, visible) > 0)
+      .sort(
+        (a, b) => a.distance - b.distance || a.was - b.was || a.index - b.index,
+      )
+      .forEach(({ index }) => add(index));
+  }
+  const pool: number[] = [];
+  let spent = 0;
+  for (const index of order) {
+    if (pool.length >= size) break;
+    const each = cost ? cost(index) : 0;
+    if (pool.length > 0 && spent + each > budget) continue;
+    pool.push(index);
+    spent += each;
+  }
+  return pool;
 }

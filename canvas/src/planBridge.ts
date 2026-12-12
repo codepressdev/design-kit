@@ -164,6 +164,11 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     lastWidth = width;
     lastHeight = height;
     post({ type: "cp-plan-size", width: width, height: height });
+    // A page that changed size changed its DOM: the canvas's copy follows,
+    // used or not, so a frame let go keeps its last size as its twin. (A
+    // change, too, for the quiet that says the page settled.)
+    snapshotSoon();
+    armSettle();
   }
   function schedule() {
     if (queued) return;
@@ -404,6 +409,10 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     if (event.source === parent) {
       if (data.type === "cp-plan-pinch-drawn" && data.step === step)
         drawn = true;
+      else if (nested) return;
+      else if (data.type === "cp-plan-capture") startCapture();
+      else if (data.type === "cp-plan-restore") restore(data);
+      else if (data.type === "cp-plan-replay-tap") replayTap(data);
       return;
     }
     if (data.type !== "cp-plan-wheel" && data.type !== "cp-plan-gesture")
@@ -456,10 +465,395 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
         "[role=textbox], [role=combobox], [role=searchbox]")))) return;
     post({ type: "cp-plan-dblclick" });
   }
+  // ---- The canvas's twin (#30016) --------------------------------------
+  // Once the canvas asks ("cp-plan-capture"), the page's DOM as it is drawn
+  // is said to it ("cp-plan-dom-snapshot"): at once, then shortly after each
+  // click, input or change, and after the DOM changes while the page is
+  // settling or was just used. Live values are written into the copy, a
+  // canvas the page drew becomes an image, scripts go, and the state of the
+  // kit's interactive parts and the scroll are said beside it, so a page the
+  // canvas lets go keeps its exact state as its twin, and gets it back
+  // ("cp-plan-restore") when it is live again. A tap the person made on the
+  // twin is made again here ("cp-plan-replay-tap") before the page is shown.
+  var SNAPSHOT_MAX = 2000000, SNAPSHOT_DEBOUNCE = 120, SNAPSHOT_MAX_WAIT = 1000;
+  var capture = { armed: false, until: 0, timer: null, first: 0, last: "",
+    observer: null, root: null, loaded: false, settled: false,
+    settleTimer: null, settleBy: 0 };
+  // Settled (#30016): loaded, then no change for SETTLE_QUIET ms (what a
+  // load-time timer, fetch or mount adds is in), or SETTLE_MAX ms after load
+  // whatever changes.
+  var SETTLE_QUIET = 800, SETTLE_MAX = 1800;
+  var SKIP = { script: 1, style: 1, link: 1, meta: 1, noscript: 1, template: 1,
+    iframe: 1, frame: 1, object: 1, embed: 1, applet: 1, base: 1, title: 1 };
+  function kidsOf(el) {
+    var out = [];
+    for (var c = el.firstElementChild; c; c = c.nextElementSibling)
+      if (!SKIP[String(c.localName).toLowerCase()]) out.push(c);
+    return out;
+  }
+  function pathOf(el) {
+    var body = document.body, path = [];
+    while (el && el !== body) {
+      var up = el.parentElement;
+      if (!up) return null;
+      var at = kidsOf(up).indexOf(el);
+      if (at < 0) return null;
+      path.unshift(at);
+      el = up;
+    }
+    return el === body ? path : null;
+  }
+  function atPath(path) {
+    var el = document.body;
+    for (var n = 0; el && n < path.length; n++) el = kidsOf(el)[path[n]] || null;
+    return el;
+  }
+  var KIT_PARTS = [
+    ["state", "[data-kit-state]", "hidden"],
+    ["tab", "[data-kit-tab]", "selected"],
+    ["panel", "[data-kit-panel]", "hidden"],
+    ["details", "details", "open"]
+  ];
+  function kitStates() {
+    var out = {};
+    for (var k = 0; k < KIT_PARTS.length; k++) {
+      var list = document.querySelectorAll(KIT_PARTS[k][1]), values = [];
+      for (var n = 0; n < list.length && n < 5000; n++) {
+        var el = list[n], how = KIT_PARTS[k][2];
+        values.push(how === "hidden" ? !!el.hidden : how === "open" ? !!el.open :
+          el.getAttribute("aria-selected") === "true");
+      }
+      out[KIT_PARTS[k][0]] = values;
+    }
+    return out;
+  }
+  function scrolls() {
+    var inner = [], all = document.body ? document.body.getElementsByTagName("*") : [];
+    for (var n = 0; n < all.length && inner.length < 16; n++) {
+      var el = all[n];
+      if (el.scrollTop > 0 || el.scrollLeft > 0) {
+        var path = pathOf(el);
+        if (path) inner.push({ path: path, top: el.scrollTop, left: el.scrollLeft });
+      }
+    }
+    return { x: window.scrollX || 0, y: window.scrollY || 0, inner: inner };
+  }
+  function reflect(live, copy, swaps) {
+    var name = String(live.localName).toLowerCase();
+    if (name === "input") {
+      var type = String(live.type || "").toLowerCase();
+      if (type === "checkbox" || type === "radio") {
+        if (live.checked) copy.setAttribute("checked", "");
+        else copy.removeAttribute("checked");
+      } else if (type !== "password" && type !== "file") {
+        copy.setAttribute("value", live.value);
+      }
+    } else if (name === "textarea") {
+      copy.textContent = live.value;
+    } else if (name === "select") {
+      for (var n = 0; n < live.options.length && n < copy.options.length; n++) {
+        if (live.options[n].selected) copy.options[n].setAttribute("selected", "");
+        else copy.options[n].removeAttribute("selected");
+      }
+    } else if (name === "canvas") {
+      try {
+        var url = live.toDataURL("image/png");
+        if (url && url.indexOf("data:image/png") === 0) swaps.push([copy, url, live]);
+      } catch (error) {}
+    }
+  }
+  function rulesOf(sheet) {
+    try {
+      var rules = sheet.cssRules, text = "";
+      for (var n = 0; n < rules.length; n++) text += rules[n].cssText + "\\n";
+      return text;
+    } catch (error) { return ""; }
+  }
+  function serialize() {
+    var root = document.documentElement;
+    if (!root) return null;
+    var clone = root.cloneNode(true);
+    var live = root.getElementsByTagName("*"), copy = clone.getElementsByTagName("*");
+    var swaps = [];
+    if (live.length === copy.length)
+      for (var n = 0; n < live.length; n++) reflect(live[n], copy[n], swaps);
+    for (var s = 0; s < swaps.length; s++) {
+      var img = document.createElement("img"), from = swaps[s][0];
+      img.setAttribute("src", swaps[s][1]);
+      img.setAttribute("width", String(swaps[s][2].width));
+      img.setAttribute("height", String(swaps[s][2].height));
+      ["id", "class", "style"].forEach(function (attr) {
+        if (from.hasAttribute(attr)) img.setAttribute(attr, from.getAttribute(attr));
+      });
+      if (from.parentNode) from.parentNode.replaceChild(img, from);
+    }
+    // Sheets the page built with the CSSOM (no text) or linked: their rules.
+    var styles = root.getElementsByTagName("style"),
+      copies = clone.getElementsByTagName("style"), extra = "";
+    for (var t = 0; t < styles.length && t < copies.length; t++)
+      if (!styles[t].textContent.trim() && styles[t].sheet)
+        copies[t].textContent = rulesOf(styles[t].sheet);
+    var sheets = document.styleSheets || [];
+    for (var u = 0; u < sheets.length; u++) {
+      var owner = sheets[u].ownerNode;
+      if (owner && String(owner.localName).toLowerCase() === "link")
+        extra += rulesOf(sheets[u]);
+    }
+    var adopted = document.adoptedStyleSheets || [];
+    for (var v = 0; v < adopted.length; v++) extra += rulesOf(adopted[v]);
+    var drop = clone.querySelectorAll("script, [data-codepress-" + "plan-bridge], " +
+      "[data-codepress-" + "plan-scrollbar], link[rel~=stylesheet]");
+    for (var d = 0; d < drop.length; d++)
+      if (drop[d].parentNode) drop[d].parentNode.removeChild(drop[d]);
+    if (extra) {
+      var style = document.createElement("style");
+      style.textContent = extra;
+      var head = clone.querySelector("head") || clone;
+      head.appendChild(style);
+    }
+    return "<!doctype html>" + clone.outerHTML;
+  }
+  function snapshot() {
+    capture.timer = null;
+    capture.first = 0;
+    if (nested || !capture.armed) return;
+    var html;
+    try { html = serialize(); } catch (error) { return; }
+    if (!html || html.length > SNAPSHOT_MAX) return;
+    var states = kitStates(), scroll = scrolls();
+    var key = html + JSON.stringify(states) + JSON.stringify(scroll) +
+      (capture.settled ? "|settled" : "");
+    if (key === capture.last) return;
+    capture.last = key;
+    var doc = document.documentElement;
+    post({
+      type: "cp-plan-dom-snapshot", html: html, kitStates: states, scroll: scroll,
+      width: Math.ceil(doc.scrollWidth), height: lastHeight,
+      settled: capture.settled
+    });
+  }
+  function snapshotSoon() {
+    if (!capture || !capture.armed) return;
+    var now = Date.now();
+    if (capture.timer !== null) {
+      if (now - capture.first >= SNAPSHOT_MAX_WAIT) return;
+      clearTimeout(capture.timer);
+    } else capture.first = now;
+    capture.timer = setTimeout(snapshot, SNAPSHOT_DEBOUNCE);
+  }
+  // Said at once, not after the debounce: the canvas may let this frame go
+  // right after (a replayed tap, then a tap on another page).
+  function snapshotNow() {
+    if (capture.timer !== null) clearTimeout(capture.timer);
+    snapshot();
+  }
+  function used() {
+    if (!capture.armed) return;
+    capture.until = Date.now() + 1500;
+    snapshotSoon();
+  }
+  function changed() {
+    armSettle();
+    if (capture.armed && Date.now() < capture.until) snapshotSoon();
+  }
+  function armSettle() {
+    if (!capture.loaded || capture.settled) return;
+    if (capture.settleTimer !== null) clearTimeout(capture.settleTimer);
+    var left = Math.max(0, capture.settleBy - Date.now());
+    capture.settleTimer = setTimeout(settle, Math.min(SETTLE_QUIET, left));
+  }
+  function settle() {
+    capture.settleTimer = null;
+    if (capture.settled) return;
+    capture.settled = true;
+    if (!capture.armed) return;
+    if (capture.timer !== null) clearTimeout(capture.timer);
+    snapshot();
+  }
+  function markLoaded() {
+    if (capture.loaded) return;
+    capture.loaded = true;
+    capture.settleBy = Date.now() + SETTLE_MAX;
+    armSettle();
+  }
+  function observeChanges() {
+    var root = document.documentElement;
+    if (!capture.armed || !root || !window.MutationObserver ||
+      capture.root === root) return;
+    if (capture.observer) capture.observer.disconnect();
+    else capture.observer = new MutationObserver(changed);
+    capture.observer.observe(root, { childList: true, subtree: true,
+      attributes: true, characterData: true });
+    capture.root = root;
+  }
+  // Loaded: what the page's own scripts drew on load is in, so its DOM is
+  // said again; it is said settled once quiet (#30016).
+  function onLoaded() {
+    markLoaded();
+    if (capture.armed) snapshotSoon();
+  }
+  function startCapture() {
+    if (nested) return;
+    var first = !capture.armed;
+    capture.armed = true;
+    capture.until = Math.max(capture.until, Date.now() + (first ? 3000 : 0));
+    // Asked after the page loaded: its quiet window starts now.
+    if (document.readyState === "complete") markLoaded();
+    observeChanges();
+    if (capture.timer !== null) clearTimeout(capture.timer);
+    snapshot();
+  }
+  // Runs act with el (and the root and body) scrolling at once, then puts
+  // back their own scroll-behavior.
+  function instantly(el, act, value) {
+    var els = [el, document.documentElement, document.body], kept = [];
+    for (var n = 0; n < els.length; n++) {
+      var one = els[n];
+      if (!one || !one.style || kept.some(function (k) { return k[0] === one; }))
+        continue;
+      kept.push([one, one.style.getPropertyValue("scroll-behavior"),
+        one.style.getPropertyPriority("scroll-behavior")]);
+      one.style.setProperty("scroll-behavior", "auto", "important");
+    }
+    try { act(el, value); } finally {
+      for (var m = 0; m < kept.length; m++)
+        kept[m][0].style.setProperty("scroll-behavior", kept[m][1], kept[m][2]);
+    }
+  }
+  function restore(data) {
+    var states = data.kitStates;
+    if (states && typeof states === "object") {
+      for (var k = 0; k < KIT_PARTS.length; k++) {
+        var values = states[KIT_PARTS[k][0]];
+        if (!values || !values.length) continue;
+        var list = document.querySelectorAll(KIT_PARTS[k][1]), how = KIT_PARTS[k][2];
+        for (var n = 0; n < list.length && n < values.length; n++) {
+          var on = values[n] === true, el = list[n];
+          if (how === "hidden") el.hidden = on;
+          else if (how === "open") el.open = on;
+          else el.setAttribute("aria-selected", on ? "true" : "false");
+        }
+      }
+    }
+    var scroll = data.scroll;
+    if (scroll && typeof scroll === "object") {
+      var inner = scroll.inner || [];
+      for (var i = 0; i < inner.length && i < 16; i++) {
+        var target = inner[i] && inner[i].path ? atPath(inner[i].path) : null;
+        if (!target) continue;
+        instantly(target, function (el, at) {
+          el.scrollTop = Number(at.top) || 0;
+          el.scrollLeft = Number(at.left) || 0;
+        }, inner[i]);
+      }
+      // At once, whatever the page's scroll-behavior: where it stands is
+      // read just after, and a clipped frame is drawn there.
+      if (window.scrollTo)
+        instantly(document.scrollingElement || document.documentElement,
+          function () {
+            try { window.scrollTo(Number(scroll.x) || 0, Number(scroll.y) || 0); }
+            catch (error) {}
+          }, null);
+    }
+    // Where the page is scrolled now: a page shorter than the scroll asked
+    // for stops short, and a clipped frame is drawn where it stopped.
+    post({ type: "cp-plan-restored", scrollY: window.scrollY || 0 });
+    schedule();
+  }
+  var FOCUSABLE = "input, textarea, select, button, a[href], [tabindex], " +
+    "[contenteditable], summary";
+  var NOT_TEXT = { button: 1, submit: 1, reset: 1, checkbox: 1, radio: 1,
+    image: 1, file: 1, range: 1, color: 1, hidden: 1 };
+  function takesText(node) {
+    var tag = node.tagName;
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT")
+      return !NOT_TEXT[String(node.type || "text").toLowerCase()];
+    return !!node.isContentEditable;
+  }
+  // The text control a replayed tap focused. When the canvas then hands the
+  // focus to this frame, WebKit has refused it (a sandboxed frame takes focus
+  // only once the person's tap has reached it), so the control is focused
+  // again when this window gains focus: tried for a short while, and only
+  // while nothing else here has the focus.
+  var replayedFocus = null, replayedAt = 0;
+  function refocusReplayed() {
+    var target = replayedFocus;
+    replayedFocus = null;
+    if (!target || Date.now() - replayedAt > 3000) return;
+    var tries = [0, 50, 150, 400], index = 0;
+    var attempt = function () {
+      var active = document.activeElement;
+      if (active === target || !target.isConnected) return;
+      if (active && active !== document.body && active !== document.documentElement)
+        return;
+      try { target.focus({ preventScroll: true }); } catch (error) {}
+      index += 1;
+      if (document.activeElement !== target && index < tries.length)
+        setTimeout(attempt, tries[index]);
+    };
+    attempt();
+  }
+  function replayTap(data) {
+    var x = Number(data.x) - (window.scrollX || 0),
+      y = Number(data.y) - (window.scrollY || 0);
+    var el = isFinite(x) && isFinite(y) && document.elementFromPoint ?
+      document.elementFromPoint(x, y) : null;
+    if (el) {
+      // Only a control that takes text is focused (so its keyboard opens):
+      // focus given from script to a button or link draws a focus ring in a
+      // frame nobody has touched, which a real tap never does.
+      var focus = el.closest ? el.closest(FOCUSABLE) : null;
+      if (focus && focus.focus && takesText(focus)) {
+        try { focus.focus({ preventScroll: true }); } catch (error) {}
+        replayedFocus = focus;
+        replayedAt = Date.now();
+      }
+      var init = { bubbles: true, cancelable: true, composed: true, view: window,
+        clientX: x, clientY: y, button: 0, buttons: 1 };
+      var fire = function (Type, name, extra) {
+        if (typeof Type !== "function") return;
+        var options = {};
+        for (var key in init) options[key] = init[key];
+        for (var more in extra) options[more] = extra[more];
+        try { el.dispatchEvent(new Type(name, options)); } catch (error) {}
+      };
+      var pointer = { pointerId: 1, isPrimary: true, pointerType: "touch" };
+      fire(window.PointerEvent, "pointerdown", pointer);
+      fire(window.MouseEvent, "mousedown", {});
+      fire(window.PointerEvent, "pointerup", pointer);
+      fire(window.MouseEvent, "mouseup", { buttons: 0 });
+      if (el.click) el.click();
+      snapshotNow();
+    }
+    post({ type: "cp-plan-replayed", step: data.step, hit: !!el });
+    schedule();
+    used();
+  }
   var alive = false;
   function probe() { alive = true; }
   // Every listener is on the window and a named function, so binding twice
   // adds none twice; a rewrite of the page (document.open) erases them all.
+  // The page's own window gaining or losing the focus (an input, a
+  // selection): the host's document does not always see focus move from
+  // one frame to another, so the page says so itself.
+  // From the events, not document.hasFocus() (which an emulated or embedded
+  // window may always answer true): gaining it (focus, focusin) or losing it
+  // (blur, focusout), the last before the focus settles winning, so moving
+  // from one input to the next in the page stays focused. Said only when it
+  // changes.
+  var saidFocus = null, focusTimer = null, focusNow = false;
+  function sayFocus() {
+    focusTimer = null;
+    if (focusNow === saidFocus) return;
+    saidFocus = focusNow;
+    post({ type: "cp-plan-focus", focused: focusNow });
+  }
+  function onFocusEvent(event) {
+    if (event.type === "focus" && event.target === window) refocusReplayed();
+    focusNow = event.type === "focus" || event.type === "focusin";
+    if (focusTimer === null) focusTimer = setTimeout(sayFocus, 0);
+  }
   function arm() {
     window.addEventListener("cp-plan-bridge-probe", probe);
     window.addEventListener("wheel", onWheel, { capture: true, passive: false });
@@ -471,7 +865,15 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     if (nested) return;
     window.addEventListener("keydown", onKey);
     window.addEventListener("dblclick", onDoubleClick);
+    window.addEventListener("click", used);
+    window.addEventListener("input", used, true);
+    window.addEventListener("change", used, true);
+    window.addEventListener("focus", onFocusEvent);
+    window.addEventListener("blur", onFocusEvent);
+    window.addEventListener("focusin", onFocusEvent);
+    window.addEventListener("focusout", onFocusEvent);
     window.addEventListener("load", schedule);
+    window.addEventListener("load", onLoaded);
     window.addEventListener("DOMContentLoaded", schedule);
     ["touchstart", "touchmove", "touchend", "touchcancel"].forEach(
       function (name) {
@@ -487,6 +889,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       schedule();
     }
     watch();
+    observeChanges();
   }
   window.__cpPlanBridge = { check: check };
   arm();
@@ -667,7 +1070,128 @@ export type PlanBridgeMessage =
    *  (#22712): the host edits that page. */
   | { type: "dblclick" }
   /** Anything in the page was clicked (#25494). */
-  | { type: "press" };
+  | { type: "press" }
+  /** The page's DOM as it is drawn (#30016), once the canvas asked for it
+   *  (`planCapture`): what its twin is drawn from when the canvas lets the
+   *  frame go, and what `planRestore` gives back to a new frame. */
+  | ({ type: "dom-snapshot" } & PlanDomSnapshot)
+  /** The page applied a `planRestore` (#30016). */
+  | { type: "restored"; scrollY?: number }
+  /** The page's window gained or lost the focus (#30016): an input or a
+   *  selection in it is in use. The canvas holds the last page that gained
+   *  it until the focus lands elsewhere it can see; a loss alone (to
+   *  another app) lets nothing go. */
+  | { type: "focus"; focused: boolean }
+  /** The page made a replayed tap (#30016): `hit` when something was there. */
+  | { type: "replayed"; step: number; hit: boolean };
+
+/**
+ * The state of the kit's interactive parts in a page (#30016), each list in
+ * document order: `[data-kit-state]` and `[data-kit-panel]` hidden,
+ * `[data-kit-tab]` selected, `<details>` open.
+ */
+export interface PlanKitStates {
+  state: boolean[];
+  tab: boolean[];
+  panel: boolean[];
+  details: boolean[];
+}
+
+/** Where a page and its scrolled areas are scrolled to (#30016): an area is
+ *  named by its path of child indexes from the body (`TWIN_PATH_SKIP`
+ *  elements not counted). */
+export interface PlanScrollState {
+  x: number;
+  y: number;
+  inner: { path: number[]; top: number; left: number }[];
+}
+
+/** A page's DOM snapshot (#30016, `cp-plan-dom-snapshot`). */
+export interface PlanDomSnapshot {
+  /** The document, scripts gone, live values written in. */
+  html: string;
+  kitStates: PlanKitStates;
+  scroll: PlanScrollState;
+  /** The page's size when it was taken (CSS px), or null. */
+  width: number | null;
+  height: number | null;
+  /** Taken once the page had loaded and then gone quiet: no DOM or size
+   *  change for 800 ms, or 1.8 s after load whatever changes. What a page's
+   *  scripts add later than that is not in it. */
+  settled?: boolean;
+}
+
+/** The longest snapshot a page may say (#30016), in characters: a hostile
+ *  page cannot flood the canvas. */
+export const PLAN_SNAPSHOT_MAX_CHARS = 2_000_000;
+
+/** What the canvas asks a page's bridge for its DOM with (#30016): from then
+ *  on the page says it after each use. */
+export function planCapture(): { type: "cp-plan-capture" } {
+  return { type: "cp-plan-capture" };
+}
+
+/** What the canvas gives a new frame of a page it had let go (#30016): the
+ *  kit's parts and the scroll as the page last had them. */
+export function planRestore(snapshot: {
+  kitStates: PlanKitStates;
+  scroll: PlanScrollState;
+}): {
+  type: "cp-plan-restore";
+  kitStates: PlanKitStates;
+  scroll: PlanScrollState;
+} {
+  return {
+    type: "cp-plan-restore",
+    kitStates: snapshot.kitStates,
+    scroll: snapshot.scroll,
+  };
+}
+
+/** A tap the person made on a page's twin (#30016), for its frame to make
+ *  again: `x`, `y` in the page's own CSS px from its top-left. */
+export function planReplayTap(
+  x: number,
+  y: number,
+  step: number,
+): { type: "cp-plan-replay-tap"; x: number; y: number; step: number } {
+  return { type: "cp-plan-replay-tap", x, y, step };
+}
+
+const MAX_KIT_PARTS = 5_000;
+
+function booleans(value: unknown): boolean[] {
+  return Array.isArray(value)
+    ? value.slice(0, MAX_KIT_PARTS).map((entry) => entry === true)
+    : [];
+}
+
+function scrollState(value: unknown): PlanScrollState {
+  const raw = (typeof value === "object" && value !== null ? value : {}) as {
+    x?: unknown;
+    y?: unknown;
+    inner?: unknown;
+  };
+  const inner = Array.isArray(raw.inner) ? raw.inner.slice(0, 16) : [];
+  return {
+    x: num(raw.x, 0, PLAN_PAGE_MAX_WIDTH) ?? 0,
+    y: num(raw.y, 0, PLAN_PAGE_MAX_HEIGHT) ?? 0,
+    inner: inner.flatMap((entry) => {
+      if (typeof entry !== "object" || entry === null) return [];
+      const { path, top, left } = entry as Record<string, unknown>;
+      if (!Array.isArray(path) || path.length > 64) return [];
+      const steps = path.map((step) => num(step, 0, 100_000));
+      if (steps.some((step) => step === null)) return [];
+      return [
+        {
+          path: steps.map((step) => Math.floor(step!)),
+          top: num(top, 0, PLAN_PAGE_MAX_HEIGHT) ?? 0,
+          left: num(left, 0, PLAN_PAGE_MAX_WIDTH) ?? 0,
+        },
+      ];
+    }),
+  };
+}
 
 const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, value));
@@ -755,6 +1279,45 @@ export function parsePlanBridgeMessage(
   }
   if (message.type === "cp-plan-dblclick") return { type: "dblclick" };
   if (message.type === "cp-plan-press") return { type: "press" };
+  if (message.type === "cp-plan-restored") {
+    const scrollY = num(message.scrollY, 0, PLAN_PAGE_TOUCH_MAX_HEIGHT * 4);
+    return scrollY === null
+      ? { type: "restored" }
+      : { type: "restored", scrollY };
+  }
+  if (message.type === "cp-plan-focus")
+    return { type: "focus", focused: message.focused === true };
+  if (message.type === "cp-plan-replayed") {
+    const step = num(message.step, 0, Number.MAX_SAFE_INTEGER);
+    if (step === null) return null;
+    return { type: "replayed", step, hit: message.hit === true };
+  }
+  if (message.type === "cp-plan-dom-snapshot") {
+    const html = message.html;
+    if (typeof html !== "string" || html.length > PLAN_SNAPSHOT_MAX_CHARS)
+      return null;
+    const states = (
+      typeof message.kitStates === "object" && message.kitStates !== null
+        ? message.kitStates
+        : {}
+    ) as Record<string, unknown>;
+    const width = num(message.width, 1, PLAN_PAGE_MAX_WIDTH);
+    const height = num(message.height, 1, PLAN_PAGE_MAX_HEIGHT);
+    return {
+      type: "dom-snapshot",
+      html,
+      kitStates: {
+        state: booleans(states.state),
+        tab: booleans(states.tab),
+        panel: booleans(states.panel),
+        details: booleans(states.details),
+      },
+      scroll: scrollState(message.scroll),
+      width: width === null ? null : Math.ceil(width),
+      height: height === null ? null : Math.ceil(height),
+      settled: message.settled === true,
+    };
+  }
   if (message.type === "cp-plan-focus-page") {
     const page = message.page;
     if (typeof page !== "string") return null;

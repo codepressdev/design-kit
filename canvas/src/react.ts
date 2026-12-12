@@ -6,3 +6,4 @@
 export * from "./PlanCanvas.tsx";
 export * from "./usePanZoom.ts";
 export { PlanSkeleton } from "./parts.tsx";
+export { ShadowTwin, type ShadowTwinProps } from "./ShadowTwinView.tsx";

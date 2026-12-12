@@ -1,0 +1,1621 @@
+/**
+ * The Static Twin engine (#30016) in real browsers, the canvas built from
+ * `canvas/src` with each page's frame a sandboxed `srcdoc` with the bridge,
+ * as the hosts draw them:
+ *
+ * - two designs with the same CSS at 390 × 844 and 1280 × 800, in a 1280 px
+ *   window, each take their own box's `@media`, `vw`/`vh` and theme rules,
+ *   and two at one viewport share one constructed sheet (Chromium, WebKit);
+ * - hostile HTML runs nothing as a twin: no script, no handler, no frame;
+ *   fixed is absolute and animation is off (Chromium, WebKit);
+ * - five script-rendered designs are baked one hidden frame at a time;
+ * - a tap on a twin is made again in its frame, and a frame let go keeps
+ *   its DOM as its twin (Chromium, touch);
+ * - a twin and its live frame draw the same pixels (Chromium, 1280 × 800
+ *   and 390 × 844).
+ *
+ * Run with `pnpm test:browser`.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { chromium, webkit } from "@playwright/test";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const scratch = mkdtempSync(
+  join(process.env.TMPDIR || tmpdir(), "design-kit-canvas-twin-"),
+);
+after(() => rmSync(scratch, { recursive: true, force: true }));
+
+const ENTRY = `
+import { createRoot } from "react-dom/client";
+import { PlanCanvas, usePlanCanvasView } from ${JSON.stringify(join(root, "canvas/src/react.ts"))};
+import { injectPlanBridge } from ${JSON.stringify(join(root, "canvas/src/index.ts"))};
+
+function Host({ config }) {
+  const view = usePlanCanvasView();
+  window.__view = view;
+  const pages = config.pages.map((page) => ({
+    ...page,
+    render: (frame) => (
+      <iframe
+        ref={frame.ref}
+        title={page.key}
+        srcDoc={injectPlanBridge(page.html)}
+        sandbox="allow-scripts"
+        style={{ ...frame.style, ...frame.reveal }}
+        onLoad={frame.onLoad}
+      />
+    ),
+  }));
+  return (
+    <div style={{ position: "fixed", inset: 0, display: "flex" }}>
+      <PlanCanvas
+        pages={pages}
+        view={view}
+        desktopLivePool={config.pool}
+        coarsePointer={config.touch}
+        touchLiveBudget={config.budget}
+        touchLowZoomBudget={config.budget}
+        fallbackMs={config.fallbackMs ?? 2000}
+      />
+    </div>
+  );
+}
+
+let app = null;
+window.__mount = (config) => {
+  app?.unmount();
+  const host = document.getElementById("app");
+  app = createRoot(host);
+  app.render(<Host config={config} />);
+};
+// The same canvas with new props: its state (snapshots, bakes) stays.
+window.__update = (config) => app.render(<Host config={config} />);
+`;
+
+let pageUrl;
+before(async () => {
+  const { build } = await import("esbuild");
+  const entry = join(scratch, "entry.jsx");
+  writeFileSync(entry, ENTRY);
+  const out = await build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: "iife",
+    jsx: "automatic",
+    define: { "process.env.NODE_ENV": '"production"' },
+    nodePaths: [join(root, "node_modules")],
+    absWorkingDir: root,
+  });
+  const css = readFileSync(join(root, "canvas/src/canvas.css"), "utf8");
+  const file = join(scratch, "index.html");
+  writeFileSync(
+    file,
+    `<!doctype html><html><head><style>html,body{margin:0;height:100%}${css}</style></head><body><div id="app"></div><script>${out.outputFiles[0].text.replace(/<\/script/gi, "<\\/script")}</script></body></html>`,
+  );
+  pageUrl = pathToFileURL(file).href;
+});
+
+const SHARED_CSS = `
+:root { --brand: rgb(0, 144, 255); }
+html.dark { color-scheme: dark; }
+body { margin: 0; background: rgb(17, 17, 17); color: var(--brand); font: 16px sans-serif; }
+.hero { height: 50vh; width: 100vw; }
+.sidebar { display: none; }
+@media (min-width: 768px) { .sidebar { display: block; } }
+`;
+const sharedPage = (label) =>
+  `<!doctype html><html class="dark"><head><style>${SHARED_CSS}</style></head><body><div class="hero">${label}</div><div class="sidebar">side</div></body></html>`;
+
+/** A canvas mounted with `config`, at 100% with its corner at the canvas's. */
+async function mount(page, config) {
+  await page.goto(pageUrl);
+  await page.evaluate((c) => window.__mount(c), config);
+  await page.waitForSelector('[data-testid="plan-canvas"]');
+  await page.evaluate(() =>
+    window.__view.update(() => ({ fit: false, scale: 1, x: 0, y: 0 })),
+  );
+  await page.waitForSelector('[data-testid="plan-canvas"][data-scale="1"]');
+}
+
+/** In page: what a twin's element computes, by the page key and selector. */
+const twinStyle = (page, key, selector, props) =>
+  page.evaluate(
+    ([k, sel, names]) => {
+      const host = document.querySelector(
+        `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+      );
+      const element = host?.shadowRoot?.querySelector(sel);
+      if (!element) return null;
+      const style = getComputedStyle(element);
+      return Object.fromEntries(
+        names.map((name) => [name, style.getPropertyValue(name)]),
+      );
+    },
+    [key, selector, props],
+  );
+
+for (const [name, engine] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+]) {
+  test(`${name}: two designs with the same CSS at 390 × 844 and 1280 × 800 in a 1280 px window take their own box's rules, and one viewport shares one sheet (#30016)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 800 },
+      });
+      await mount(page, {
+        pool: 0,
+        pages: [
+          {
+            key: "phone",
+            title: "Phone",
+            html: sharedPage("P"),
+            viewport: { width: 390, height: 844 },
+            placement: { x: 0, y: 0 },
+          },
+          {
+            key: "phone2",
+            title: "Phone 2",
+            html: sharedPage("Q"),
+            viewport: { width: 390, height: 844 },
+            placement: { x: 440, y: 0 },
+          },
+          {
+            key: "desk",
+            title: "Desktop",
+            html: sharedPage("D"),
+            viewport: { width: 1280, height: 800 },
+            placement: { x: 0, y: 1000 },
+          },
+        ],
+      });
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll('[data-testid="plan-canvas-twin"]')
+            .length === 3,
+      );
+      assert.equal(await page.locator("iframe").count(), 0);
+      assert.deepEqual(
+        await twinStyle(page, "phone", ".sidebar", ["display"]),
+        { display: "none" },
+      );
+      assert.deepEqual(await twinStyle(page, "desk", ".sidebar", ["display"]), {
+        display: "block",
+      });
+      assert.deepEqual(
+        await twinStyle(page, "phone", ".hero", ["height", "width"]),
+        { height: "422px", width: "390px" },
+      );
+      assert.deepEqual(
+        await twinStyle(page, "desk", ".hero", ["height", "width"]),
+        { height: "400px", width: "1280px" },
+      );
+      assert.deepEqual(
+        await twinStyle(page, "phone", "cp-page-body", [
+          "color",
+          "background-color",
+        ]),
+        {
+          color: "rgb(0, 144, 255)",
+          "background-color": "rgb(17, 17, 17)",
+        },
+      );
+      assert.deepEqual(
+        await twinStyle(page, "phone", "cp-page-html", ["color-scheme"]),
+        { "color-scheme": "dark" },
+      );
+      // The host's own CSS does not reach in.
+      await page.addStyleTag({
+        content:
+          "div { display: none !important } body * { color: red !important }",
+      });
+      assert.deepEqual(await twinStyle(page, "desk", ".hero", ["display"]), {
+        display: "block",
+      });
+      const sharing = await page.evaluate(() => {
+        const roots = [
+          ...document.querySelectorAll('[data-testid="plan-canvas-twin"]'),
+        ].map((h) => h.shadowRoot);
+        const sheets = roots.map((r) => r.adoptedStyleSheets ?? []);
+        return {
+          adopted: sheets.every((list) => list.length > 0),
+          phonesShare: sheets[0].at(-1) === sheets[1].at(-1),
+          desktopOwn: sheets[0].at(-1) !== sheets[2].at(-1),
+        };
+      });
+      assert.deepEqual(sharing, {
+        adopted: true,
+        phonesShare: true,
+        desktopOwn: true,
+      });
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test(`${name}: hostile HTML runs nothing as a twin; fixed is absolute and animation off (#30016)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 800 },
+      });
+      const hostile = `<!doctype html><html><head><style>
+        .bar { position: fixed; inset: 0; height: 40px; background: rgb(255, 0, 0); }
+        .spin { will-change: transform; animation: spin 1s infinite; }
+        @keyframes spin { to { transform: rotate(360deg) } }
+      </style></head><body>
+        <script>window.parent.__xss = 1; window.__xss = 1;</script>
+        <img src=x onerror="window.__xss=1">
+        <iframe src="https://evil.invalid"></iframe>
+        <svg><title><img src=x onerror="window.__xss=1"></title></svg>
+        <div class="bar">bar</div><div class="spin">spin</div>
+      </body></html>`;
+      await mount(page, {
+        pool: 0,
+        pages: [
+          {
+            key: "h",
+            title: "Hostile",
+            html: hostile,
+            viewport: { width: 600, height: 400 },
+            placement: { x: 0, y: 0 },
+          },
+        ],
+      });
+      await page.waitForSelector('[data-testid="plan-canvas-twin"]');
+      // Its image has tried its (broken) source: an onerror would have run.
+      await page.waitForFunction(() => {
+        const root = document.querySelector(
+          '[data-testid="plan-canvas-twin"]',
+        )?.shadowRoot;
+        const img = root?.querySelector("img");
+        return Boolean(img?.complete);
+      });
+      assert.equal(await page.evaluate(() => window.__xss), undefined);
+      const inside = await page.evaluate(() => {
+        const root = document.querySelector(
+          '[data-testid="plan-canvas-twin"]',
+        ).shadowRoot;
+        return {
+          iframes: root.querySelectorAll("iframe").length,
+          scripts: root.querySelectorAll("script").length,
+          handlers: [...root.querySelectorAll("*")].filter((el) =>
+            [...el.attributes].some((a) => a.name.startsWith("on")),
+          ).length,
+        };
+      });
+      assert.deepEqual(inside, { iframes: 0, scripts: 0, handlers: 0 });
+      assert.deepEqual(await twinStyle(page, "h", ".bar", ["position"]), {
+        position: "absolute",
+      });
+      const spin = await twinStyle(page, "h", ".spin", [
+        "animation-name",
+        "will-change",
+      ]);
+      assert.deepEqual(spin, {
+        "animation-name": "none",
+        "will-change": "auto",
+      });
+      // The fixed bar stays inside its card.
+      const inCard = await page.evaluate(() => {
+        const host = document.querySelector('[data-testid="plan-canvas-twin"]');
+        const bar = host.shadowRoot
+          .querySelector(".bar")
+          .getBoundingClientRect();
+        const card = host.getBoundingClientRect();
+        return bar.top >= card.top - 1 && bar.right <= card.right + 1;
+      });
+      assert.equal(inCard, true);
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+test("Chromium: five script-rendered designs are baked one hidden frame at a time, each drawn as a twin from its DOM (#30016)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    const scripted = (n) =>
+      `<!doctype html><html><head><style>h2{color:rgb(0,128,0)}</style></head><body><div id="root"></div><script>setTimeout(function(){document.getElementById("root").innerHTML="<h2>Baked ${n}</h2>"},150)</script></body></html>`;
+    await page.goto(pageUrl);
+    await page.evaluate(() => {
+      window.__most = 0;
+      new MutationObserver(() => {
+        window.__most = Math.max(
+          window.__most,
+          document.querySelectorAll("iframe").length,
+        );
+      }).observe(document.body, { childList: true, subtree: true });
+    });
+    await page.evaluate((c) => window.__mount(c), {
+      pool: 0,
+      fallbackMs: 4000,
+      pages: Array.from({ length: 5 }, (_, n) => ({
+        key: `s${n}`,
+        title: `Scripted ${n}`,
+        html: scripted(n),
+        viewport: { width: 300, height: 200 },
+        placement: { x: n * 340, y: 0 },
+      })),
+    });
+    await page.evaluate(() =>
+      window.__view.update(() => ({ fit: false, scale: 0.6, x: 0, y: 40 })),
+    );
+    await page.waitForFunction(
+      () =>
+        [
+          ...document.querySelectorAll('[data-testid="plan-canvas-twin"]'),
+        ].filter((h) => /Baked \d/.test(h.shadowRoot?.textContent ?? ""))
+          .length === 5 &&
+        // The last bake ends once its page has settled.
+        document.querySelectorAll("iframe").length === 0,
+      null,
+      { timeout: 20_000 },
+    );
+    assert.equal(await page.evaluate(() => window.__most), 1);
+    assert.equal(await page.locator("iframe").count(), 0);
+    assert.deepEqual(await twinStyle(page, "s3", "h2", ["color"]), {
+      color: "rgb(0, 128, 0)",
+    });
+  } finally {
+    await browser.close();
+  }
+});
+
+const TOGGLE = `<!doctype html><html><head><style>body{margin:0;font:20px sans-serif;background:#fff} button{display:block;width:200px;height:60px;margin:20px}</style></head><body>
+<button id="b" onclick="document.getElementById('s').textContent='On'">Toggle</button><p id="s">Off</p></body></html>`;
+
+const FORM = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} input{display:block;margin:20px;width:200px;height:32px}</style></head><body><input id="i" aria-label="Name"><p id="s">Short</p></body></html>`;
+
+/** The frame of the page `key`, as Playwright drives it. */
+async function frameOfPage(page, key) {
+  const handle = await page.waitForSelector(`[data-page-key="${key}"] iframe`);
+  return handle.contentFrame();
+}
+
+test("Chromium: a live page that grows long after it was last used keeps that size, and that DOM, as its twin when it is let go (#30016)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    // No declared viewport: each page is as tall as its content says.
+    await mount(page, {
+      pool: 1,
+      pages: [
+        { key: "a", title: "A", html: FORM, placement: { x: 0, y: 0 } },
+        { key: "b", title: "B", html: FORM, placement: { x: 2400, y: 0 } },
+      ],
+    });
+    await page.evaluate(() =>
+      window.__view.update(() => ({ fit: false, scale: 0.3, x: 0, y: 40 })),
+    );
+    await page.waitForSelector('[data-testid="plan-canvas"][data-scale="0.3"]');
+    const at = async (key) =>
+      page.locator(`[data-page-key="${key}"]`).boundingBox();
+    const boxA = await at("a");
+    await page.mouse.move(boxA.x + 20, boxA.y + 20);
+    await page.waitForSelector('[data-page-key="a"][data-revealed="true"]');
+    const before = await at("a");
+    // The snapshots the canvas hears from a's frame.
+    await page.evaluate(() => {
+      window.__grown = false;
+      window.addEventListener("message", (event) => {
+        if (
+          event.data?.type === "cp-plan-dom-snapshot" &&
+          event.data.html.includes("Loaded later")
+        )
+          window.__grown = true;
+      });
+    });
+    const frame = await frameOfPage(page, "a");
+    // Long past the bridge's window after its first capture and last use
+    // (its clock moved on), the page's own script makes it taller.
+    await frame.evaluate(() => {
+      const real = Date.now.bind(Date);
+      Date.now = () => real() + 60_000;
+      document.body.insertAdjacentHTML(
+        "beforeend",
+        '<div id="tall" style="height:700px;background:#eee">Loaded later</div>',
+      );
+    });
+    await page.waitForFunction(
+      (h) =>
+        document.querySelector('[data-page-key="a"]').getBoundingClientRect()
+          .height >
+        h + 150,
+      before.height,
+    );
+    // Its DOM follows the growth, though nobody used the page.
+    await page.waitForFunction(() => window.__grown === true);
+    const live = await at("a");
+    // The pointer reaches for b: a is let go.
+    const boxB = await at("b");
+    await page.mouse.move(boxB.x + 20, boxB.y + 20);
+    await page.waitForFunction(
+      () => !document.querySelector('[data-page-key="a"] iframe'),
+    );
+    const twin = await at("a");
+    // The same box at the swap (to a fraction of a screen pixel: 30% of a
+    // content px rounds differently).
+    for (const side of ["x", "y", "width", "height"])
+      assert.ok(
+        Math.abs(twin[side] - live[side]) < 0.5,
+        `${side}: ${live[side]} → ${twin[side]}`,
+      );
+    const tall = await page.evaluate(
+      () =>
+        document
+          .querySelector('[data-page-key="a"] [data-testid="plan-canvas-twin"]')
+          ?.shadowRoot?.querySelector("#tall")?.textContent ?? null,
+    );
+    assert.equal(tall, "Loaded later");
+  } finally {
+    await browser.close();
+  }
+});
+
+const WRAP = `<!doctype html><html><head><style>body{margin:0;font:16px/20px sans-serif;background:#fff} p{margin:0 8px}</style></head><body><p>${"Words that wrap to more lines as the page narrows. ".repeat(60)}</p></body></html>`;
+
+test("Chromium: a page let go keeps its frame's size, but takes its twin's once the canvas width changes, and the swap back moves nothing (#30016)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    await mount(page, {
+      pool: 1,
+      pages: [
+        { key: "a", title: "A", html: WRAP, placement: { x: 0, y: 0 } },
+        { key: "b", title: "B", html: FORM, placement: { x: 0, y: 2400 } },
+      ],
+    });
+    await page.evaluate(() =>
+      window.__view.update(() => ({ fit: false, scale: 0.3, x: 0, y: 40 })),
+    );
+    await page.waitForSelector('[data-testid="plan-canvas"][data-scale="0.3"]');
+    const at = async (key) =>
+      page.locator(`[data-page-key="${key}"]`).boundingBox();
+    const boxA = await at("a");
+    await page.mouse.move(boxA.x + 20, boxA.y + 20);
+    await page.waitForSelector('[data-page-key="a"][data-revealed="true"]');
+    // Let go for b.
+    const boxB = await at("b");
+    await page.mouse.move(boxB.x + 20, boxB.y + 20);
+    await page.waitForFunction(
+      () => !document.querySelector('[data-page-key="a"] iframe'),
+    );
+    const wide = await at("a");
+    // The canvas narrows: the page wraps to more lines.
+    await page.setViewportSize({ width: 700, height: 800 });
+    await page.waitForFunction(
+      (h) =>
+        document.querySelector('[data-page-key="a"]').getBoundingClientRect()
+          .height >
+        h + 20,
+      wide.height,
+    );
+    // The box is the twin's content's, not the wide frame's old height.
+    const drawn = await page.evaluate(() => {
+      const box = document.querySelector('[data-page-key="a"]');
+      const twin = box.querySelector('[data-testid="plan-canvas-twin"]');
+      const body = twin.shadowRoot.querySelector("p");
+      return {
+        box: box.getBoundingClientRect().height,
+        content: body.getBoundingClientRect().height,
+      };
+    });
+    assert.ok(
+      Math.abs(drawn.box - drawn.content) < 2,
+      `box ${drawn.box}, twin content ${drawn.content}`,
+    );
+    // Wide again, then narrow again: the twin's measure stays the page's,
+    // back at the frame's old width too.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForFunction(
+      (h) =>
+        document.querySelector('[data-page-key="a"]').getBoundingClientRect()
+          .height <
+        h - 20,
+      drawn.box,
+    );
+    const back = await page.evaluate(() => {
+      const box = document.querySelector('[data-page-key="a"]');
+      const twin = box.querySelector('[data-testid="plan-canvas-twin"]');
+      return {
+        box: box.getBoundingClientRect().height,
+        content: twin.shadowRoot.querySelector("p").getBoundingClientRect()
+          .height,
+      };
+    });
+    assert.ok(
+      Math.abs(back.box - back.content) < 2,
+      `box ${back.box}, twin content ${back.content}`,
+    );
+    await page.setViewportSize({ width: 700, height: 800 });
+    await page.waitForFunction(
+      (h) =>
+        document.querySelector('[data-page-key="a"]').getBoundingClientRect()
+          .height >
+        h + 20,
+      back.box,
+    );
+    // Back to a: its frame measures at the new width, and the box holds.
+    const narrow = await at("a");
+    await page.evaluate(() => {
+      window.__heights = [];
+      const box = document.querySelector('[data-page-key="a"]');
+      const step = () => {
+        window.__heights.push(box.getBoundingClientRect().height);
+        window.__raf = requestAnimationFrame(step);
+      };
+      step();
+    });
+    await page.mouse.move(narrow.x + 20, narrow.y + 20);
+    await page.waitForSelector(
+      '[data-page-key="a"][data-revealed="true"] iframe',
+    );
+    await page.evaluate(
+      () =>
+        new Promise((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(done)),
+        ),
+    );
+    const heights = await page.evaluate(() => {
+      cancelAnimationFrame(window.__raf);
+      return window.__heights;
+    });
+    for (const h of heights)
+      assert.ok(Math.abs(h - narrow.height) < 1, `${narrow.height} → ${h}`);
+  } finally {
+    await browser.close();
+  }
+});
+
+const ROWS = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} button{margin:20px} .row{height:300px;background:#eef}</style></head><body><button id="add">Add row</button><div id="rows"></div><script>document.getElementById("add").addEventListener("click", () => { const row = document.createElement("div"); row.className = "row"; row.textContent = "Row " + (document.querySelectorAll(".row").length + 1); document.getElementById("rows").appendChild(row); });</script></body></html>`;
+
+test("Chromium: a page its script grew is let go as its grown twin, and a new frame (which a restore cannot grow again) does not shrink the box at the swap (#30016)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    await mount(page, {
+      pool: 1,
+      pages: [
+        { key: "a", title: "A", html: ROWS, placement: { x: 0, y: 0 } },
+        { key: "b", title: "B", html: FORM, placement: { x: 2400, y: 0 } },
+      ],
+    });
+    await page.evaluate(() =>
+      window.__view.update(() => ({ fit: false, scale: 0.3, x: 0, y: 40 })),
+    );
+    await page.waitForSelector('[data-testid="plan-canvas"][data-scale="0.3"]');
+    const at = async (key) =>
+      page.locator(`[data-page-key="${key}"]`).boundingBox();
+    const boxA = await at("a");
+    await page.mouse.move(boxA.x + 20, boxA.y + 20);
+    await page.waitForSelector('[data-page-key="a"][data-revealed="true"]');
+    const before = await at("a");
+    await page.evaluate(() => {
+      window.__grown = false;
+      window.addEventListener("message", (event) => {
+        if (
+          event.data?.type === "cp-plan-dom-snapshot" &&
+          event.data.html.includes("Row 1")
+        )
+          window.__grown = true;
+      });
+    });
+    await (await frameOfPage(page, "a")).locator("#add").click();
+    await page.waitForFunction(
+      (h) =>
+        document.querySelector('[data-page-key="a"]').getBoundingClientRect()
+          .height >
+        h + 50,
+      before.height,
+    );
+    await page.waitForFunction(() => window.__grown === true);
+    // Let go for b: its twin is the grown DOM, in the grown box.
+    const boxB = await at("b");
+    await page.mouse.move(boxB.x + 20, boxB.y + 20);
+    await page.waitForFunction(
+      () => !document.querySelector('[data-page-key="a"] iframe'),
+    );
+    const grown = await at("a");
+    assert.ok(grown.height > before.height + 50);
+    await page.evaluate(() => {
+      window.__heights = [];
+      const box = document.querySelector('[data-page-key="a"]');
+      const step = () => {
+        window.__heights.push(box.getBoundingClientRect().height);
+        window.__raf = requestAnimationFrame(step);
+      };
+      step();
+    });
+    // Back to a: a new frame of its HTML, without the row.
+    await page.mouse.move(grown.x + 20, grown.y + 20);
+    await page.waitForSelector(
+      '[data-page-key="a"][data-revealed="true"] iframe',
+    );
+    await page.evaluate(
+      () =>
+        new Promise((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(done)),
+        ),
+    );
+    const heights = await page.evaluate(() => {
+      cancelAnimationFrame(window.__raf);
+      return window.__heights;
+    });
+    assert.ok(heights.length > 1);
+    for (const h of heights)
+      assert.ok(Math.abs(h - grown.height) < 1, `${grown.height} → ${h}`);
+  } finally {
+    await browser.close();
+  }
+});
+
+// Static rows, and a script that appends one more on load.
+const LOADED_ROWS = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} .row{height:100px;border-bottom:1px solid #ccc} .late{height:200px;background:#efe}</style></head><body><div class="row">Row 1</div><div class="row">Row 2</div><div class="row">Row 3</div><script>window.addEventListener("load", () => { const row = document.createElement("div"); row.className = "row late"; row.textContent = "Appended row"; document.body.appendChild(row); });</script></body></html>`;
+
+// As LOADED_ROWS, but the row comes 600 ms after load.
+const LOADED_LATER = LOADED_ROWS.replace(
+  'window.addEventListener("load", () => {',
+  'window.addEventListener("load", () => setTimeout(() => {',
+).replace(
+  "document.body.appendChild(row); });",
+  "document.body.appendChild(row); }, 600));",
+);
+
+for (const [when, html] of [
+  ["on load", LOADED_ROWS],
+  ["600 ms after load (a fetch's answer)", LOADED_LATER],
+])
+  test(`Chromium: a design whose script appends a row ${when} is drawn as a twin with that row (baked), and keeps its box when it goes live (#30016)`, async () => {
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 800 },
+      });
+      const config = (pool) => ({
+        pool,
+        pages: [
+          { key: "a", title: "A", html, placement: { x: 0, y: 0 } },
+          { key: "b", title: "B", html: FORM, placement: { x: 2400, y: 0 } },
+        ],
+      });
+      // No live frames: only the Baker draws a.
+      await mount(page, config(0));
+      await page.evaluate(() =>
+        window.__view.update(() => ({ fit: false, scale: 0.3, x: 0, y: 40 })),
+      );
+      await page.waitForSelector(
+        '[data-testid="plan-canvas"][data-scale="0.3"]',
+      );
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector(
+              '[data-page-key="a"] [data-testid="plan-canvas-twin"]',
+            )
+            ?.shadowRoot?.textContent.includes("Appended row") &&
+          !document.querySelector('[data-page-key="a"] iframe'),
+      );
+      const at = async (key) =>
+        page.locator(`[data-page-key="${key}"]`).boundingBox();
+      const baked = await at("a");
+      // One live frame allowed now; the pointer reaches for a.
+      await page.evaluate((c) => window.__update(c), config(1));
+      await page.evaluate(() => {
+        window.__heights = [];
+        const box = document.querySelector('[data-page-key="a"]');
+        const step = () => {
+          window.__heights.push(box.getBoundingClientRect().height);
+          window.__raf = requestAnimationFrame(step);
+        };
+        step();
+      });
+      await page.mouse.move(baked.x + 20, baked.y + 20);
+      await page.waitForSelector(
+        '[data-page-key="a"][data-revealed="true"] iframe',
+      );
+      const frame = await frameOfPage(page, "a");
+      await frame.waitForFunction(
+        () => document.querySelector(".late") !== null,
+      );
+      await page.evaluate(
+        () =>
+          new Promise((done) =>
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => requestAnimationFrame(done)),
+            ),
+          ),
+      );
+      const heights = await page.evaluate(() => {
+        cancelAnimationFrame(window.__raf);
+        return window.__heights;
+      });
+      assert.ok(heights.length > 1);
+      for (const h of heights)
+        assert.ok(Math.abs(h - baked.height) < 1, `${baked.height} → ${h}`);
+    } finally {
+      await browser.close();
+    }
+  });
+
+test("Chromium: Tab reaches a twin, which makes its design live and hands the focus to its frame; focus moving from frame to frame is said by the pages (#30016)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    // Every focus change the pages say, from the start.
+    await page.addInitScript(() => {
+      window.__focus = [];
+      window.addEventListener("message", (event) => {
+        if (event.data?.type !== "cp-plan-focus") return;
+        const frame = [...document.querySelectorAll("iframe")].find(
+          (each) => each.contentWindow === event.source,
+        );
+        window.__focus.push(`${frame?.title}:${event.data.focused}`);
+      });
+    });
+    await mount(page, {
+      pool: 2,
+      pages: ["a", "b", "c"].map((key, index) => ({
+        key,
+        title: key,
+        html: FORM,
+        viewport: { width: 300, height: 300 },
+        placement: { x: index * 400, y: 0 },
+      })),
+    });
+    await page.mouse.move(1279, 799);
+    // Two of the three are live; the third is its twin, a tab stop named by
+    // its title.
+    const standIn = await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="plan-canvas-twin"][role="button"]')
+          ?.getAttribute("aria-label") ?? null,
+    );
+    const target = await standIn.jsonValue();
+    const inFrame = (key) =>
+      page.evaluate(
+        (k) =>
+          document.activeElement ===
+          document.querySelector(`[data-page-key="${k}"] iframe`),
+        key,
+      );
+    // Tab until the focus is in the target's frame: through its twin, which
+    // makes it live and hands the focus on.
+    for (let n = 0; n < 12 && !(await inFrame(target)); n += 1)
+      await page.keyboard.press("Tab");
+    await page.waitForSelector(
+      `[data-page-key="${target}"][data-revealed="true"]`,
+    );
+    assert.equal(await inFrame(target), true);
+    // From the target's frame, a click into another live frame's input: the
+    // window hears no focus or blur, and Chromium's document keeps naming
+    // the first frame, so each page says it.
+    const other = await page.evaluate(
+      (k) =>
+        [...document.querySelectorAll("[data-page-key]")]
+          .filter((el) => el.querySelector("iframe"))
+          .map((el) => el.dataset.pageKey)
+          .find((key) => key !== k),
+      target,
+    );
+    const box = await page.locator(`[data-page-key="${other}"]`).boundingBox();
+    await page.mouse.move(box.x + 60, box.y + 36);
+    await page.waitForSelector(
+      `[data-page-key="${other}"][data-revealed="true"] iframe`,
+    );
+    const from = await page.evaluate(() => window.__focus.length);
+    await page.mouse.click(box.x + 60, box.y + 36);
+    await page.waitForFunction(
+      ([o, start]) => window.__focus.slice(start).includes(`${o}:true`),
+      [other, from],
+    );
+    const said = await page.evaluate(
+      (start) => window.__focus.slice(start),
+      from,
+    );
+    assert.ok(said.includes(`${target}:false`), said.join(" "));
+    assert.equal(said.at(-1), `${other}:true`);
+  } finally {
+    await browser.close();
+  }
+});
+
+// As ROWS, but the row comes a moment after the click (a fetch's answer).
+const ROWS_LATER = ROWS.replace(
+  'document.getElementById("add").addEventListener("click", () => {',
+  'document.getElementById("add").addEventListener("click", () => setTimeout(() => {',
+).replace("appendChild(row); });", "appendChild(row); }, 150));");
+
+test("Chromium touch: a page its script grew, promoted again by a tap on its twin, keeps its box through the replayed tap and the swap (#30016)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const page = await context.newPage();
+    await mount(page, {
+      touch: true,
+      budget: 1,
+      pages: [
+        { key: "a", title: "A", html: ROWS_LATER, placement: { x: 0, y: 0 } },
+        {
+          key: "b",
+          title: "B",
+          html: TOGGLE,
+          viewport: { width: 300, height: 300 },
+          placement: { x: 0, y: 600 },
+        },
+      ],
+    });
+    await page.evaluate(() => {
+      window.__rows = 0;
+      window.addEventListener("message", (event) => {
+        if (event.data?.type !== "cp-plan-dom-snapshot") return;
+        const rows = (event.data.html.match(/class="row"/g) ?? []).length;
+        window.__rows = Math.max(window.__rows, rows);
+      });
+    });
+    const at = async (key) =>
+      page.locator(`[data-page-key="${key}"]`).boundingBox();
+    // A tap on a's "Add row" (live or its twin): a is live with one row.
+    const first = await at("a");
+    await page.touchscreen.tap(first.x + 40, first.y + 30);
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-page-key="a"]')?.dataset.revealed ===
+          "true" && document.querySelector('iframe[title="a"]'),
+      null,
+      { timeout: 10_000 },
+    );
+    await page.waitForFunction(() => window.__rows >= 1);
+    // A tap on b lets a go: its twin is the grown DOM, in the grown box.
+    const boxB = await page
+      .locator('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
+      .boundingBox();
+    await page.touchscreen.tap(boxB.x + 100, boxB.y + 50);
+    await page.waitForFunction(
+      () => !document.querySelector('iframe[title="a"]'),
+      null,
+      { timeout: 10_000 },
+    );
+    const grown = await at("a");
+    await page.evaluate(() => {
+      window.__heights = [];
+      const box = document.querySelector('[data-page-key="a"]');
+      const step = () => {
+        window.__heights.push(box.getBoundingClientRect().height);
+        window.__raf = requestAnimationFrame(step);
+      };
+      step();
+    });
+    // A tap on the twin's "Add row": a new frame of a's HTML (no row),
+    // whose replayed tap adds the one row again.
+    await page.touchscreen.tap(grown.x + 40, grown.y + 30);
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-page-key="a"]')?.dataset.revealed ===
+          "true" && document.querySelector('iframe[title="a"]'),
+      null,
+      { timeout: 10_000 },
+    );
+    const frame = await (
+      await page.waitForSelector('iframe[title="a"]')
+    ).contentFrame();
+    await frame.waitForFunction(
+      () => document.querySelectorAll(".row").length === 1,
+    );
+    await page.evaluate(
+      () =>
+        new Promise((done) =>
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => requestAnimationFrame(done)),
+          ),
+        ),
+    );
+    const heights = await page.evaluate(() => {
+      cancelAnimationFrame(window.__raf);
+      return window.__heights;
+    });
+    assert.ok(heights.length > 1);
+    for (const h of heights)
+      assert.ok(Math.abs(h - grown.height) < 1, `${grown.height} → ${h}`);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Chromium touch: a tap on a twin promotes it and is made again in its frame; a frame let go keeps its DOM as its twin (#30016)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const page = await context.newPage();
+    await mount(page, {
+      touch: true,
+      // One frame at a time: the first page in the pool is live whatever it
+      // costs, and no second one fits.
+      budget: 1,
+      pages: [
+        {
+          key: "a",
+          title: "A",
+          html: TOGGLE,
+          viewport: { width: 300, height: 300 },
+          placement: { x: 0, y: 0 },
+        },
+        {
+          key: "b",
+          title: "B",
+          html: TOGGLE,
+          viewport: { width: 300, height: 300 },
+          placement: { x: 0, y: 500 },
+        },
+      ],
+    });
+    // "a" is in view and live; "b" is a twin.
+    await page.waitForSelector(
+      '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
+    );
+    await page.waitForSelector('[data-page-key="a"][data-revealed="true"]');
+    const before = await page.locator("iframe").count();
+    assert.ok(before <= 2);
+    const box = await page
+      .locator('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
+      .boundingBox();
+    // The button sits 20–80 px down, 20–220 px across, in the page.
+    await page.touchscreen.tap(box.x + 100, box.y + 50);
+    await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    assert.equal(
+      await page.locator('[data-testid="plan-canvas-loading"]').count(),
+      0,
+    );
+    const states = await Promise.all(
+      page
+        .frames()
+        .filter((f) => f !== page.mainFrame())
+        .map((f) =>
+          f
+            .evaluate(() => document.getElementById("s")?.textContent)
+            .catch(() => null),
+        ),
+    );
+    assert.deepEqual(
+      states.filter(Boolean),
+      ["On"],
+      "only b's frame is live, and its tap was made",
+    );
+    // The tapped button draws no focus ring, as a direct tap on a live
+    // design draws none (focus given from script would draw one).
+    const rings = await Promise.all(
+      page
+        .frames()
+        .filter((f) => f !== page.mainFrame())
+        .map((f) =>
+          f
+            .evaluate(
+              () => document.querySelector(":focus-visible")?.tagName ?? null,
+            )
+            .catch(() => null),
+        ),
+    );
+    assert.deepEqual(
+      rings.filter(Boolean),
+      [],
+      "no focus ring after a replayed tap",
+    );
+    // A tap on "a" (a newer reach) promotes it; "b" is let go and drawn
+    // from the DOM its frame last said, the button's effect kept.
+    const boxA = await page
+      .locator('[data-page-key="a"] [data-testid="plan-canvas-twin"]')
+      .boundingBox();
+    await page.touchscreen.tap(boxA.x + 150, boxA.y + 250);
+    await page.waitForSelector('[data-page-key="a"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    await page.waitForFunction(
+      () => {
+        const host = document.querySelector(
+          '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
+        );
+        return (
+          document.querySelectorAll("iframe").length === 1 &&
+          host?.style.visibility !== "hidden"
+        );
+      },
+      null,
+      { timeout: 10_000 },
+    );
+    const twinB = await page.evaluate(() => {
+      const host = document.querySelector(
+        '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
+      );
+      return host?.shadowRoot?.querySelector("#s")?.textContent ?? null;
+    });
+    assert.equal(twinB, "On");
+  } finally {
+    await browser.close();
+  }
+});
+
+for (const [name, engine] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+]) {
+  test(`${name} touch at 40%, default budgets: a first tap on a twin's text field makes its design live with no loading or box change; ${name === "Chromium" ? "the field is focused and takes typing" : "WebKit refuses focus in a frame the tap never reached, so a second tap focuses it"} (#30016)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: name === "Chromium",
+      });
+      const page = await context.newPage();
+      const keys = ["a", "c", "d", "e", "f", "b"];
+      await mount(page, {
+        touch: true,
+        pages: keys.map((key, index) => ({
+          key,
+          title: key.toUpperCase(),
+          html: key === "b" ? FORM : TOGGLE,
+          viewport: { width: 300, height: 300 },
+          placement: { x: (index % 2) * 360, y: Math.floor(index / 2) * 360 },
+        })),
+      });
+      await page.evaluate(() =>
+        window.__view.update(() => ({ fit: false, scale: 0.4, x: 10, y: 10 })),
+      );
+      await page.waitForSelector(
+        '[data-testid="plan-canvas"][data-scale="0.4"]',
+      );
+      await page.waitForSelector(
+        '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
+      );
+      // Settled, with "b" drawn as a twin, not live.
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll('[data-revealed="true"]').length > 0 &&
+          !document.querySelector('iframe[title="b"]'),
+        null,
+        { timeout: 10_000 },
+      );
+      const pageBox = () => page.locator('[data-page-key="b"]').boundingBox();
+      const before = await pageBox();
+      const box = await page
+        .locator('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
+        .boundingBox();
+      // The field sits 20–52 px down, 20–220 px across, in the page.
+      const field = { x: box.x + 100 * 0.4, y: box.y + 36 * 0.4 };
+      await page.touchscreen.tap(field.x, field.y);
+      await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+        timeout: 10_000,
+      });
+      assert.equal(
+        await page.locator('[data-testid="plan-canvas-loading"]').count(),
+        0,
+      );
+      const after = await pageBox();
+      for (const side of ["x", "y", "width", "height"])
+        assert.ok(
+          Math.abs(after[side] - before[side]) < 0.5,
+          `the box's ${side} stays (${before[side]} → ${after[side]})`,
+        );
+      const frame = await (
+        await page.waitForSelector('iframe[title="b"]')
+      ).contentFrame();
+      const focused = () =>
+        frame.waitForFunction(
+          () => document.activeElement?.id === "i" && document.hasFocus(),
+          null,
+          { timeout: 5_000 },
+        );
+      // In WebKit a sandboxed frame takes focus from script only once the
+      // person has touched it, and this tap landed on the twin: a known
+      // limit, so the second tap (on the live field) is the one that types.
+      if (name === "WebKit") await page.touchscreen.tap(field.x, field.y);
+      await focused();
+      await page.keyboard.type("Ada");
+      assert.equal(
+        await frame.evaluate(() => document.getElementById("i").value),
+        "Ada",
+      );
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+const TALL = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} header{height:56px;background:#1e40af;color:#fff} section{height:200px;border-bottom:1px solid #ccc;box-sizing:border-box}</style></head><body><header>Tall</header>${Array.from(
+  { length: 12 },
+  (_, n) => `<section id="s${n}">Section ${n}</section>`,
+).join("")}</body></html>`;
+
+const SHORT = `<!doctype html><html><head><style>body{margin:0;font:15px/1.4 Arial,sans-serif;background:#f1f5f9} header{height:56px;background:#1e40af;color:#fff} button{margin:16px;padding:14px 22px;font-size:18px} input{display:block;margin:16px;font-size:18px;padding:10px}</style></head><body><header>Short</header><button id="go">Go</button><input id="nm" placeholder="Your name"><p>State A</p></body></html>`;
+
+for (const [kind, html, target, into = 10] of [
+  ["a tall page", TALL, "s1"],
+  [
+    "a tall page that scrolls smoothly",
+    TALL.replace("<style>", "<style>html{scroll-behavior:smooth}"),
+    "s1",
+  ],
+  [
+    "a tall page that snaps its scroll",
+    TALL.replace(
+      "<style>",
+      "<style>html{scroll-snap-type:y mandatory} header,section{scroll-snap-align:start}",
+    ),
+    "s1",
+  ],
+  [
+    "a tall page that snaps its scroll, tapped lower",
+    TALL.replace(
+      "<style>",
+      "<style>html{scroll-snap-type:y mandatory} header,section{scroll-snap-align:start}",
+    ),
+    "s2",
+    // The clip's top (the point tapped, less half the clip) falls just
+    // before section 2's end, so the page snaps past it, to section 3.
+    90,
+  ],
+  ["a short page", SHORT, "nm"],
+])
+  test(`Chromium touch at 40%: ${kind}'s clipped frame, made live by a tap on its twin, draws its page where the twin drew it (#30016)`, async () => {
+    const browser = await chromium.launch();
+    try {
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      const page = await context.newPage();
+      await mount(page, {
+        touch: true,
+        // A budget no tall page fits: its frame is clipped to the part tapped.
+        budget: 1,
+        pages: [
+          {
+            key: "a",
+            title: "A",
+            html: TOGGLE,
+            viewport: { width: 390, height: 300 },
+            placement: { x: 0, y: 0 },
+          },
+          {
+            key: "t",
+            title: "T",
+            html,
+            viewport: { width: 390, height: 844 },
+            placement: { x: 440, y: 0 },
+          },
+        ],
+      });
+      await page.evaluate(() =>
+        window.__view.update(() => ({ fit: false, scale: 0.4, x: 10, y: 10 })),
+      );
+      await page.waitForSelector(
+        '[data-testid="plan-canvas"][data-scale="0.4"]',
+      );
+      // A tap on "a" makes it the one live page; "t" is a twin.
+      const boxA = await page.locator('[data-page-key="a"]').boundingBox();
+      await page.touchscreen.tap(boxA.x + 20, boxA.y + boxA.height - 10);
+      await page.waitForSelector('[data-page-key="a"][data-revealed="true"]', {
+        timeout: 10_000,
+      });
+      await page.waitForFunction(
+        () => !document.querySelector('iframe[title="t"]'),
+        null,
+        { timeout: 10_000 },
+      );
+      await page.waitForSelector(
+        '[data-page-key="t"] [data-testid="plan-canvas-twin"]',
+      );
+      const where = () =>
+        page.evaluate((t) => {
+          const host = document.querySelector(
+            '[data-page-key="t"] [data-testid="plan-canvas-twin"]',
+          );
+          const r = host.shadowRoot
+            .querySelector("#" + t)
+            .getBoundingClientRect();
+          return { x: r.left, y: r.top };
+        }, target);
+      const twin = await where();
+      // The twin's own header: outside the clip, it stays drawn where it was.
+      const header = () =>
+        page.evaluate(() => {
+          const host = document.querySelector(
+            '[data-page-key="t"] [data-testid="plan-canvas-twin"]',
+          );
+          return host.shadowRoot.querySelector("header").getBoundingClientRect()
+            .top;
+        });
+      const headerBefore = await header();
+      // What the pages' frames say of their DOM, heard as the canvas hears it.
+      await page.evaluate(() => {
+        window.__settled = 0;
+        window.addEventListener("message", (event) => {
+          if (
+            event.data?.type === "cp-plan-dom-snapshot" &&
+            event.data.settled === true
+          )
+            window.__settled += 1;
+        });
+      });
+      const box = await page
+        .locator('[data-page-key="t"] [data-testid="plan-canvas-twin"]')
+        .boundingBox();
+      const pageBox = () => page.locator('[data-page-key="t"]').boundingBox();
+      const before = await pageBox();
+      // A tap on the target, down the page.
+      await page.touchscreen.tap(box.x + 100 * 0.4, twin.y + into * 0.4);
+      await page.waitForSelector('[data-page-key="t"][data-revealed="true"]', {
+        timeout: 10_000,
+      });
+      const frameEl = await page.waitForSelector('iframe[title="t"]');
+      const frame = await frameEl.contentFrame();
+      await frame.waitForFunction((t) => document.getElementById(t), target, {
+        timeout: 5_000,
+      });
+      // Measured once the page's scroll has stopped (a smooth scroll moves
+      // over several frames).
+      await frame.evaluate(
+        () =>
+          new Promise((done) => {
+            let last = -1;
+            let same = 0;
+            const tick = () => {
+              same = window.scrollY === last ? same + 1 : 0;
+              last = window.scrollY;
+              if (same >= 20) done();
+              else requestAnimationFrame(tick);
+            };
+            tick();
+          }),
+      );
+      const rect = await frameEl.boundingBox();
+      const inner = await frame.evaluate((t) => {
+        const r = document.getElementById(t).getBoundingClientRect();
+        return {
+          x: r.left,
+          y: r.top,
+          width: document.documentElement.clientWidth,
+        };
+      }, target);
+      const ratio = rect.width / inner.width;
+      const live = { x: rect.x + inner.x * ratio, y: rect.y + inner.y * ratio };
+      assert.ok(
+        Math.abs(live.x - twin.x) < 1 && Math.abs(live.y - twin.y) < 1,
+        `${target} at ${JSON.stringify(live)} live, ${JSON.stringify(twin)} as a twin`,
+      );
+      const after = await pageBox();
+      for (const side of ["x", "y", "width", "height"])
+        assert.ok(
+          Math.abs(after[side] - before[side]) < 0.5,
+          `the box's ${side} stays (${before[side]} → ${after[side]})`,
+        );
+      // Once the frame has said its settled DOM, the twin around the clip is
+      // drawn as before: the clip's scroll is not the page's.
+      await page.waitForFunction(() => window.__settled > 0, null, {
+        timeout: 5_000,
+      });
+      const headerAfter = await page.evaluate(
+        () =>
+          new Promise((done) =>
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => {
+                const host = document.querySelector(
+                  '[data-page-key="t"] [data-testid="plan-canvas-twin"]',
+                );
+                done(
+                  host.shadowRoot
+                    .querySelector("header")
+                    .getBoundingClientRect().top,
+                );
+              }),
+            ),
+          ),
+      );
+      assert.ok(
+        Math.abs(headerAfter - headerBefore) < 0.5,
+        `the twin's header stays drawn where it was (${headerBefore} → ${headerAfter})`,
+      );
+    } finally {
+      await browser.close();
+    }
+  });
+
+for (const [engine, launcher] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+])
+  test(`${engine} touch: a tall page made live into a clipped frame at 40%, then zoomed past the clip and let go, shows its own scroll throughout (#30016)`, async () => {
+    const browser = await launcher.launch();
+    try {
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        // As above: WebKit's mobile emulation lays the page out wider.
+        isMobile: engine === "Chromium",
+      });
+      const page = await context.newPage();
+      await mount(page, {
+        touch: true,
+        budget: 1,
+        pages: [
+          {
+            key: "a",
+            title: "A",
+            html: TOGGLE,
+            viewport: { width: 390, height: 300 },
+            placement: { x: 0, y: 0 },
+          },
+          {
+            key: "t",
+            title: "T",
+            html: TALL,
+            viewport: { width: 390, height: 844 },
+            placement: { x: 440, y: 0 },
+          },
+        ],
+      });
+      const zoom = async (scale, x) => {
+        await page.evaluate(
+          ([scale, x]) =>
+            window.__view.update(() => ({ fit: false, scale, x, y: 10 })),
+          [scale, x],
+        );
+        await page.waitForSelector(
+          `[data-testid="plan-canvas"][data-scale="${scale}"]`,
+        );
+      };
+      const tapPage = async (key, dy) => {
+        const box = await page
+          .locator(`[data-page-key="${key}"]`)
+          .boundingBox();
+        // Near its right edge: zoomed in, "a" starts off the screen's left.
+        await page.touchscreen.tap(box.x + box.width - 20, box.y + dy);
+      };
+      // The twin's header, from its page box's top.
+      const twinHeader = () =>
+        page.evaluate(() => {
+          const box = document
+            .querySelector('[data-page-key="t"]')
+            .getBoundingClientRect();
+          const host = document.querySelector(
+            '[data-page-key="t"] [data-testid="plan-canvas-twin"]',
+          );
+          return (
+            host.shadowRoot.querySelector("header").getBoundingClientRect()
+              .top - box.top
+          );
+        });
+      const asTwin = async () => {
+        await page.waitForFunction(
+          () => !document.querySelector('iframe[title="t"]'),
+          null,
+          { timeout: 10_000 },
+        );
+        await page.waitForSelector(
+          '[data-page-key="t"] [data-testid="plan-canvas-twin"]',
+        );
+      };
+      await zoom(0.4, 10);
+      // "a" is the one live page; "t" is a twin, its header at its top.
+      await tapPage("a", 290 * 0.4);
+      await page.waitForSelector('[data-page-key="a"][data-revealed="true"]', {
+        timeout: 10_000,
+      });
+      await asTwin();
+      assert.ok(
+        Math.abs(await twinHeader()) < 0.5,
+        "the twin starts at its top",
+      );
+      // A tap down "t" makes it live into a frame clipped to that part.
+      await tapPage("t", 500 * 0.4);
+      await page.waitForSelector('[data-page-key="t"][data-revealed="true"]', {
+        timeout: 10_000,
+      });
+      const frame = await (
+        await page.waitForSelector('iframe[title="t"]')
+      ).contentFrame();
+      await frame.waitForFunction(() => window.scrollY > 0, null, {
+        timeout: 5_000,
+      });
+      // Zoomed past the clip, the frame is whole: its page is scrolled back,
+      // at once, to where it was before it went live, and drawn on the box.
+      await zoom(0.6, -120);
+      await frame.waitForFunction(() => window.scrollY === 0, null, {
+        timeout: 5_000,
+      });
+      const frameBox = await page.locator('iframe[title="t"]').boundingBox();
+      const pageBox = await page.locator('[data-page-key="t"]').boundingBox();
+      assert.ok(
+        Math.abs(frameBox.y - pageBox.y) < 0.5,
+        `the whole frame sits on its box (${frameBox.y} vs ${pageBox.y})`,
+      );
+      // Let go, its twin is drawn from its own scroll: the header at its top.
+      await tapPage("a", 290 * 0.6);
+      await asTwin();
+      const header = await twinHeader();
+      assert.ok(
+        Math.abs(header) < 0.5,
+        `the twin let go starts at its top (header at ${header})`,
+      );
+    } finally {
+      await browser.close();
+    }
+  });
+
+/** The share of pixels that differ by more than `tolerance` in any channel
+ *  between two PNG screenshots of the same size, decoded in the page. */
+async function pixelDifference(page, a, b, tolerance = 40) {
+  return page.evaluate(
+    async ([one, two, tol]) => {
+      const load = (data) =>
+        new Promise((done) => {
+          const img = new Image();
+          img.onload = () => done(img);
+          img.src = `data:image/png;base64,${data}`;
+        });
+      const [x, y] = await Promise.all([load(one), load(two)]);
+      if (x.width !== y.width || x.height !== y.height) return 1;
+      const read = (img) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const context = canvas.getContext("2d");
+        context.drawImage(img, 0, 0);
+        return context.getImageData(0, 0, img.width, img.height).data;
+      };
+      const p = read(x);
+      const q = read(y);
+      let differ = 0;
+      for (let i = 0; i < p.length; i += 4)
+        if (
+          Math.abs(p[i] - q[i]) > tol ||
+          Math.abs(p[i + 1] - q[i + 1]) > tol ||
+          Math.abs(p[i + 2] - q[i + 2]) > tol
+        )
+          differ += 1;
+      return differ / (p.length / 4);
+    },
+    [a.toString("base64"), b.toString("base64"), tolerance],
+  );
+}
+
+const DESIGN = `<!doctype html><html><head><style>
+body { margin: 0; font: 16px/1.4 Arial, sans-serif; background: rgb(15, 23, 42); color: rgb(226, 232, 240); }
+header { height: 56px; display: flex; align-items: center; padding: 0 24px; background: rgb(30, 41, 59); }
+.card { margin: 24px; padding: 20px; border-radius: 12px; background: rgb(51, 65, 85); }
+.btn { display: inline-block; padding: 10px 18px; border-radius: 8px; background: rgb(59, 130, 246); color: white; }
+@media (max-width: 600px) { .card { margin: 12px; } }
+</style></head><body><header>Team Billing</header><div class="card"><p>Seats: 18 · $720/mo</p><span class="btn">Save changes</span></div></body></html>`;
+
+for (const [name, engine, width, height] of [
+  ["Chromium", chromium, 1280, 800],
+  ["Chromium", chromium, 390, 844],
+  // iOS Safari is the touch target: WebKit draws the same pair too.
+  ["WebKit", webkit, 1280, 800],
+  ["WebKit", webkit, 390, 844],
+]) {
+  test(`${name} ${width} × ${height}: a twin and its live frame draw the same pixels, with no badge, border or shift (#30016)`, async (t) => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 900 },
+      });
+      const design = {
+        key: "d",
+        title: "Design",
+        html: DESIGN,
+        viewport: { width, height },
+        placement: { x: 0, y: 0 },
+      };
+      const shot = async (pinnedLive) => {
+        await mount(page, {
+          pool: pinnedLive ? 6 : 0,
+          pages: [{ ...design, pinnedLive }],
+        });
+        await page.mouse.move(1279, 899);
+        if (pinnedLive)
+          await page.waitForSelector(
+            '[data-page-key="d"][data-revealed="true"]',
+          );
+        else
+          await page.waitForSelector(
+            '[data-page-key="d"] [data-testid="plan-canvas-twin"]',
+          );
+        // Its fonts loaded and two frames drawn since.
+        await page.evaluate(() =>
+          document.fonts.ready.then(
+            () =>
+              new Promise((done) =>
+                requestAnimationFrame(() => requestAnimationFrame(done)),
+              ),
+          ),
+        );
+        const rect = await page.locator('[data-page-key="d"]').boundingBox();
+        // What is drawn: the live shot is its frame, the twin's paint
+        // hidden under it; the twin shot is the twin, with no frame at all.
+        const drawn = await page.evaluate(() => ({
+          frames: document.querySelectorAll("iframe").length,
+          twinHidden:
+            document.querySelector('[data-testid="plan-canvas-twin"]')?.style
+              .visibility === "hidden",
+        }));
+        assert.deepEqual(
+          drawn,
+          pinnedLive
+            ? { frames: 1, twinHidden: true }
+            : { frames: 0, twinHidden: false },
+        );
+        return {
+          rect,
+          png: await page.screenshot({
+            clip: {
+              x: rect.x,
+              y: rect.y,
+              width: Math.min(rect.width, 1200),
+              height: Math.min(rect.height, 820),
+            },
+          }),
+        };
+      };
+      const twin = await shot(false);
+      const live = await shot(true);
+      assert.deepEqual(twin.rect, live.rect, "no layout shift");
+      const differ = await pixelDifference(page, twin.png, live.png);
+      const strict = await pixelDifference(page, twin.png, live.png, 0);
+      t.diagnostic(
+        `${(differ * 100).toFixed(3)}% of pixels differ by more than 40/255; ${(strict * 100).toFixed(3)}% differ at all`,
+      );
+      assert.ok(
+        differ < 0.01,
+        `${(differ * 100).toFixed(2)}% of pixels differ`,
+      );
+      writeFileSync(
+        join(
+          process.env.TWIN_QA_DIR || scratch,
+          `twin-${name.toLowerCase()}-${width}x${height}.png`,
+        ),
+        twin.png,
+      );
+      writeFileSync(
+        join(
+          process.env.TWIN_QA_DIR || scratch,
+          `live-${name.toLowerCase()}-${width}x${height}.png`,
+        ),
+        live.png,
+      );
+    } finally {
+      await browser.close();
+    }
+  });
+}

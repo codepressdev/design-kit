@@ -258,6 +258,22 @@
 }
 
 /* A page's frame loading: skeleton rows over the box. */
+/* #30016: a page's Static Twin, under its frame (and in its place when it has
+   none). Drawn exactly where the frame is, with nothing of its own (no
+   border, shadow or cursor), so a twin and its live frame look the same. */
+.cpc-twin {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+/* #30016: a frame of a page with a twin: positioned, so it is drawn over the
+   twin, and taking the pointer only through the frame itself once shown. */
+.cpc-twin-frame {
+  position: relative;
+  pointer-events: none;
+}
+
 .cpc-loading {
   pointer-events: none;
   position: absolute;
