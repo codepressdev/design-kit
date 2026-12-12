@@ -54,10 +54,11 @@
 }
 
 /* A finger down on the canvas, or a wheel over it, keeps the pages' frames
-   from taking the next event. */
+   from taking the next event: over the inline `auto` a shown frame over its
+   twin carries too (#11912, #30019). */
 .cpc-canvas--touch[data-touching] iframe,
 .cpc-canvas--mouse[data-wheeling] iframe {
-  pointer-events: none;
+  pointer-events: none !important;
 }
 
 .cpc-grab {
