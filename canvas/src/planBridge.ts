@@ -615,6 +615,17 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
         var look = proxy.looks[k], at = Array.prototype.indexOf.call(live, look[0]);
         if (at >= 0) try { unlookOn(copy[at], look); } catch (error) {}
       }
+    // Nor the focus-ring repaint's layer (#30019, \`nudgeRepaint\`).
+    if (ringNudges > 0 && document.body && live.length === copy.length) {
+      var bodyAt = Array.prototype.indexOf.call(live, document.body);
+      var bodyCopy = bodyAt >= 0 ? copy[bodyAt] : null;
+      if (bodyCopy && bodyCopy.style &&
+        bodyCopy.style.getPropertyValue("will-change") === "opacity") {
+        bodyCopy.style.removeProperty("will-change");
+        if (ringOwn === null && !bodyCopy.getAttribute("style"))
+          bodyCopy.removeAttribute("style");
+      }
+    }
     for (var s = 0; s < swaps.length; s++) {
       var img = document.createElement("img"), from = swaps[s][0];
       img.setAttribute("src", swaps[s][1]);
@@ -1155,8 +1166,46 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   }
   function onFocusEvent(event) {
     if (event.type === "focus" && event.target === window) refocusReplayed();
+    if (event.type === "focusout") repaintFocusRing();
     focusNow = event.type === "focus" || event.type === "focusin";
     if (focusTimer === null) focusTimer = setTimeout(sayFocus, 0);
+  }
+  // #30019: iOS WebKit leaves its own focus ring's last stroke on screen
+  // when the focus leaves a field it moved back to (the keyboard's next,
+  // then previous, then Done) in a scaled frame, until the frame is drawn
+  // again. A compositing nudge redraws the page: the body is its own layer
+  // for two frames, after the focus moves and again once the ring's
+  // animation is over. Nothing laid out changes, and the body's style is
+  // put back as it was (a style the page wrote meanwhile stays). Not when
+  // the page gives the body a will-change of its own.
+  // The body's style attribute before the nudge (for a DOM said meanwhile).
+  var REPAINT_RING_MS = 450, ringNudges = 0, ringOwn = null;
+  function nudgeRepaint() {
+    var body = document.body;
+    if (!body || !body.style || ringNudges > 0 ||
+      body.style.getPropertyValue("will-change")) return;
+    var own = body.getAttribute("style");
+    ringOwn = own;
+    ringNudges += 1;
+    body.style.setProperty("will-change", "opacity");
+    nextFrame(function () {
+      nextFrame(function () {
+        ringNudges -= 1;
+        if (body.style.getPropertyValue("will-change") !== "opacity") return;
+        body.style.removeProperty("will-change");
+        if (own === null && !body.getAttribute("style"))
+          body.removeAttribute("style");
+      });
+    });
+  }
+  function nextFrame(act) {
+    if (window.requestAnimationFrame) window.requestAnimationFrame(act);
+    else setTimeout(act, 16);
+  }
+  function repaintFocusRing() {
+    if (!coarse || !coarse.matches) return;
+    nextFrame(nudgeRepaint);
+    setTimeout(nudgeRepaint, REPAINT_RING_MS);
   }
   function arm() {
     window.addEventListener("cp-plan-bridge-probe", probe);

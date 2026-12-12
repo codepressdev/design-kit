@@ -891,12 +891,6 @@ function writeTag(
   return `<${name}${attrs}${selfClosing ? "/" : ""}>`;
 }
 
-/** Whether a tag's source closes itself: a `/` before its `>` that is not
- *  the end of an unquoted value (`d=M0/>` is the value `M0/`). */
-function closesItself(raw: string): boolean {
-  return /(?:["'\s]|^<[a-z][^\s/>]*)\/\s*>$/i.test(raw);
-}
-
 /** What a twin keeps of one element's attributes; values as written. */
 function keptAttributes(
   tag: HtmlTag,
@@ -985,11 +979,7 @@ export function sanitizeTwinMarkup(html: string, box: TwinBox): string {
       continue;
     }
     if (DROPPED_TAG.has(tag.name)) continue;
-    out += writeTag(
-      tag.name,
-      keptAttributes(tag, box),
-      closesItself(html.slice(tag.start, tag.end)),
-    );
+    out += writeTag(tag.name, keptAttributes(tag, box), tag.selfClosing);
   }
   if (!skipUntil) out += html.slice(at);
   // Text after an unclosed tag the scanner stopped inside is no markup.
@@ -1358,6 +1348,17 @@ export function renderTwin(root: ShadowRoot, compiled: CompiledTwin): void {
   root.replaceChildren(...nodes);
 }
 
+/** A twin host's `content-visibility` put back after two frames (#30019). */
+function restoreContentVisibility(host: HTMLElement, shown: string) {
+  const view = host.ownerDocument.defaultView;
+  const put = () => {
+    if (host.style.contentVisibility === "visible")
+      host.style.contentVisibility = shown;
+  };
+  if (!view?.requestAnimationFrame) return put();
+  view.requestAnimationFrame(() => view.requestAnimationFrame(put));
+}
+
 /**
  * The element at a screen point in a twin (#30016). A twin's content takes
  * no pointer and no focus (`inert`), so a hit test passes through it; it is
@@ -1375,12 +1376,20 @@ export function twinElementAt(
     (host as HTMLElement);
   const wasInert = target.hasAttribute("inert");
   const pointer = target.style.pointerEvents;
+  // #30019: a twin just brought into view can still be skipped
+  // (`content-visibility: auto`) until the next frame. Nothing in skipped
+  // content is hit, and WebKit blurs a field focused there: a first tap
+  // would miss its field, or the proxy would lose it at once. So the twin
+  // is drawn through the next two frames (it is under the tap, so in view).
+  const shown = host instanceof HTMLElement ? host.style.contentVisibility : "";
   target.removeAttribute("inert");
   target.style.pointerEvents = "auto";
+  if (host instanceof HTMLElement) host.style.contentVisibility = "visible";
   try {
     const found = root.elementFromPoint(clientX, clientY);
     return found && root.contains(found) ? found : null;
   } finally {
+    if (host instanceof HTMLElement) restoreContentVisibility(host, shown);
     target.style.pointerEvents = pointer;
     if (wasInert) target.setAttribute("inert", "");
   }

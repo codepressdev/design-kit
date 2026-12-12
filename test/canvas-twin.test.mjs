@@ -26,6 +26,7 @@ const {
   twinHash,
   TWIN_INERT_CSS,
   PLAN_DESKTOP_LIVE_POOL,
+  PLAN_TOUCH_LIVE_POOL,
   PLAN_HOVER_HALO_PX,
   twinWindow,
   sliceTwinMounts,
@@ -356,6 +357,15 @@ test("an SVG's self-closed shapes stay self-closed, so each draws beside the oth
     sanitizeTwinMarkup("<svg><path d=M0/></svg><br/>", DESKTOP),
     '<svg><path d="M0/"></svg><br/>',
   );
+  // As the HTML tokenizer has it: a `/` then a space is no self-closing,
+  // and a valueless attribute's `/` is.
+  assert.equal(
+    sanitizeTwinMarkup(
+      '<svg><g fill="red"/ ><rect width="5" height="5"/></g><circle cx="1" hidden/><circle cx="2"/></svg>',
+      DESKTOP,
+    ),
+    '<svg><g fill="red"><rect width="5" height="5"/></g><circle cx="1" hidden/><circle cx="2"/></svg>',
+  );
 });
 
 test("a page that draws only once its scripts run is script-only; one with content, or no script, is not (#30016)", () => {
@@ -572,6 +582,34 @@ test("touch: the last tap, then the page in view, within the budget; the first i
       budget: 15,
     }),
     [0],
+  );
+});
+
+test("touch: a pool of one (#30019) is the last tap, else the page in view; a pinned page is beyond it, so the tap still goes live", () => {
+  const view = { x: 0, y: 0, width: 900, height: 700 };
+  assert.equal(PLAN_TOUCH_LIVE_POOL, 1);
+  const touch = { size: PLAN_TOUCH_LIVE_POOL, eligible: all, touch: true };
+  assert.deepEqual(selectLivePool(GRID, view, touch), [0]);
+  assert.deepEqual(selectLivePool(GRID, view, { ...touch, recent: [6] }), [6]);
+  const pinned = GRID.map((_, i) => i === 19);
+  assert.deepEqual(
+    selectLivePool(GRID, view, { ...touch, pinned, recent: [6] }),
+    [19, 6],
+  );
+  assert.deepEqual(selectLivePool(GRID, view, { ...touch, pinned }), [19, 0]);
+  // Beyond it in cost too: a pinned page and the tapped one that together
+  // pass the budget (two 1280 × 1500 pages at dpr 3 against 24M) still both
+  // go live; the first unpinned page is live whatever it costs.
+  const costly = { ...touch, pinned, cost: () => 20, budget: 24 };
+  assert.deepEqual(
+    selectLivePool(GRID, view, { ...costly, recent: [6] }),
+    [19, 6],
+  );
+  assert.deepEqual(selectLivePool(GRID, view, costly), [19, 0]);
+  // With a mouse the pinned page is within the pool's size.
+  assert.deepEqual(
+    selectLivePool(GRID, view, { size: 1, eligible: all, pinned }),
+    [19],
   );
 });
 

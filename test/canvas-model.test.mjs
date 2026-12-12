@@ -33,6 +33,11 @@ const {
   zoomTo,
   visibleContent,
   PLAN_PAGE_TOUCH_MAX_HEIGHT,
+  PLAN_LABEL_FULL_ROOM,
+  PLAN_LABEL_LINE,
+  PLAN_LABEL_RING_OUT,
+  labelFit,
+  labelRooms,
 } = await loadCanvas();
 
 /** #22281: a page dropped on the canvas, against the layout it was drawn in. */
@@ -937,5 +942,49 @@ describe("gateFrames", () => {
         pinned: -1,
       }),
     ).toEqual([false, true, false]);
+  });
+});
+
+/** #30019: a label in a tight grid fits the room above its page. */
+describe("labelRooms and labelFit", () => {
+  it("the room above each page is to the nearest box above that its width meets", () => {
+    const boxes = [
+      { x: 0, y: 0, width: 390, height: 844 },
+      { x: 460, y: 0, width: 390, height: 844 },
+      { x: 0, y: 960, width: 390, height: 844 },
+      { x: 200, y: 1900, width: 390, height: 844 },
+      { x: 2000, y: 960, width: 390, height: 844 },
+    ];
+    expect(labelRooms(boxes)).toEqual([Infinity, Infinity, 116, 96, Infinity]);
+  });
+
+  it("a page beside another, or overlapping it, takes no room from it", () => {
+    expect(
+      labelRooms([
+        { x: 0, y: 0, width: 100, height: 100 },
+        { x: 100, y: 50, width: 100, height: 100 },
+        { x: 0, y: 50, width: 50, height: 50 },
+      ]),
+    ).toEqual([Infinity, Infinity, Infinity]);
+  });
+
+  it("whole with room for all of it; compact, and no taller than the room a ring above leaves, without", () => {
+    expect(labelFit(Infinity, 0.25)).toEqual({
+      compact: false,
+      maxHeight: null,
+    });
+    expect(labelFit(116, 1)).toEqual({ compact: false, maxHeight: null });
+    expect(labelFit(PLAN_LABEL_FULL_ROOM, 1).compact).toBe(false);
+    // 116 content px at 25% is 29 screen px: the label is compact, and its
+    // own lift and a ring above (3 px each) keep 23 px for it.
+    expect(labelFit(116, 0.25)).toEqual({
+      compact: true,
+      maxHeight: 29 - PLAN_LABEL_RING_OUT * 2,
+    });
+    // Never under its line.
+    expect(labelFit(10, 0.25)).toEqual({
+      compact: true,
+      maxHeight: PLAN_LABEL_LINE,
+    });
   });
 });

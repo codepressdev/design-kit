@@ -170,7 +170,9 @@
   outline: none;
 }
 
-/* A page's label, drawn above its box at the screen's size. */
+/* A page's label, drawn above its box at the screen's size, 3px off it
+   (its inline `bottom`, #30019) so a linked page's ring never meets it: its
+   padding is 3px less, so its line is where it was. */
 .cpc-label {
   container: label / inline-size;
   position: absolute;
@@ -181,9 +183,25 @@
   gap: 0.25rem;
   overflow: hidden;
   white-space: nowrap;
-  padding-bottom: 0.375rem;
+  padding-bottom: 0.1875rem;
   font-size: 12px;
   color: var(--cpc-muted-foreground);
+}
+
+/* #30019: too little room above the box for the whole label (rows close
+   together at low zoom): its actions are held to its line's height, so the
+   label is its line and its padding, and it is no taller than its inline
+   max-height. */
+.cpc-label--compact {
+  align-items: center;
+  padding-bottom: 0;
+}
+
+.cpc-label--compact .cpc-label-actions,
+.cpc-label--compact .cpc-label-actions > * {
+  height: 1rem;
+  min-height: 0;
+  max-height: 1rem;
 }
 
 .cpc-label--lifted {
@@ -222,6 +240,12 @@
   column-gap: 0.25rem;
   overflow: hidden;
   line-height: 1rem;
+}
+
+.cpc-label-line--linked {
+  /* The Linked chip's icon always fits (#30019): past it, what does not
+     fit is the end of the label, not the chip. */
+  min-width: 1.25rem;
 }
 
 .cpc-label-heading {
@@ -280,6 +304,22 @@
   color: var(--cpc-primary-foreground);
 }
 
+/* #30019: in a narrow label the chip is its icon; the word stays for
+   screen readers, and the chip's tooltip says what it marks. */
+@container label (width < 240px) {
+  .cpc-linked-chip {
+    padding: 0 0.25rem;
+  }
+  .cpc-linked-word {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
 .cpc-linked-icon {
   display: block;
   vertical-align: middle;
@@ -295,6 +335,11 @@
   position: absolute;
   left: 0;
   top: 0;
+  /* #30019: a twin away from the screen is not drawn, so WebKit keeps no
+     backing store for it (six pages of charts cost ~200 MB in the iOS
+     Simulator at 25%). Its box is its inline size, so nothing moves, and
+     one near the screen draws as before. */
+  content-visibility: auto;
 }
 
 /* #30016: a frame of a page with a twin: positioned, so it is drawn over the

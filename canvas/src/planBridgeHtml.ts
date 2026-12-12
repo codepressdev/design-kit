@@ -30,6 +30,10 @@ export interface HtmlTag {
   start: number;
   end: number;
   attributes: HtmlAttribute[];
+  /** A `/` right before its `>` that is not the end of an unquoted value
+   *  (`<rect/>`, `<circle hidden/>`; not `d=M0/>` nor `<g/ >`), as the HTML
+   *  tokenizer reads it (#30019). */
+  selfClosing: boolean;
 }
 
 /** Elements whose content is text, never tags. */
@@ -69,10 +73,15 @@ function readTag(
     i += 1;
   const name = html.slice(from, i).toLowerCase();
   const attributes: HtmlAttribute[] = [];
+  let selfClosing = false;
   for (;;) {
+    const between = i;
     while (i < length && (isSpace(html[i]!) || html[i] === "/")) i += 1;
     if (i >= length) return null;
-    if (html[i] === ">") break;
+    if (html[i] === ">") {
+      selfClosing = i > between && html[i - 1] === "/";
+      break;
+    }
     const attributeStart = i;
     // A leading `=` is part of the name, as the HTML tokenizer has it.
     i += 1;
@@ -111,7 +120,7 @@ function readTag(
       end: i,
     });
   }
-  return { name, closing, start, end: i + 1, attributes };
+  return { name, closing, start, end: i + 1, attributes, selfClosing };
 }
 
 /** The real tags of `html` in order, with comments, raw text and `<template>`

@@ -1708,6 +1708,193 @@ for (const [kind, html, target, into = 10] of [
     }
   });
 
+test("Chromium touch: a DOM said while the bridge's focus-ring repaint is on never carries the body's temporary will-change into the twin (#30019)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const page = await context.newPage();
+    await mount(page, {
+      touch: true,
+      budget: 1,
+      pages: [
+        {
+          key: "c",
+          title: "C",
+          html: COUNTER,
+          viewport: { width: 300, height: 300 },
+          placement: { x: 0, y: 0 },
+        },
+      ],
+    });
+    await page.evaluate(() => {
+      window.__snaps = [];
+      window.addEventListener("message", (event) => {
+        if (event.data?.type === "cp-plan-dom-snapshot")
+          window.__snaps.push(event.data.html);
+      });
+    });
+    const box = await page.locator('[data-page-key="c"]').boundingBox();
+    await page.touchscreen.tap(box.x + box.width - 20, box.y + box.height - 20);
+    await page.waitForFunction(
+      () => document.querySelector('iframe[title="c"]'),
+      null,
+      { timeout: 10_000 },
+    );
+    const frame = await (
+      await page.$('iframe[title="c"]:not([data-baking])')
+    ).contentFrame();
+    // Frames held, so the repaint stays on once it starts: the second
+    // nudge, after the ring's animation, is a timer.
+    await frame.evaluate(() => {
+      window.requestAnimationFrame = () => 0;
+      // A focus leaving the field (a frame not yet touched takes no focus
+      // from a script, so the event itself).
+      document
+        .getElementById("i")
+        .dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    });
+    // (Polled by interval: the frame's animation frames are held.)
+    await frame.waitForFunction(
+      () => document.body.style.getPropertyValue("will-change") === "opacity",
+      null,
+      { timeout: 5_000, polling: 50 },
+    );
+    // A change the twin should show, said while the body is a layer.
+    await frame.evaluate(() => {
+      document.getElementById("count").textContent = "said";
+    });
+    const said = await page.waitForFunction(
+      () => window.__snaps.find((html) => html.includes(">said<")) ?? null,
+      null,
+      { timeout: 5_000 },
+    );
+    const html = await said.jsonValue();
+    assert.doesNotMatch(html, /will-change/);
+    assert.match(html, /<body>/);
+  } finally {
+    await browser.close();
+  }
+});
+
+// WebKit only: Chromium draws ahead of the screen by more than the canvas
+// keeps mounted, so a mounted twin is never skipped there.
+test("WebKit touch: a twin just panned into view from where it was not drawn (content-visibility) takes the first tap on its field at once, and typing reaches the frame (#30019)", async () => {
+  const browser = await webkit.launch();
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+    });
+    const page = await context.newPage();
+    const scale = 0.4;
+    await mount(page, {
+      touch: true,
+      pages: [
+        {
+          key: "a",
+          title: "A",
+          html: TOGGLE,
+          viewport: { width: 300, height: 300 },
+          placement: { x: 0, y: 0 },
+        },
+        {
+          key: "b",
+          title: "B",
+          html: COUNTER,
+          viewport: { width: 300, height: 300 },
+          placement: { x: 0, y: 3700 },
+        },
+      ],
+    });
+    const view = (y) =>
+      page.evaluate(
+        ([s, y]) =>
+          window.__view.update(() => ({ fit: false, scale: s, x: 10, y })),
+        [scale, y],
+      );
+    const boxOf = (key) =>
+      page.evaluate(
+        (key) =>
+          document
+            .querySelector(`[data-page-key="${key}"]`)
+            .getBoundingClientRect()
+            .toJSON(),
+        key,
+      );
+    // a tapped first: the last-tapped page holds the one live frame, so b
+    // goes live from the tap on its twin, not from coming into view.
+    await view(10);
+    await page.waitForSelector(
+      `[data-testid="plan-canvas"][data-scale="${scale}"]`,
+    );
+    const a = await boxOf("a");
+    await page.touchscreen.tap(a.x + a.width - 10, a.y + a.height - 10);
+    await page.waitForSelector('[data-page-key="a"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    // b mounted, its box's top about 360 screen px under the screen's
+    // bottom, and its content not drawn.
+    const below = -280;
+    await view(below);
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
+          ?.shadowRoot?.querySelector("#i")
+          ?.checkVisibility({ contentVisibilityAuto: true }) === false,
+      null,
+      { timeout: 10_000 },
+    );
+    const inView = -980;
+    const from = (await boxOf("b")).y;
+    // Panned into view and tapped at once: as soon as the canvas has laid
+    // b out there (polled by message, so before its next frame is drawn),
+    // on its field, 100 × 36 page px into its box.
+    await view(inView);
+    const tapAt = await page.evaluate(
+      async ([from, scale]) => {
+        for (let n = 0; n < 500; n += 1) {
+          const box = document
+            .querySelector('[data-page-key="b"]')
+            .getBoundingClientRect();
+          if (Math.abs(box.y - from) > 1)
+            return { x: box.x + 100 * scale, y: box.y + 36 * scale };
+          // One macrotask turn (a message, no timer).
+          await new Promise((done) => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => done();
+            channel.port2.postMessage(0);
+          });
+        }
+        return null;
+      },
+      [from, scale],
+    );
+    assert.ok(tapAt, "b moved into view");
+    await page.touchscreen.tap(tapAt.x, tapAt.y);
+    await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    const frame = await (
+      await page.waitForSelector('iframe[title="b"]')
+    ).contentFrame();
+    await page.keyboard.type("Ada");
+    await frame.waitForFunction(
+      () =>
+        document.getElementById("i").value === "Ada" &&
+        document.getElementById("count").textContent === "3",
+      null,
+      { timeout: 5_000 },
+    );
+  } finally {
+    await browser.close();
+  }
+});
+
 for (const [engine, launcher] of [
   ["Chromium", chromium],
   ["WebKit", webkit],

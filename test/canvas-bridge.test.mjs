@@ -1061,6 +1061,7 @@ function runBridge({
   nested = false,
   root = null,
   body = null,
+  later = null,
 } = {}) {
   let listeners = {};
   const clock = { t: 1_000_000 };
@@ -1089,6 +1090,9 @@ function runBridge({
       for (const listener of listeners[event.type] ?? []) listener(event);
     },
     innerHeight: 600,
+    ...(later
+      ? { requestAnimationFrame: (act) => later.push({ act, ms: 16 }) }
+      : {}),
     matchMedia: (query) => ({
       matches: query === "(pointer: coarse)" && coarse,
     }),
@@ -1119,7 +1123,7 @@ function runBridge({
   vm.runInNewContext(PLAN_BRIDGE_SCRIPT, {
     window,
     document,
-    setTimeout: () => 0,
+    setTimeout: later ? (act, ms = 0) => later.push({ act, ms }) : () => 0,
     setInterval: (tick) => timers.push(tick),
     MutationObserver,
     Event: class {
@@ -1211,6 +1215,112 @@ test("a double-click is said to the host from a view frame only, never the edit 
   const nested = runBridge({ nested: true, script: "x" });
   nested.dispatch("dblclick", dblclick(element()));
   assert.deepEqual(nested.posted, []);
+});
+
+/** A body whose inline style is kept as the browser keeps it: the style
+ *  attribute is absent until a property is written. */
+function styledBody(attribute = null) {
+  const props = new Map();
+  for (const part of (attribute ?? "").split(";")) {
+    const [name, value] = part.split(":").map((x) => x?.trim());
+    if (name && value) props.set(name, value);
+  }
+  let present = attribute !== null;
+  const text = () => [...props].map(([n, v]) => `${n}: ${v};`).join(" ");
+  return {
+    style: {
+      getPropertyValue: (name) => props.get(name) ?? "",
+      setProperty: (name, value) => {
+        props.set(name, value);
+        present = true;
+      },
+      removeProperty: (name) => props.delete(name),
+    },
+    getAttribute: (name) => (name === "style" && present ? text() : null),
+    removeAttribute: (name) => {
+      if (name === "style") {
+        present = false;
+        props.clear();
+      }
+    },
+  };
+}
+
+test("touch: a focus leaving a field redraws the page by a compositing nudge, and leaves the body's style as it was (#30019)", () => {
+  // iOS leaves its own focus ring's last stroke on screen in a scaled frame
+  // (the keyboard's next, previous, then Done): the body is its own layer
+  // for two frames, now and once the ring's animation is over.
+  /** A fake clock: frames are 16 ms; each callback runs when it is due. */
+  const clock = () => {
+    let now = 0;
+    const queue = [];
+    return {
+      push: ({ act, ms }) => queue.push({ act, due: now + ms }),
+      advance: (by) => {
+        const until = now + by;
+        for (;;) {
+          queue.sort((x, y) => x.due - y.due);
+          if (!queue.length || queue[0].due > until) break;
+          const next = queue.shift();
+          now = next.due;
+          next.act();
+        }
+        now = until;
+      },
+    };
+  };
+  const focusOut = (body, options = {}) => {
+    const later = clock();
+    const { dispatch } = runBridge({ body, later, ...options });
+    dispatch("focusout", { type: "focusout", target: {} });
+    return later;
+  };
+
+  const body = styledBody();
+  const willChange = () => body.style.getPropertyValue("will-change");
+  const later = focusOut(body);
+  assert.equal(willChange(), "");
+  // The frame after the focus moved: the body is a layer...
+  later.advance(16);
+  assert.equal(willChange(), "opacity");
+  // ...for two frames, then its style is as it was: no attribute at all.
+  later.advance(32);
+  assert.equal(willChange(), "");
+  assert.equal(body.getAttribute("style"), null);
+  // Once more after the ring's animation, and put back again.
+  later.advance(450 - 48);
+  assert.equal(willChange(), "opacity");
+  later.advance(32);
+  assert.equal(body.getAttribute("style"), null);
+
+  // The body's own inline style is kept, and a style the page writes
+  // meanwhile stays.
+  const own = styledBody("color: red");
+  const page = focusOut(own);
+  page.advance(16);
+  own.style.setProperty("background", "blue");
+  page.advance(1000);
+  assert.equal(own.getAttribute("style"), "color: red; background: blue;");
+
+  // A page that gives the body a will-change of its own: untouched.
+  const layered = styledBody("will-change: transform");
+  const writes = [];
+  const set = layered.style.setProperty;
+  layered.style.setProperty = (...args) => {
+    writes.push(args);
+    set(...args);
+  };
+  focusOut(layered).advance(1000);
+  assert.deepEqual(writes, []);
+  assert.equal(layered.getAttribute("style"), "will-change: transform;");
+
+  // A fine pointer: no nudge at all.
+  const desk = styledBody();
+  const fine = focusOut(desk, { coarse: false });
+  fine.advance(16);
+  assert.equal(desk.style.getPropertyValue("will-change"), "");
+  fine.advance(1000);
+  assert.equal(desk.getAttribute("style"), null);
 });
 
 test("the bridge forwards two fingers on the page as a pinch, and leaves one finger to the page", () => {

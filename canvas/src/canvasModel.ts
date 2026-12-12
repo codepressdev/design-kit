@@ -941,8 +941,12 @@ export function pageInView(
 export const PLAN_DESKTOP_LIVE_POOL = 6;
 
 /** How many live frames a touch screen holds for pages with twins, at most
- *  (#30016): the last-tapped page and the page in view, within the budget. */
-export const PLAN_TOUCH_LIVE_POOL = 2;
+ *  (#30016): the last-tapped page, or else the page in view. #30019: one,
+ *  not two; on an iPhone-sized Simulator a pool of two peaked at 713–775 MB
+ *  over ten taps at 25%, and one at 503–578 MB, under the 600 MB the phone
+ *  allows. A pinned page (the one being edited) is beyond it, so a tap on
+ *  another page still makes that page live. */
+export const PLAN_TOUCH_LIVE_POOL = 1;
 
 /** How many twins mount in one animation frame (#30016), nearest first. */
 export const PLAN_TWINS_PER_FRAME = 4;
@@ -1039,7 +1043,8 @@ export function pagesNearPointer(
 /** What `selectLivePool` ranks pages by (#30016). Every list holds page
  *  indexes; a page not `eligible` (no twin) is never in the pool. */
 export interface LivePoolInput {
-  /** How many frames at most. */
+  /** How many frames at most; on a touch screen, beyond the pinned pages,
+   *  whose cost the budget does not count either. */
   size: number;
   /** The pages drawn as twins, which this pool decides. */
   eligible: readonly boolean[];
@@ -1148,14 +1153,79 @@ export function selectLivePool(
       )
       .forEach(({ index }) => add(index));
   }
-  const pool: number[] = [];
+  // #30019: on touch a pinned page is beyond the pool, in number and in
+  // cost, so the last-tapped page still goes live beside the page being
+  // edited: like the first page of any pool, whatever it costs.
+  const beyond = touch ? order.filter((index) => pinned[index] === true) : [];
+  const pool: number[] = [...beyond];
+  let taken = 0;
   let spent = 0;
   for (const index of order) {
-    if (pool.length >= size) break;
+    if (beyond.includes(index)) continue;
+    if (taken >= size) break;
     const each = cost ? cost(index) : 0;
-    if (pool.length > 0 && spent + each > budget) continue;
+    if (taken > 0 && spent + each > budget) continue;
     pool.push(index);
+    taken += 1;
     spent += each;
   }
   return pool;
+}
+
+// ── Labels in a tight grid (#30019) ─────────────────────────────────────────
+
+/** How far a linked page's ring reaches outside its box, in screen px
+ *  (`cpc-linked-ring`: `inset: -3`). A label is lifted this far off its own
+ *  box, so its own ring never meets it. */
+export const PLAN_LABEL_RING_OUT = 3;
+
+/** The screen px a page's whole label needs above its box: its line, a
+ *  host's actions up to 32 px tall (a touch target), its padding, its lift
+ *  off the box and the ring of a linked page above it. With less room the
+ *  label is compact: its actions are held to its line's height. */
+export const PLAN_LABEL_FULL_ROOM = 32 + 3 + PLAN_LABEL_RING_OUT * 2;
+
+/** The least a compact label is: its 16 px line. */
+export const PLAN_LABEL_LINE = 16;
+
+/**
+ * The room above each page for its label (#30019), in content px: from its
+ * box's top up to the nearest box above whose width meets its own, or
+ * Infinity when none does. Labels keep their screen size at every zoom, so
+ * at low zoom a grid's rows can leave too little room for one.
+ */
+export function labelRooms(boxes: readonly CanvasRect[]): number[] {
+  return boxes.map((box, index) => {
+    let room = Infinity;
+    boxes.forEach((other, at) => {
+      if (at === index) return;
+      const bottom = other.y + other.height;
+      if (
+        bottom <= box.y + 0.5 &&
+        other.x < box.x + box.width &&
+        other.x + other.width > box.x
+      )
+        room = Math.min(room, box.y - bottom);
+    });
+    return room;
+  });
+}
+
+/**
+ * How a page's label fits the `room` above its box (content px) at `scale`:
+ * whole, or compact (its actions held to its line) and no taller than the
+ * room left once a ring above and its own lift are kept clear (never under
+ * its line).
+ */
+export function labelFit(
+  room: number,
+  scale: number,
+): { compact: boolean; maxHeight: number | null } {
+  const screen = room * scale;
+  if (!Number.isFinite(screen) || screen >= PLAN_LABEL_FULL_ROOM)
+    return { compact: false, maxHeight: null };
+  return {
+    compact: true,
+    maxHeight: Math.max(PLAN_LABEL_LINE, screen - PLAN_LABEL_RING_OUT * 2),
+  };
 }

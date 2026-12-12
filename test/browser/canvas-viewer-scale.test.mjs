@@ -381,3 +381,106 @@ test(
     }
   },
 );
+
+test(
+  "390 × 844 on a touch screen at 25% with ?node=: the Linked chip is whole (its icon), and no page's ring meets any label, its own or the next row's (#30019)",
+  // slow-test-ok: launches a real browser on an 18-page folder
+  { timeout: 30_000 },
+  async () => {
+    const dir = join(scratch, "labels");
+    mkdirSync(dir, { recursive: true });
+    const files = [];
+    for (let n = 0; n < 18; n += 1) {
+      const file = `s${String(n).padStart(2, "0")}.html`;
+      writeFileSync(join(dir, file), html(n, `A long design page title ${n}`));
+      files.push(file);
+    }
+    // Phone pages 116 canvas px apart, row to row: 29 screen px at 25%.
+    writeFileSync(
+      join(dir, "canvas.json"),
+      JSON.stringify({
+        version: 1,
+        pages: files.map((key, at) => ({
+          key,
+          viewport: { width: 390, height: 844 },
+          placement: { x: (at % 3) * 460, y: Math.floor(at / 3) * 960 },
+        })),
+      }),
+    );
+    const server = await serve(dir);
+    const browser = await chromium.launch();
+    try {
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        deviceScaleFactor: 3,
+      });
+      const page = await context.newPage();
+      await page.goto(`${server.url}?node=s04.html`);
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll('[data-testid="plan-canvas-page"]')
+            .length === 18,
+      );
+      const out = page.locator('[data-testid="canvas-zoom-out"]');
+      for (let step = 0; step < 8 && !(await out.isDisabled()); step += 1)
+        await out.tap();
+      await page.waitForFunction(
+        () => !!document.querySelector('[data-part="chip"]'),
+      );
+      const seen = await page.evaluate(() => {
+        const rect = (el) => el.getBoundingClientRect();
+        const chip = document.querySelector('[data-part="chip"]');
+        // What of the chip its clipping ancestors leave on screen.
+        let shown = rect(chip);
+        let shownWidth = shown.width;
+        for (
+          let el = chip.parentElement;
+          el && el.dataset.testid !== "plan-canvas-page";
+          el = el.parentElement
+        ) {
+          if (getComputedStyle(el).overflow === "visible") continue;
+          const box = rect(el);
+          shownWidth = Math.min(
+            shownWidth,
+            Math.min(shown.right, box.right) - Math.max(shown.left, box.left),
+          );
+        }
+        const ring = rect(document.querySelector('[data-part="ring"]'));
+        const meets = (a, b) =>
+          Math.min(a.right, b.right) > Math.max(a.left, b.left) &&
+          Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top);
+        const labels = [
+          ...document.querySelectorAll('[data-testid="plan-canvas-label"]'),
+        ];
+        return {
+          chipWidth: shown.width,
+          shownWidth,
+          name: chip.textContent,
+          tip: chip.getAttribute("title"),
+          rings: labels
+            .filter((label) => meets(ring, rect(label)))
+            .map((label) => label.closest("[data-page-key]").dataset.pageKey),
+          labels: labels.length,
+        };
+      });
+      assert.equal(seen.shownWidth, seen.chipWidth);
+      // Its word is read out, and its tooltip says what it marks.
+      assert.equal(seen.name, "Linked");
+      assert.ok(seen.tip);
+      // Icon-only on screen, its word is still in the accessibility tree:
+      // what a screen reader says for the chip is "Linked".
+      const read = await page
+        .locator('[data-part="chip"]')
+        .first()
+        .ariaSnapshot();
+      assert.match(read, /\bLinked\b/, read);
+      assert.ok(seen.labels >= 6);
+      assert.deepEqual(seen.rings, []);
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  },
+);

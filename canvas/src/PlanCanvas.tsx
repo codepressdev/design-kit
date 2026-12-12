@@ -57,7 +57,10 @@ import {
   PLAN_POOL_SETTLE_MS,
   PLAN_RECENT_USE_MS,
   PLAN_TAP_REPLAY_MS,
+  PLAN_LABEL_RING_OUT,
   PLAN_TOUCH_LIVE_POOL,
+  labelFit,
+  labelRooms,
   rasterCost,
   selectLivePool,
   sliceTwinMounts,
@@ -1130,6 +1133,8 @@ export function PlanCanvas({
     ...(layout.positions[index] ?? { x: 0, y: 0 }),
     ...sizeOf(page),
   }));
+  // #30019: the room above each page for its label, in a tight grid.
+  const rooms = labelRooms(boxes);
   const drawnKey = `${drawn.x}:${drawn.y}:${drawn.scale}`;
   const visibleAt = (scroll: { left: number; top: number } | null) =>
     visibleContent(
@@ -2192,6 +2197,7 @@ export function PlanCanvas({
             onMeasured={onMeasured}
             onFocusPage={onFocusPage}
             linked={linked !== null && linked === (page.id ?? page.key)}
+            labelRoom={rooms[index] ?? Infinity}
             onPress={pressPage}
             onWheel={panWheel}
             onGesture={gesture}
@@ -2321,6 +2327,7 @@ function CanvasPage({
   onMeasured,
   onFocusPage,
   linked = false,
+  labelRoom = Infinity,
   onPress,
   onWheel,
   onGesture,
@@ -2453,6 +2460,9 @@ function CanvasPage({
   onFocusPage: (id: string) => void;
   /** #25494: the page a `?node=` link points at: a ring and a Linked chip. */
   linked?: boolean;
+  /** #30019: the room above its box for its label, in content px
+   *  (`labelRooms`). */
+  labelRoom?: number;
   /** #25494: the page was clicked: its box, its label, or inside its frame. */
   onPress?: (id: string) => void;
   onWheel: (input: {
@@ -3310,6 +3320,7 @@ function CanvasPage({
         scale={scale}
         movable={movable}
         linked={linked}
+        room={labelRoom}
         lifted={lifted !== null}
         onPointerDown={
           movable && onGrab ? (event) => onGrab(index, event) : undefined
@@ -3346,6 +3357,8 @@ function CanvasPage({
             <div
               data-testid="plan-canvas-frame"
               data-frame-key={page.key}
+              // #30019: the Baker's hidden frame, not one of the live pool's.
+              data-baking={baking ? "true" : undefined}
               onPointerDown={(event) => event.stopPropagation()}
               onDoubleClick={(event) => event.stopPropagation()}
               className={cx("cpc-frame", lifted && "cpc-lifted")}
@@ -3367,6 +3380,7 @@ function CanvasPage({
                   scale={scale}
                   movable={movable}
                   linked={linked}
+                  room={labelRoom}
                   lifted
                   copy
                 />
@@ -3464,6 +3478,13 @@ function CanvasPage({
  * handle. A `copy` (#23116, the label a carried page's frame draws again
  * above the other frames) only looks the same: it takes no pointer and no
  * focus and is hidden from assistive technology.
+ *
+ * #30019: it sits `PLAN_LABEL_RING_OUT` screen px off its box (its line where
+ * it was), so a linked page's ring never meets its own label. With too little
+ * `room` above the box for all of it (rows close together at low zoom) it is
+ * compact, its actions held to its line's height, and no taller than the
+ * room a linked page's ring above leaves it. A narrow label's Linked chip is
+ * its icon, the word kept for screen readers; the chip is never cut.
  */
 function PageLabel({
   page,
@@ -3474,6 +3495,7 @@ function PageLabel({
   onPointerDown,
   copy = false,
   linked = false,
+  room = Infinity,
 }: {
   page: PlanCanvasPage;
   width: number;
@@ -3482,12 +3504,15 @@ function PageLabel({
   lifted: boolean;
   /** #25494: a Linked chip after the title. */
   linked?: boolean;
+  /** #30019: the room above its box, in content px. */
+  room?: number;
   onPointerDown?: (event: ReactPointerEvent<HTMLElement>) => void;
   copy?: boolean;
 }) {
   const viewport = page.viewport ?? null;
   // A copy carries no test ids: what is found is the page's own label.
   const testId = (id: string) => (copy ? undefined : id);
+  const fit = labelFit(room, scale);
   return (
     <div
       data-testid={testId("plan-canvas-label")}
@@ -3502,11 +3527,15 @@ function PageLabel({
         lifted && "cpc-label--lifted",
         copy && "cpc-label--copy",
         movable && (lifted ? "cpc-label--grabbing" : "cpc-label--grab"),
+        fit.compact && "cpc-label--compact",
       )}
+      data-compact={fit.compact || undefined}
       style={{
         width: width * scale,
+        bottom: `calc(100% + ${PLAN_LABEL_RING_OUT / scale}px)`,
         transform: `scale(${1 / scale})`,
         transformOrigin: "0 100%",
+        ...(fit.maxHeight !== null ? { maxHeight: fit.maxHeight } : {}),
       }}
     >
       {movable ? (
@@ -3522,7 +3551,9 @@ function PageLabel({
           clipped, so the size is shown whole or not at all, and the age
           (after it) goes first. The title alone is cut, with an ellipsis,
           and holds its full text and the size as a tooltip. */}
-      <span className="cpc-label-line">
+      <span
+        className={cx("cpc-label-line", linked && "cpc-label-line--linked")}
+      >
         {/* The title and its Linked chip on one line: the title is cut,
             the chip always shows whole. */}
         <span className="cpc-label-heading">
@@ -3545,7 +3576,7 @@ function PageLabel({
               className="cpc-linked-chip"
             >
               <LinkIcon />
-              Linked
+              <span className="cpc-linked-word">Linked</span>
             </span>
           ) : null}
         </span>
