@@ -81,6 +81,10 @@ export interface ShadowTwinProps extends Omit<
   /** Its live frame is shown over it: nothing of it is painted, and a new
    *  `html` waits until it shows again. */
   covered?: boolean;
+  /** #30096: a field in it is the canvas's proxy field, in use: what it
+   *  drew stays (a new `html` or scroll waits), so the field keeps its
+   *  focus and what is typed in it. */
+  hold?: boolean;
   /** Where the page and its areas were scrolled, from its snapshot. */
   scroll?: PlanScrollState | null;
   /** The page's own size as the twin lays it out (CSS px), whenever it
@@ -104,6 +108,7 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       height,
       referenceHeight,
       covered = false,
+      hold = false,
       scroll = null,
       onSize,
       onDrawn,
@@ -152,14 +157,14 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       if (drawn && drawn.html === html && drawn.key === key) return;
       // Covered by its live frame, a twin already drawn waits: the frame's
       // snapshots come often, and nobody sees the twin until it shows.
-      if (drawn && covered) return;
+      if (drawn && (covered || hold)) return;
       const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
       renderTwin(root, compileCached(html, boxWidth, boxHeight));
       drawnRef.current = { html, key };
       paintRootBackground(host, root);
       onDrawnRef.current?.(html);
       measure();
-    }, [html, boxWidth, boxHeight, covered, measure]);
+    }, [html, boxWidth, boxHeight, covered, hold, measure]);
     // Its snapshot's scroll: the page's own (its box moved up, as the frame
     // scrolls its document) and its areas'.
     const scrollY = scroll?.y ?? 0;
@@ -167,7 +172,7 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
     useLayoutEffect(() => {
       const root = hostRef.current?.shadowRoot;
       const box = root?.querySelector<HTMLElement>("[data-cp-twin-box]");
-      if (!root || !box) return;
+      if (!root || !box || hold) return;
       box.style.top = scrollY > 0 ? `${-scrollY}px` : "";
       const body = root.querySelector("cp-page-body");
       if (!body) return;
@@ -177,7 +182,7 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
         element.scrollTop = area.top;
         element.scrollLeft = area.left;
       }
-    }, [html, scrollY, innerKey, covered]);
+    }, [html, scrollY, innerKey, covered, hold]);
     useEffect(() => {
       const box =
         hostRef.current?.shadowRoot?.querySelector("[data-cp-twin-box]");

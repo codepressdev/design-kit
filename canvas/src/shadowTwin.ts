@@ -1252,6 +1252,27 @@ export function elementAtPath(
   return node;
 }
 
+/** The path (`elementAtPath`'s) of `element` under `body`, or null when it
+ *  is not under it or sits in an element a path skips (#30096). */
+export function pathOfElement(
+  body: Element,
+  element: Element,
+): number[] | null {
+  const path: number[] = [];
+  let node: Element = element;
+  while (node !== body) {
+    const up: Element | null = node.parentElement;
+    if (!up) return null;
+    if (TWIN_PATH_SKIP.includes(node.localName.toLowerCase())) return null;
+    const kids = Array.from(up.children).filter(
+      (child) => !TWIN_PATH_SKIP.includes(child.localName.toLowerCase()),
+    );
+    path.unshift(kids.indexOf(node));
+    node = up;
+  }
+  return path;
+}
+
 /** Whether a whole page (a live page's snapshot, say) draws anything in its
  *  body without scripts (#30016): a baked script-rendered page has, once its
  *  runtime has drawn. */

@@ -102,6 +102,34 @@ export function planFrameHeight(
  * where it toggles Edit (#22274); so is a double-click, which edits the page
  * (#22712), but never from the edit frame.
  */
+/** What of an element's look a focus may change (`:focus`, `:focus-within`,
+ *  a sibling's `:focus +`): compared before and after the proxy's focus,
+ *  and what changed is drawn by the frame's own element (#30096): the
+ *  frame's bridge takes these names only. */
+export const PLAN_PROXY_LOOK = [
+  "outline-style",
+  "outline-width",
+  "outline-color",
+  "outline-offset",
+  "box-shadow",
+  "border-top-color",
+  "border-right-color",
+  "border-bottom-color",
+  "border-left-color",
+  "border-top-width",
+  "border-right-width",
+  "border-bottom-width",
+  "border-left-width",
+  "color",
+  "background-color",
+  "font-weight",
+  "transform",
+  "opacity",
+  "visibility",
+  "top",
+  "left",
+] as const;
+
 export const PLAN_BRIDGE_SCRIPT = `(function () {
   var parent = window.parent;
   if (!parent || parent === window) return;
@@ -413,6 +441,10 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       else if (data.type === "cp-plan-capture") startCapture();
       else if (data.type === "cp-plan-restore") restore(data);
       else if (data.type === "cp-plan-replay-tap") replayTap(data);
+      else if (data.type === "cp-plan-proxy-begin") proxyBegin(data);
+      else if (data.type === "cp-plan-proxy-input") proxyInput(data);
+      else if (data.type === "cp-plan-proxy-end") proxyEnd(data);
+      else if (data.type === "cp-plan-proxy-look") proxyLook(data);
       return;
     }
     if (data.type !== "cp-plan-wheel" && data.type !== "cp-plan-gesture")
@@ -577,6 +609,12 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     var swaps = [];
     if (live.length === copy.length)
       for (var n = 0; n < live.length; n++) reflect(live[n], copy[n], swaps);
+    // The canvas proxy's focus look (#30096) is never the page's own.
+    if (proxy && proxy.looks.length && live.length === copy.length)
+      for (var k = proxy.looks.length - 1; k >= 0; k--) {
+        var look = proxy.looks[k], at = Array.prototype.indexOf.call(live, look[0]);
+        if (at >= 0) try { unlookOn(copy[at], look); } catch (error) {}
+      }
     for (var s = 0; s < swaps.length; s++) {
       var img = document.createElement("img"), from = swaps[s][0];
       img.setAttribute("src", swaps[s][1]);
@@ -803,7 +841,9 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       // Only a control that takes text is focused (so its keyboard opens):
       // focus given from script to a button or link draws a focus ring in a
       // frame nobody has touched, which a real tap never does.
-      var focus = el.closest ? el.closest(FOCUSABLE) : null;
+      // A tap whose field the canvas keeps as its proxy (#30096) focuses
+      // nothing here: the person types in the canvas's copy of it.
+      var focus = el.closest && data.focus !== false ? el.closest(FOCUSABLE) : null;
       if (focus && focus.focus && takesText(focus)) {
         try { focus.focus({ preventScroll: true }); } catch (error) {}
         replayedFocus = focus;
@@ -828,6 +868,270 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     }
     post({ type: "cp-plan-replayed", step: data.step, hit: !!el });
     schedule();
+    used();
+  }
+  // ---- The canvas's proxy field (#30096) --------------------------------
+  // WebKit lets a sandboxed frame take focus only once the person has
+  // touched it, and iOS opens its keyboard only for a focus given in a real
+  // tap; a first tap on a twin landed on the canvas. So the canvas focuses
+  // its twin's own copy of the field in that tap, and keeps it over this
+  // frame's field as the person types: it says the field ("cp-plan-proxy-
+  // begin", by the same path the scroll uses), then each value, caret and
+  // committed composition ("cp-plan-proxy-input"), and the end ("cp-plan-
+  // proxy-end"). The field here takes each as typing does: its value set
+  // and an input event, a change at the end, so the page's scripts react.
+  // It says back where the field is and what it holds ("cp-plan-proxy-sync",
+  // at most once a frame, when either changes: a script may reformat it),
+  // or that it is gone ("cp-plan-proxy-missing").
+  var proxy = null;
+  function proxyRect(el) {
+    var r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top, width: r.width, height: r.height };
+  }
+  function editsValue(el) {
+    return el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+  }
+  function proxyValue(el) {
+    return editsValue(el) ? String(el.value) : String(el.innerHTML);
+  }
+  function setProxyValue(el, value) {
+    if (!editsValue(el)) { el.innerHTML = value; return; }
+    // The prototype's own setter: a framework that tracks the value it set
+    // (React's controlled inputs) then sees this as the person's typing.
+    var proto = el.tagName === "INPUT" ? window.HTMLInputElement :
+      window.HTMLTextAreaElement;
+    var own = proto && Object.getOwnPropertyDescriptor(proto.prototype, "value");
+    if (own && own.set) own.set.call(el, value); else el.value = value;
+  }
+  function proxySelect(el, data) {
+    var start = Number(data.selectionStart), end = Number(data.selectionEnd);
+    if (!isFinite(start) || !isFinite(end)) return;
+    // An editable region's caret stays the proxy's: placing a selection in
+    // it from script would focus it, taking the focus off the proxy.
+    if (!editsValue(el)) return;
+    try { el.setSelectionRange(start, end); } catch (error) {}
+  }
+  // Whether the field takes this edit the way typing would: an editor that
+  // cancels beforeinput writes its own DOM, which a proxy cannot speak to.
+  function proxyAllows(el, inputType, data) {
+    if (editsValue(el)) return true;
+    var InputEventType = window.InputEvent || window.Event;
+    var before;
+    try {
+      before = new InputEventType("beforeinput", { bubbles: true,
+        cancelable: true, composed: true, inputType: inputType || "insertText",
+        data: typeof data === "string" ? data : null });
+    } catch (error) { return true; }
+    el.dispatchEvent(before);
+    return !before.defaultPrevented;
+  }
+  function proxyInputEvent(el, inputType, data) {
+    var InputEventType = window.InputEvent || window.Event;
+    try {
+      el.dispatchEvent(new InputEventType("input", { bubbles: true,
+        composed: true, inputType: inputType || "insertText",
+        data: typeof data === "string" ? data : null }));
+    } catch (error) {}
+  }
+  function proxyMissing(reason) {
+    var id = proxy ? proxy.id : 0;
+    proxyStop();
+    post({ type: "cp-plan-proxy-missing", reason: reason, id: id });
+  }
+  function proxySay(ended) {
+    if (!proxy) return;
+    var el = proxy.el;
+    var message = { type: "cp-plan-proxy-sync", rect: proxyRect(el),
+      value: proxyValue(el), seq: proxy.seq, id: proxy.id };
+    var key = JSON.stringify(message);
+    if (!ended && key === proxy.said) return;
+    proxy.said = key;
+    if (ended) message.ended = true;
+    post(message);
+  }
+  function proxyTick() {
+    if (!proxy) return;
+    proxy.timer = null;
+    if (!proxy.el.isConnected) { proxyMissing("gone"); return; }
+    proxySay(false);
+    proxy.timer = window.requestAnimationFrame ?
+      window.requestAnimationFrame(proxyTick) : setTimeout(proxyTick, 50);
+  }
+  // A press in this page while the proxy is in use: the person tapped
+  // elsewhere on the design (a touch need make no click or focus here).
+  function proxyUsed() {
+    if (proxy) post({ type: "cp-plan-proxy-used" });
+  }
+  // The focus look the canvas's proxy has (#30096), drawn by this page's
+  // own elements while it lasts, as inline styles: each element's own
+  // inline value kept, and put back when it ends.
+  var PROXY_LOOK = ${JSON.stringify(PLAN_PROXY_LOOK)};
+  // Each look is [element, name, its own value, its own priority, its own
+  // style attribute, the value the look set]. Put back on \`target\` (the
+  // element, or its copy in a snapshot) only where the look's value still
+  // stands: a value the page itself wrote since is the page's.
+  function unlookOn(target, look) {
+    if (target.style.getPropertyValue(look[1]) !== look[5] ||
+      target.style.getPropertyPriority(look[1]) !== "important") return;
+    if (look[2]) target.style.setProperty(look[1], look[2], look[3]);
+    else target.style.removeProperty(look[1]);
+    if (look[4] === null && !target.getAttribute("style"))
+      target.removeAttribute("style");
+  }
+  function proxyUnlook() {
+    if (!proxy) return;
+    var looks = proxy.looks;
+    proxy.looks = [];
+    for (var n = looks.length - 1; n >= 0; n--) {
+      try { unlookOn(looks[n][0], looks[n]); } catch (error) {}
+    }
+  }
+  function proxyLook(data) {
+    if (!proxy || Number(data.id) !== proxy.id) return;
+    proxyUnlook();
+    var list = data.looks && data.looks.length !== undefined ? data.looks : [];
+    for (var n = 0; n < list.length && n < 61; n++) {
+      var each = list[n] || {};
+      var path = each.path;
+      var el = path && path.length !== undefined && path.length <= 64 ?
+        atPath(path) : null;
+      if (!el || !el.style || typeof each.style !== "object" || !each.style)
+        continue;
+      for (var p = 0; p < PROXY_LOOK.length; p++) {
+        var name = PROXY_LOOK[p], value = each.style[name];
+        if (typeof value !== "string" || value.length > 300) continue;
+        var look = [el, name, el.style.getPropertyValue(name),
+          el.style.getPropertyPriority(name), el.getAttribute("style"), null];
+        try { el.style.setProperty(name, value, "important"); } catch (error) {}
+        // As the element says it back (an engine may write it its own way).
+        look[5] = el.style.getPropertyValue(name);
+        proxy.looks.push(look);
+      }
+    }
+  }
+  function proxyStop() {
+    window.removeEventListener("pointerdown", proxyUsed, true);
+    proxyUnlook();
+    if (!proxy) return;
+    if (proxy.timer !== null) {
+      if (window.cancelAnimationFrame) window.cancelAnimationFrame(proxy.timer);
+      clearTimeout(proxy.timer);
+    }
+    proxy = null;
+  }
+  function proxyBegin(data) {
+    proxyStop();
+    var el = data.path && data.path.length !== undefined && data.path.length <= 64 ?
+      atPath(data.path) : null;
+    if (el && !editsValue(el) && !el.isContentEditable) el = null;
+    if (!el || !takesText(el) || el.disabled || el.readOnly) {
+      post({ type: "cp-plan-proxy-missing", reason: "none",
+        id: Number(data.id) || 0 });
+      return;
+    }
+    if (!proxyAllows(el, "insertText", "")) {
+      post({ type: "cp-plan-proxy-missing", reason: "editor",
+        id: Number(data.id) || 0 });
+      return;
+    }
+    proxy = { el: el, seq: Number(data.seq) || 0, said: null, timer: null,
+      began: proxyValue(el), id: Number(data.id) || 0, looks: [] };
+    window.addEventListener("pointerdown", proxyUsed, true);
+    if (!proxyApply(data)) return;
+    post({ type: "cp-plan-proxy-ready", rect: proxyRect(el),
+      value: proxyValue(el), seq: proxy.seq, id: proxy.id });
+    proxyTick();
+  }
+  function proxyApply(data) {
+    var el = proxy.el, value = typeof data.value === "string" ? data.value : null;
+    if (value !== null && value !== proxyValue(el)) {
+      if (!proxyAllows(el, data.inputType, data.data)) {
+        proxyMissing("editor");
+        return false;
+      }
+      setProxyValue(el, value);
+      proxySelect(el, data);
+      proxyInputEvent(el, data.inputType, data.data);
+    } else proxySelect(el, data);
+    return true;
+  }
+  function proxyInput(data) {
+    if (!proxy) return;
+    proxy.seq = Number(data.seq) || proxy.seq;
+    if (!proxyApply(data)) return;
+    if (!proxy || !proxy.el.isConnected) { proxyMissing("gone"); return; }
+    proxySay(false);
+  }
+  function proxyKey(el, name) {
+    var KeyboardEventType = window.KeyboardEvent || window.Event;
+    var event;
+    try {
+      event = new KeyboardEventType(name, { bubbles: true, cancelable: true,
+        composed: true, key: "Enter", code: "Enter", keyCode: 13, which: 13 });
+    } catch (error) { return true; }
+    return el.dispatchEvent(event);
+  }
+  // Enter in a one-line field submits its form as a browser does: a click
+  // on its default button, else a submit when it is the form's only field.
+  function proxySubmit(el) {
+    var form = el.form;
+    if (!form || el.tagName !== "INPUT") return;
+    var button = form.querySelector("button:not([type]), button[type=submit], " +
+      "input[type=submit], input[type=image]");
+    if (button) { if (!button.disabled) button.click(); return; }
+    var fields = form.querySelectorAll("input"), text = 0;
+    for (var n = 0; n < fields.length; n++) if (takesText(fields[n])) text += 1;
+    if (text === 1) {
+      try {
+        if (form.requestSubmit) form.requestSubmit(); else form.submit();
+      } catch (error) {}
+    }
+  }
+  // Tab in the proxy (#30096): the focus goes on from this page's field,
+  // to the next (or, with Shift, the previous) control in its tab order.
+  function proxyTab(el, back) {
+    var all = document.querySelectorAll("a[href], button, input, select, " +
+      "textarea, [tabindex], [contenteditable]"), order = [];
+    for (var n = 0; n < all.length; n++) {
+      var each = all[n];
+      if (each.disabled || each.getAttribute("tabindex") === "-1") continue;
+      if (each.tagName === "INPUT" && String(each.type).toLowerCase() ===
+        "hidden") continue;
+      if (each.getClientRects && !each.getClientRects().length) continue;
+      order.push(each);
+    }
+    var at = order.indexOf(el), next = order[at + (back ? -1 : 1)];
+    if (at < 0 || !next) return;
+    try { next.focus(); } catch (error) {}
+  }
+  function proxyEnd(data) {
+    if (!proxy) {
+      post({ type: "cp-plan-proxy-sync", rect: { x: 0, y: 0, width: 0,
+        height: 0 }, value: "", seq: Number(data.seq) || 0, ended: true,
+        id: Number(data.id) || 0 });
+      return;
+    }
+    var el = proxy.el;
+    proxy.seq = Number(data.seq) || proxy.seq;
+    if (data.commit !== false && el.isConnected) {
+      if (proxyApply(data) && proxy) {
+        if (proxyValue(el) !== proxy.began) {
+          try { el.dispatchEvent(new Event("change", { bubbles: true })); }
+          catch (error) {}
+        }
+        if (data.key === "Enter") {
+          var go = proxyKey(el, "keydown");
+          proxyKey(el, "keypress");
+          proxyKey(el, "keyup");
+          if (go) proxySubmit(el);
+        }
+        if (data.key === "Tab" || data.key === "ShiftTab")
+          proxyTab(el, data.key === "ShiftTab");
+      }
+    }
+    if (!proxy) return;
+    proxySay(true);
+    proxyStop();
     used();
   }
   var alive = false;
@@ -1083,7 +1387,42 @@ export type PlanBridgeMessage =
    *  another app) lets nothing go. */
   | { type: "focus"; focused: boolean }
   /** The page made a replayed tap (#30016): `hit` when something was there. */
-  | { type: "replayed"; step: number; hit: boolean };
+  | { type: "replayed"; step: number; hit: boolean }
+  /** The page found the field a proxy stands in for (#30096,
+   *  `planProxyBegin`): where it is in the frame and what it holds, as of
+   *  the proxy's input `seq`. */
+  | ({ type: "proxy-ready" } & PlanProxyField)
+  /** The field's place or value changed (#30096), at most once a frame;
+   *  `ended` answers `planProxyEnd`. */
+  | ({ type: "proxy-sync"; ended: boolean } & PlanProxyField)
+  /** No field there takes the proxy's typing (#30096): none at that path,
+   *  it went, or it is an editor that writes its own DOM (`editor`). */
+  | { type: "proxy-missing"; reason: "none" | "gone" | "editor"; id: number }
+  /** The page was pressed while a proxy was in use (#30096): a tap
+   *  elsewhere on the design, which ends the proxy. */
+  | { type: "proxy-used" };
+
+/** A field a proxy stands in for, as its frame says it (#30096): its border
+ *  box in the frame's own CSS px, its value (an editable region's markup),
+ *  the last proxy input it had taken, and which proxy asked (its `id`). */
+export interface PlanProxyField {
+  rect: { x: number; y: number; width: number; height: number };
+  value: string;
+  seq: number;
+  id: number;
+}
+
+/** What the proxy says of its field (#30096): its value (an editable
+ *  region's markup) and caret, the input's number, and the proxy's own
+ *  `id`, which every answer carries back (an answer to an earlier proxy is
+ *  never taken for the one in use). */
+export interface PlanProxyState {
+  value: string;
+  selectionStart: number;
+  selectionEnd: number;
+  seq: number;
+  id: number;
+}
 
 /**
  * The state of the kit's interactive parts in a page (#30016), each list in
@@ -1154,8 +1493,128 @@ export function planReplayTap(
   x: number,
   y: number,
   step: number,
-): { type: "cp-plan-replay-tap"; x: number; y: number; step: number } {
-  return { type: "cp-plan-replay-tap", x, y, step };
+  focus = true,
+): {
+  type: "cp-plan-replay-tap";
+  x: number;
+  y: number;
+  step: number;
+  focus?: false;
+} {
+  // A tap whose field the canvas keeps as its proxy (#30096) focuses
+  // nothing in the frame.
+  return focus
+    ? { type: "cp-plan-replay-tap", x, y, step }
+    : { type: "cp-plan-replay-tap", x, y, step, focus: false };
+}
+
+/** The longest value a proxy forwards (#30096), in characters. */
+export const PLAN_PROXY_MAX_CHARS = 200_000;
+
+/** A proxy's field for its frame to find (#30096): by its path of child
+ *  indexes from the body (as a scroll path), with what the person has typed
+ *  in it so far, or a null value when they have typed nothing yet (the
+ *  frame's own value then stands, and the proxy takes it). An older bridge
+ *  never answers. */
+export function planProxyBegin(
+  path: readonly number[],
+  state: Omit<PlanProxyState, "value"> & { value: string | null },
+): {
+  type: "cp-plan-proxy-begin";
+  path: number[];
+  value: string | null;
+  selectionStart: number;
+  selectionEnd: number;
+  seq: number;
+  id: number;
+} {
+  return { type: "cp-plan-proxy-begin", path: [...path], ...state };
+}
+
+/** The proxy's value and caret, for its frame's field to take as typing
+ *  (#30096): `inputType` and `data` as the proxy's input event had them. */
+export function planProxyInput(
+  state: PlanProxyState,
+  input: { inputType?: string; data?: string | null } = {},
+): {
+  type: "cp-plan-proxy-input";
+  inputType?: string;
+  data?: string | null;
+} & PlanProxyState {
+  return { type: "cp-plan-proxy-input", ...state, ...input };
+}
+
+/** The focus look of one element near a proxy's field (#30096): its path
+ *  from the body and the changed values, by `PLAN_PROXY_LOOK` name. */
+export interface PlanProxyLook {
+  path: number[];
+  style: Record<string, string>;
+}
+
+/** The look the proxy's focus gave its field and the elements near it
+ *  (#30096), for the frame's own elements to draw while it lasts (the
+ *  frame's hole shows the field only). Each says replaces the last. */
+export function planProxyLook(
+  id: number,
+  looks: readonly PlanProxyLook[],
+): { type: "cp-plan-proxy-look"; id: number; looks: PlanProxyLook[] } {
+  return {
+    type: "cp-plan-proxy-look",
+    id,
+    looks: looks.map((look) => ({
+      path: [...look.path],
+      style: { ...look.style },
+    })),
+  };
+}
+
+/** The key a proxy ended on (#30096): Enter presses Enter in the frame's
+ *  field; Tab and ShiftTab move the frame's focus on from it. */
+export type PlanProxyEndKey = "Enter" | "Tab" | "ShiftTab";
+
+/** The proxy ends (#30096): with `commit`, its value is put in the field
+ *  and a change said; `key` "Enter" also presses Enter there (a one-line
+ *  field's form submits), and "Tab" or "ShiftTab" focuses the control after
+ *  (or before) it. Answered by a sync with `ended`. */
+export function planProxyEnd(
+  state: PlanProxyState,
+  commit: boolean,
+  key?: PlanProxyEndKey,
+): {
+  type: "cp-plan-proxy-end";
+  commit: boolean;
+  key?: PlanProxyEndKey;
+} & PlanProxyState {
+  return key
+    ? { type: "cp-plan-proxy-end", ...state, commit, key }
+    : { type: "cp-plan-proxy-end", ...state, commit };
+}
+
+function proxyField(message: Record<string, unknown>): PlanProxyField | null {
+  const value = message.value;
+  if (typeof value !== "string" || value.length > PLAN_PROXY_MAX_CHARS)
+    return null;
+  const raw = (
+    typeof message.rect === "object" && message.rect !== null
+      ? message.rect
+      : {}
+  ) as Record<string, unknown>;
+  const x = num(raw.x, -PLAN_PAGE_MAX_WIDTH, PLAN_PAGE_MAX_WIDTH);
+  const y = num(raw.y, -PLAN_PAGE_MAX_HEIGHT, PLAN_PAGE_MAX_HEIGHT);
+  const width = num(raw.width, 0, PLAN_PAGE_MAX_WIDTH);
+  const height = num(raw.height, 0, PLAN_PAGE_MAX_HEIGHT);
+  if (x === null || y === null || width === null || height === null)
+    return null;
+  return {
+    rect: { x, y, width, height },
+    value,
+    seq: Math.floor(num(message.seq, 0, Number.MAX_SAFE_INTEGER) ?? 0),
+    id: proxyId(message),
+  };
+}
+
+function proxyId(message: Record<string, unknown>): number {
+  return Math.floor(num(message.id, 0, Number.MAX_SAFE_INTEGER) ?? 0);
 }
 
 const MAX_KIT_PARTS = 5_000;
@@ -1291,6 +1750,25 @@ export function parsePlanBridgeMessage(
     const step = num(message.step, 0, Number.MAX_SAFE_INTEGER);
     if (step === null) return null;
     return { type: "replayed", step, hit: message.hit === true };
+  }
+  if (message.type === "cp-plan-proxy-ready") {
+    const field = proxyField(message);
+    return field ? { type: "proxy-ready", ...field } : null;
+  }
+  if (message.type === "cp-plan-proxy-sync") {
+    const field = proxyField(message);
+    return field
+      ? { type: "proxy-sync", ...field, ended: message.ended === true }
+      : null;
+  }
+  if (message.type === "cp-plan-proxy-used") return { type: "proxy-used" };
+  if (message.type === "cp-plan-proxy-missing") {
+    const reason = message.reason;
+    return {
+      type: "proxy-missing",
+      reason: reason === "gone" || reason === "editor" ? reason : "none",
+      id: proxyId(message),
+    };
   }
   if (message.type === "cp-plan-dom-snapshot") {
     const html = message.html;

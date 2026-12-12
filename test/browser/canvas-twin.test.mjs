@@ -12,7 +12,10 @@
  * - a tap on a twin is made again in its frame, and a frame let go keeps
  *   its DOM as its twin (Chromium, touch);
  * - a twin and its live frame draw the same pixels (Chromium, 1280 × 800
- *   and 390 × 844).
+ *   and 390 × 844);
+ * - in WebKit, a first tap on a twin's text field types (the proxy field,
+ *   #30096): its caret, a script's reformatting, a composition, the hand-off
+ *   to the frame and an editor's fallback; Chromium keeps its direct focus.
  *
  * Run with `pnpm test:browser`.
  */
@@ -1068,7 +1071,7 @@ for (const [name, engine] of [
   ["Chromium", chromium],
   ["WebKit", webkit],
 ]) {
-  test(`${name} touch at 40%, default budgets: a first tap on a twin's text field makes its design live with no loading or box change; ${name === "Chromium" ? "the field is focused and takes typing" : "WebKit refuses focus in a frame the tap never reached, so a second tap focuses it"} (#30016)`, async () => {
+  test(`${name} touch at 40%, default budgets: a first tap on a twin's text field makes its design live with no loading or box change; ${name === "Chromium" ? "the field is focused and takes typing" : "WebKit refuses focus in a frame the tap never reached, so the twin's own field takes the typing for it (the proxy, #30096)"} (#30016)`, async () => {
     const browser = await engine.launch();
     try {
       const context = await browser.newContext({
@@ -1136,14 +1139,15 @@ for (const [name, engine] of [
           { timeout: 5_000 },
         );
       // In WebKit a sandboxed frame takes focus from script only once the
-      // person has touched it, and this tap landed on the twin: a known
-      // limit, so the second tap (on the live field) is the one that types.
-      if (name === "WebKit") await page.touchscreen.tap(field.x, field.y);
-      await focused();
+      // person has touched it, and this tap landed on the twin: the twin's
+      // own field has the focus (#30096), and what is typed reaches the
+      // frame's field. No second tap.
+      if (name === "Chromium") await focused();
       await page.keyboard.type("Ada");
-      assert.equal(
-        await frame.evaluate(() => document.getElementById("i").value),
-        "Ada",
+      await frame.waitForFunction(
+        () => document.getElementById("i").value === "Ada",
+        null,
+        { timeout: 5_000 },
       );
     } finally {
       await browser.close();
@@ -1619,3 +1623,663 @@ for (const [name, engine, width, height] of [
     }
   });
 }
+
+// ---- The proxy field (#30096) ---------------------------------------------
+// In WebKit a first tap on a twin's text field focuses the twin's own copy of
+// it inside the tap (the keyboard opens), and the person types there, over
+// the live frame's field, which takes each value as typing.
+
+/** A field whose page script counts what was typed into it. */
+const COUNTER = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} input{display:block;margin:20px;width:200px;height:32px;font:16px sans-serif;caret-color:transparent;outline:none} p{margin:20px}</style></head><body><input id="i" aria-label="Name"><p id="count">0</p><p id="s">Elsewhere</p><script>var i=document.getElementById("i");i.addEventListener("input",function(){document.getElementById("count").textContent=String(i.value.length);});</script></body></html>`;
+
+/** A card number its page script groups in fours as it is typed. */
+const CARD = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} input{display:block;margin:20px;width:240px;height:32px;font:16px monospace}</style></head><body><input id="i" aria-label="Card" value="hello world"><script>var i=document.getElementById("i");i.addEventListener("input",function(){if(!/^[\\d ]*$/.test(i.value))return;var d=i.value.replace(/\\D/g,"");i.value=(d.match(/.{1,4}/g)||[]).join(" ");});</script></body></html>`;
+
+/** An editor that writes its own DOM: it cancels beforeinput. */
+const RICH = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} #ed{margin:20px;width:220px;height:60px;border:1px solid #888}</style></head><body><div id="ed" contenteditable="true">Rich</div><script>document.getElementById("ed").addEventListener("beforeinput",function(e){e.preventDefault();if(e.data)this.textContent+=e.data;});</script></body></html>`;
+
+/** The browser's own focus ring, a search group whose ring and label come
+ *  from `:focus-within` on its wrapper, a live counter right under it, and
+ *  a last field (#30096 review). */
+const RINGS = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} input{display:block;width:200px;height:32px;font:16px sans-serif} #i,#z{margin:20px} .group{margin:20px;width:220px;padding:4px;border:1px solid #ccc;border-radius:8px} .group:focus-within{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,.4)} .group input{border:0;outline:none;width:200px} label{display:block;color:#777} .group:focus-within label{color:#2563eb;font-weight:700} #n{margin:0 20px;font-size:12px}</style></head><body><input id="i" aria-label="Name"><div class="group"><label for="q">Search</label><input id="q"></div><p id="n">0 / 40</p><input id="z" aria-label="Last"><script>var q=document.getElementById("q");q.addEventListener("input",function(){document.getElementById("n").textContent=q.value.length+" / 40";});</script></body></html>`;
+
+/** A field whose page script marks it invalid (its own inline outline)
+ *  once three characters are typed. */
+const MARKED = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} input{display:block;margin:20px;width:200px;height:32px;font:16px sans-serif} p{margin:20px}</style></head><body><input id="i" aria-label="Code"><p>Elsewhere</p><script>var i=document.getElementById("i");i.addEventListener("input",function(){if(i.value.length>2)i.style.outline="2px solid red";});</script></body></html>`;
+
+/** The hole a clip path cuts, as [left, top, right, bottom] (frame px). */
+function holeBox(clip) {
+  // Its last ten lengths (an engine may write the outer box's 0 as 0px).
+  const n = (clip.match(/-?[\d.]+px/g) ?? [])
+    .map((v) => parseFloat(v))
+    .slice(-10);
+  if (n.length < 10) return null;
+  return [n[0], n[1], n[2], n[5]];
+}
+
+/** The id of the twin's focused element, in design `b`. */
+const twinFocus = (page) =>
+  page.evaluate(
+    () =>
+      document.querySelector(
+        '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
+      )?.shadowRoot?.activeElement?.id ?? null,
+  );
+
+/** Six 300 × 300 designs, `b` the one with `html`, at `scale`, touch on. */
+async function proxyScene(
+  engine,
+  name,
+  { html, scale, touch = true, first = false },
+) {
+  const browser = await engine.launch();
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: touch,
+    isMobile: touch && name === "Chromium",
+  });
+  const page = await context.newPage();
+  const keys = first
+    ? ["b", "a", "c", "d", "e", "f"]
+    : ["a", "c", "d", "e", "f", "b"];
+  await mount(page, {
+    touch,
+    pool: touch ? undefined : 1,
+    pages: keys.map((key, index) => ({
+      key,
+      title: key.toUpperCase(),
+      html: key === "b" ? html : TOGGLE,
+      viewport: { width: 300, height: 300 },
+      placement: { x: (index % 2) * 360, y: Math.floor(index / 2) * 360 },
+    })),
+  });
+  await page.evaluate(
+    (s) => window.__view.update(() => ({ fit: false, scale: s, x: 10, y: 10 })),
+    scale,
+  );
+  await page.waitForSelector(
+    `[data-testid="plan-canvas"][data-scale="${scale}"]`,
+  );
+  await page.waitForSelector(
+    '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
+  );
+  await page.waitForFunction(
+    (touching) =>
+      (!touching ||
+        document.querySelectorAll('[data-revealed="true"]').length > 0) &&
+      !document.querySelector('iframe[title="b"]'),
+    touch,
+    { timeout: 15_000 },
+  );
+  const box = await page
+    .locator('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
+    .boundingBox();
+  /** A client point at page px (x, y) in design `b`. */
+  const at = (x, y) => ({ x: box.x + x * scale, y: box.y + y * scale });
+  const tap = async (x, y) => {
+    const point = at(x, y);
+    if (touch) await page.touchscreen.tap(point.x, point.y);
+    else await page.mouse.click(point.x, point.y);
+  };
+  const frame = async () =>
+    (await page.waitForSelector('iframe[title="b"]')).contentFrame();
+  const proxyOn = () =>
+    page.evaluate(
+      () =>
+        document.querySelector('[data-page-key="b"] [data-text-proxy]') !==
+        null,
+    );
+  /** The twin's field, as the canvas's document sees it. */
+  const proxyField = () =>
+    page.evaluate(() => {
+      const host = document.querySelector(
+        '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
+      );
+      const root = host?.shadowRoot;
+      const field = root?.querySelector("#i, #ed");
+      if (!field) return null;
+      const rect = field.getBoundingClientRect();
+      return {
+        focused: root.activeElement === field,
+        value: "value" in field ? field.value : field.textContent,
+        start: "selectionStart" in field ? field.selectionStart : null,
+        rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        inert: root.querySelector("[data-cp-twin-box]").hasAttribute("inert"),
+      };
+    });
+  const hole = () =>
+    page.evaluate(() => {
+      const frame = document.querySelector('iframe[title="b"]');
+      const wrap = frame?.closest(".cpc-frame, .cpc-twin-frame");
+      return wrap ? wrap.style.clipPath || wrap.style.webkitClipPath || "" : "";
+    });
+  return { browser, page, at, tap, frame, proxyOn, proxyField, hole };
+}
+
+for (const [name, engine] of [
+  ["WebKit", webkit],
+  ["Chromium", chromium],
+])
+  for (const scale of [0.25, 0.4])
+    test(`${name} touch at 390 × 844 and ${scale * 100}%: one tap on a twin's text field ${name === "WebKit" ? "focuses its proxy at the frame field's exact box, and typing reaches the frame, whose input listener updates after reveal" : "focuses the frame's field directly, with no proxy (#30016 path)"} (#30096)`, async () => {
+      const scene = await proxyScene(engine, name, { html: COUNTER, scale });
+      const { page } = scene;
+      try {
+        await scene.tap(100, 36);
+        await page.waitForSelector(
+          '[data-page-key="b"][data-revealed="true"]',
+          {
+            timeout: 10_000,
+          },
+        );
+        const frame = await scene.frame();
+        if (name === "Chromium") {
+          await frame.waitForFunction(
+            () => document.activeElement?.id === "i" && document.hasFocus(),
+            null,
+            { timeout: 5_000 },
+          );
+          assert.equal(await scene.proxyOn(), false, "no proxy in Chromium");
+          await page.keyboard.type("Ada");
+          assert.equal(
+            await frame.evaluate(() => document.getElementById("i").value),
+            "Ada",
+          );
+          assert.equal(await scene.proxyOn(), false);
+          return;
+        }
+        // The proxy has the focus, in the canvas's document, from the one tap.
+        const proxy = await scene.proxyField();
+        assert.equal(proxy.focused, true, "the twin's field has the focus");
+        assert.equal(await scene.proxyOn(), true);
+        await page.keyboard.type("Ada");
+        await frame.waitForFunction(
+          () => document.getElementById("i").value === "Ada",
+          null,
+          { timeout: 5_000 },
+        );
+        // The page's own listener ran, and its counter is drawn by the frame.
+        assert.equal(
+          await frame.evaluate(
+            () => document.getElementById("count").textContent,
+          ),
+          "3",
+        );
+        // On the frame field's exact box, the frame cut open there only.
+        const live = await page.evaluate(() => {
+          const iframe = document.querySelector('iframe[title="b"]');
+          return iframe.getBoundingClientRect().toJSON();
+        });
+        const inner = await frame.evaluate(() =>
+          document.getElementById("i").getBoundingClientRect().toJSON(),
+        );
+        const now = await scene.proxyField();
+        for (const side of ["x", "y"])
+          assert.ok(
+            Math.abs(now.rect[side] - (live[side] + inner[side] * scale)) < 0.5,
+            `the proxy's ${side} is the frame field's (${now.rect[side]} vs ${live[side] + inner[side] * scale})`,
+          );
+        for (const side of ["width", "height"])
+          assert.ok(Math.abs(now.rect[side] - inner[side] * scale) < 0.5);
+        assert.match(await scene.hole(), /polygon\(evenodd/);
+        assert.equal(now.value, "Ada");
+      } finally {
+        await scene.browser.close();
+      }
+    });
+
+test("Chromium desktop: a click on a twin's text field focuses the frame's field directly; no proxy is mounted (#30096)", async () => {
+  const scene = await proxyScene(chromium, "Chromium", {
+    html: COUNTER,
+    scale: 0.4,
+    touch: false,
+    first: true,
+  });
+  const { page } = scene;
+  try {
+    await scene.tap(100, 36);
+    const frame = await scene.frame();
+    await frame.waitForFunction(
+      () => document.activeElement?.id === "i" && document.hasFocus(),
+      null,
+      { timeout: 5_000 },
+    );
+    assert.equal(await scene.proxyOn(), false);
+    await page.keyboard.type("Ada");
+    assert.equal(
+      await frame.evaluate(() => document.getElementById("i").value),
+      "Ada",
+    );
+  } finally {
+    await scene.browser.close();
+  }
+});
+
+test("WebKit touch at 40%: the tap's caret is kept, a page script's reformatting is mirrored with the caret at its end, and a committed composition arrives intact (#30096)", async () => {
+  const scene = await proxyScene(webkit, "WebKit", { html: CARD, scale: 0.4 });
+  const { page } = scene;
+  try {
+    // Between "hello" and " world" (monospace: about 9.6 px a character,
+    // from the field's 20 px margin, 1 px border and 1 px padding).
+    await scene.tap(20 + 2 + 9.6 * 5 + 2, 36);
+    await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    const frame = await scene.frame();
+    const tapped = await scene.proxyField();
+    assert.equal(tapped.focused, true);
+    assert.equal(tapped.start, 5, "the caret where the tap was");
+    await page.keyboard.type(",");
+    await frame.waitForFunction(
+      () => document.getElementById("i").value === "hello, world",
+      null,
+      { timeout: 5_000 },
+    );
+    assert.equal(
+      await frame.evaluate(() => document.getElementById("i").selectionStart),
+      6,
+      "the frame's caret follows the proxy's",
+    );
+    // Reformatted by the page as it is typed: the proxy shows what the
+    // frame holds, its caret at the end.
+    await page.evaluate(() => {
+      const field = document
+        .querySelector('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
+        .shadowRoot.querySelector("#i");
+      field.select();
+    });
+    await page.keyboard.type("12345678");
+    await frame.waitForFunction(
+      () => document.getElementById("i").value === "1234 5678",
+      null,
+      { timeout: 5_000 },
+    );
+    await page.waitForFunction(() => {
+      const field = document
+        .querySelector('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
+        .shadowRoot.querySelector("#i");
+      return field.value === "1234 5678" && field.selectionStart === 9;
+    });
+    // A committed composition (an IME's): only its end is sent, intact.
+    const inputs = await frame.evaluate(() => {
+      window.__inputs = [];
+      document
+        .getElementById("i")
+        .addEventListener("input", (event) => window.__inputs.push(event.data));
+    });
+    void inputs;
+    await page.evaluate(() => {
+      const field = document
+        .querySelector('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
+        .shadowRoot.querySelector("#i");
+      field.value = "";
+      field.dispatchEvent(
+        new CompositionEvent("compositionstart", { data: "" }),
+      );
+      field.value = "にほ";
+      field.dispatchEvent(
+        new InputEvent("input", {
+          isComposing: true,
+          data: "にほ",
+          inputType: "insertCompositionText",
+        }),
+      );
+      field.value = "日本";
+      field.dispatchEvent(
+        new InputEvent("input", {
+          isComposing: true,
+          data: "日本",
+          inputType: "insertCompositionText",
+        }),
+      );
+      field.dispatchEvent(
+        new CompositionEvent("compositionend", { data: "日本" }),
+      );
+    });
+    await frame.waitForFunction(
+      () => document.getElementById("i").value === "日本",
+      null,
+      { timeout: 5_000 },
+    );
+    assert.deepEqual(await frame.evaluate(() => window.__inputs), ["日本"]);
+  } finally {
+    await scene.browser.close();
+  }
+});
+
+test("WebKit touch at 390 × 844: a tap elsewhere on the design commits the value and removes the proxy with no pixel or box change; the next tap lands in the frame and focuses natively (#30096)", async (t) => {
+  const scene = await proxyScene(webkit, "WebKit", {
+    html: COUNTER,
+    scale: 0.4,
+  });
+  const { page } = scene;
+  try {
+    await scene.tap(100, 36);
+    await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    const frame = await scene.frame();
+    await page.keyboard.type("Grace");
+    await frame.waitForFunction(
+      () => document.getElementById("count").textContent === "5",
+      null,
+      { timeout: 5_000 },
+    );
+    const clip = await page.locator('[data-page-key="b"]').boundingBox();
+    const settle = () =>
+      page.evaluate(
+        () =>
+          new Promise((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(done)),
+          ),
+      );
+    await settle();
+    const before = await page.screenshot({ clip });
+    // A tap on the design's text below: the frame takes it, the proxy ends.
+    await scene.tap(100, 120);
+    await page.waitForFunction(
+      () => !document.querySelector('[data-page-key="b"] [data-text-proxy]'),
+      null,
+      { timeout: 5_000 },
+    );
+    assert.equal(await scene.hole(), "", "no hole left in the frame");
+    const field = await scene.proxyField();
+    assert.equal(field.inert, true, "the twin is inert again");
+    assert.equal(field.focused, false);
+    assert.equal(
+      await frame.evaluate(() => document.getElementById("i").value),
+      "Grace",
+    );
+    await settle();
+    const after = await page.screenshot({ clip });
+    const box = await page.locator('[data-page-key="b"]').boundingBox();
+    assert.deepEqual(box, clip, "no box change");
+    writeFileSync(
+      join(process.env.TWIN_QA_DIR || scratch, "proxy-before-removal.png"),
+      before,
+    );
+    writeFileSync(
+      join(process.env.TWIN_QA_DIR || scratch, "proxy-after-removal.png"),
+      after,
+    );
+    // The frame drawn clipped and unclipped can round a colour channel by a
+    // few levels (5/255 seen) where its layer is masked: nothing a person
+    // can see. No pixel moves by more than 8/255.
+    const strict = await pixelDifference(page, before, after, 0);
+    const seen = await pixelDifference(page, before, after, 8);
+    t.diagnostic(`${(strict * 100).toFixed(3)}% of pixels differ at all`);
+    assert.equal(seen, 0, `${(seen * 100).toFixed(3)}% of pixels changed`);
+    // The frame is on top: the next tap on the field focuses it natively.
+    await scene.tap(100, 36);
+    await frame.waitForFunction(
+      () => document.activeElement?.id === "i" && document.hasFocus(),
+      null,
+      { timeout: 5_000 },
+    );
+    assert.equal(await scene.proxyOn(), false);
+    await page.keyboard.type("!");
+    assert.equal(
+      await frame.evaluate(() => document.getElementById("i").value),
+      "Grace!",
+    );
+  } finally {
+    await scene.browser.close();
+  }
+});
+
+test("WebKit touch at 40%: a contenteditable editor that cancels beforeinput falls back to the second tap, with no proxy or hole left (#30096)", async () => {
+  const scene = await proxyScene(webkit, "WebKit", { html: RICH, scale: 0.4 });
+  const { page } = scene;
+  try {
+    await scene.tap(100, 40);
+    await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    await page.waitForFunction(
+      () => !document.querySelector('[data-page-key="b"] [data-text-proxy]'),
+      null,
+      { timeout: 5_000 },
+    );
+    assert.equal(await scene.hole(), "");
+    assert.equal((await scene.proxyField()).inert, true);
+    const frame = await scene.frame();
+    await scene.tap(100, 40);
+    await frame.waitForFunction(
+      () => document.activeElement?.id === "ed" && document.hasFocus(),
+      null,
+      { timeout: 5_000 },
+    );
+    await page.keyboard.type("!");
+    assert.equal(
+      await frame.evaluate(() => document.getElementById("ed").textContent),
+      "Rich!",
+    );
+  } finally {
+    await scene.browser.close();
+  }
+});
+
+test("WebKit touch at 25%: the hole is the field's own box, and the frame's field draws the browser's own focus ring itself while the proxy lasts, then no more (#30096)", async () => {
+  const scale = 0.25;
+  const scene = await proxyScene(webkit, "WebKit", { html: RINGS, scale });
+  const { page } = scene;
+  try {
+    await scene.tap(100, 36);
+    await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    const frame = await scene.frame();
+    await frame.waitForFunction(
+      () => document.getElementById("i").style.outlineStyle === "auto",
+      null,
+      { timeout: 5_000 },
+    );
+    const field = await frame.evaluate(() =>
+      document.getElementById("i").getBoundingClientRect().toJSON(),
+    );
+    const [left, top, right, bottom] = holeBox(await scene.hole());
+    for (const [got, want, side] of [
+      [left, field.left, "left"],
+      [top, field.top, "top"],
+      [right, field.right, "right"],
+      [bottom, field.bottom, "bottom"],
+    ])
+      assert.ok(Math.abs(got - want) < 0.5, `hole ${side} ${got} vs ${want}`);
+    // Ended: the frame's field is its own again.
+    await scene.tap(100, 150);
+    await page.waitForFunction(
+      () => !document.querySelector('[data-page-key="b"] [data-text-proxy]'),
+    );
+    await frame.waitForFunction(
+      () => !document.getElementById("i").getAttribute("style"),
+      null,
+      { timeout: 5_000 },
+    );
+  } finally {
+    await scene.browser.close();
+  }
+});
+
+test("WebKit touch at 40%: a wrapper's :focus-within ring and label are drawn by the frame's own elements, and a live counter right under the field stays the frame's, outside the hole (#30096)", async () => {
+  const scale = 0.4;
+  const scene = await proxyScene(webkit, "WebKit", { html: RINGS, scale });
+  const { page } = scene;
+  try {
+    // The search field, in its group below the first field.
+    const at = await (async () => {
+      const probe = await webkit.launch();
+      try {
+        const p = await probe.newPage({
+          viewport: { width: 300, height: 300 },
+        });
+        await p.setContent(RINGS);
+        return await p.evaluate(() => {
+          const r = document.getElementById("q").getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        });
+      } finally {
+        await probe.close();
+      }
+    })();
+    await scene.tap(at.x, at.y);
+    await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    assert.equal(await twinFocus(page), "q");
+    const frame = await scene.frame();
+    await frame.waitForFunction(
+      () => {
+        const group = document.querySelector(".group");
+        const label = document.querySelector("label");
+        return (
+          /rgb/.test(group.style.boxShadow) &&
+          label.style.color === "rgb(37, 99, 235)" &&
+          label.style.fontWeight === "700"
+        );
+      },
+      null,
+      { timeout: 5_000 },
+    );
+    // What the frame says of its DOM (for its twin) from here on.
+    await page.evaluate(() => {
+      window.__snaps = [];
+      window.addEventListener("message", (event) => {
+        if (event.data?.type === "cp-plan-dom-snapshot")
+          window.__snaps.push(event.data.html);
+      });
+    });
+    await page.keyboard.type("Ada");
+    await frame.waitForFunction(
+      () => document.getElementById("n").textContent === "3 / 40",
+    );
+    // Its DOM, said while the proxy's look is on its elements, is the
+    // page's own: no focus look baked into the twin it draws.
+    const said = await page.waitForFunction(
+      () => window.__snaps.find((html) => html.includes("3 / 40")) ?? null,
+      null,
+      { timeout: 5_000 },
+    );
+    const html = await said.jsonValue();
+    assert.doesNotMatch(html, /class="group"[^>]*style=/);
+    assert.doesNotMatch(html, /<label[^>]*style=/);
+    const counter = await frame.evaluate(() =>
+      document.getElementById("n").getBoundingClientRect().toJSON(),
+    );
+    const [, , , bottom] = holeBox(await scene.hole());
+    assert.ok(
+      counter.top >= bottom,
+      `the counter (top ${counter.top}) is under the hole (bottom ${bottom})`,
+    );
+  } finally {
+    await scene.browser.close();
+  }
+});
+
+test("WebKit touch at 40%: Tab moves the proxy to the next text field and Shift+Tab back, each one's typing reaching its frame field; past the last, the frame takes the focus, never the page (#30096)", async () => {
+  const scale = 0.4;
+  const scene = await proxyScene(webkit, "WebKit", { html: RINGS, scale });
+  const { page } = scene;
+  try {
+    await scene.tap(100, 36);
+    await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    const frame = await scene.frame();
+    const value = (id) =>
+      frame.evaluate((which) => document.getElementById(which).value, id);
+    assert.equal(await twinFocus(page), "i");
+    await page.keyboard.type("A");
+    await frame.waitForFunction(
+      () => document.getElementById("i").value === "A",
+    );
+    await page.keyboard.press("Tab");
+    assert.equal(await twinFocus(page), "q", "the next text field");
+    assert.equal(await scene.proxyOn(), true);
+    await page.keyboard.type("B");
+    await frame.waitForFunction(
+      () => document.getElementById("q").value === "B",
+    );
+    assert.equal(await value("i"), "A");
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await twinFocus(page), "i", "back to the first");
+    // Tabbed into, its text is selected: typing replaces it.
+    await page.keyboard.type("C");
+    await frame.waitForFunction(
+      () => document.getElementById("i").value === "C",
+    );
+    // Option+Tab (Safari's every-control Tab) is the same: never into a
+    // hidden copy.
+    await page.keyboard.press("Alt+Tab");
+    assert.equal(await twinFocus(page), "q");
+    assert.equal(await scene.proxyOn(), true);
+    await page.keyboard.press("Tab");
+    assert.equal(await twinFocus(page), "z");
+    await page.keyboard.press("Tab");
+    await page.waitForFunction(
+      () => !document.querySelector('[data-page-key="b"] [data-text-proxy]'),
+    );
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.tagName),
+      "IFRAME",
+      "the frame has the focus, not the page",
+    );
+    assert.equal(await scene.hole(), "");
+  } finally {
+    await scene.browser.close();
+  }
+});
+
+test("WebKit touch at 40%: a style the page itself writes on the field while the proxy lasts is the page's when it ends, not put back to before (#30096)", async () => {
+  const scale = 0.4;
+  const scene = await proxyScene(webkit, "WebKit", { html: MARKED, scale });
+  const { page } = scene;
+  try {
+    await scene.tap(100, 36);
+    await page.waitForSelector('[data-page-key="b"][data-revealed="true"]', {
+      timeout: 10_000,
+    });
+    const frame = await scene.frame();
+    // The proxy's focus look is on the frame's field.
+    await frame.waitForFunction(
+      () => document.getElementById("i").style.outlineStyle === "auto",
+      null,
+      { timeout: 5_000 },
+    );
+    // What the frame says of its DOM (for its twin) from here on.
+    await page.evaluate(() => {
+      window.__snaps = [];
+      window.addEventListener("message", (event) => {
+        if (event.data?.type === "cp-plan-dom-snapshot")
+          window.__snaps.push(event.data.html);
+      });
+    });
+    await page.keyboard.type("Ada");
+    await frame.waitForFunction(
+      () => document.getElementById("i").style.outlineColor === "red",
+    );
+    // Said while the proxy lasts, its DOM keeps the page's own outline and
+    // drops only the proxy's look.
+    const said = await page.waitForFunction(
+      () =>
+        window.__snaps.find((html) =>
+          /id="i"[^>]*style="[^"]*red/.test(html),
+        ) ?? null,
+      null,
+      { timeout: 5_000 },
+    );
+    const field = /<input[^>]*id="i"[^>]*>/.exec(await said.jsonValue())[0];
+    assert.match(field, /solid/);
+    assert.doesNotMatch(field, /auto/);
+    await scene.tap(100, 100);
+    await page.waitForFunction(
+      () => !document.querySelector('[data-page-key="b"] [data-text-proxy]'),
+    );
+    const outline = await frame.evaluate(() => {
+      const style = document.getElementById("i").style;
+      return { style: style.outlineStyle, color: style.outlineColor };
+    });
+    assert.deepEqual(outline, { style: "solid", color: "red" });
+  } finally {
+    await scene.browser.close();
+  }
+});

@@ -570,6 +570,7 @@ function runTwinBridge(options = {}) {
   const window = {
     parent,
     addEventListener: (name, fn) => (listeners[name] ??= []).push(fn),
+    removeEventListener: () => {},
     dispatchEvent: () => {},
     scrollTo: (x, y) => scrolled.push([x, y]),
     scrollX: 0,
@@ -680,4 +681,34 @@ test("the bridge says its DOM only once the canvas asks, then restores state and
     ),
     { type: "cp-plan-replayed", step: 7, hit: true },
   );
+});
+
+test("the bridge's answers to a proxy carry back the id its begin or end had (#30096)", () => {
+  const bridge = runTwinBridge();
+  bridge.hear({
+    type: "cp-plan-proxy-begin",
+    path: [3, 1],
+    value: null,
+    selectionStart: 0,
+    selectionEnd: 0,
+    seq: 0,
+    id: 5,
+  });
+  const missing = bridge.posted.find((m) => m.type === "cp-plan-proxy-missing");
+  assert.ok(missing, "no field at that path");
+  assert.equal(missing.reason, "none");
+  assert.equal(missing.id, 5);
+  bridge.hear({
+    type: "cp-plan-proxy-end",
+    value: "Ada",
+    selectionStart: 3,
+    selectionEnd: 3,
+    seq: 2,
+    id: 6,
+    commit: true,
+  });
+  const ended = bridge.posted.find((m) => m.type === "cp-plan-proxy-sync");
+  assert.ok(ended, "an end with no proxy is still answered");
+  assert.equal(ended.ended, true);
+  assert.equal(ended.id, 6);
 });

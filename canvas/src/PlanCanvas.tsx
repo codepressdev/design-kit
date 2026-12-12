@@ -9,6 +9,7 @@ import {
   type CSSProperties,
   type Dispatch,
   type MutableRefObject,
+  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -97,6 +98,12 @@ import {
   twinElementAt,
 } from "./shadowTwin.ts";
 import { ShadowTwin } from "./ShadowTwinView.tsx";
+import {
+  planTextProxyWanted,
+  twinTextControl,
+  useTwinTextProxy,
+  type PlanGestureBus,
+} from "./twinTextProxy.ts";
 
 /** What a page's `render` draws its frame with: the canvas sizes it and
  *  listens to its bridge through `ref`. An `<iframe>` also takes `reveal`
@@ -885,7 +892,14 @@ export function PlanCanvas({
   // (set below): the pages that slid under a still pointer are its hovered
   // and halo pages for the settled pool, not the ones it was over before.
   const settlePointerRef = useRef<() => void>(() => {});
+  // #30096: each gesture that moves the canvas ends a page's proxy field.
+  const [gestureBus] = useState<PlanGestureBus>(() => new EventTarget());
+  const sayGesture = useCallback(
+    () => gestureBus.dispatchEvent(new Event("gesture")),
+    [gestureBus],
+  );
   const markGesture = useCallback(() => {
+    sayGesture();
     setGesturing(true);
     if (gestureTimer.current !== null)
       window.clearTimeout(gestureTimer.current);
@@ -894,7 +908,7 @@ export function PlanCanvas({
       settlePointerRef.current();
       setGesturing(false);
     }, PLAN_POOL_SETTLE_MS);
-  }, []);
+  }, [sayGesture]);
   const markGestureRef = useRef(markGesture);
   markGestureRef.current = markGesture;
   useEffect(
@@ -972,6 +986,10 @@ export function PlanCanvas({
         : groundRef.current.position;
     },
   });
+  // #30096: a pinch or a drag moving the canvas ends a proxy field.
+  useEffect(() => {
+    if (pinching || dragging) sayGesture();
+  }, [pinching, dragging, sayGesture]);
 
   // A wheel a page's bridge forwarded for the canvas.
   const panWheel = useCallback(
@@ -1278,11 +1296,17 @@ export function PlanCanvas({
   );
   // A new zoom moves the canvas as a scroll does.
   const lastScale = useRef(drawn.scale);
+  const fitRef = useRef(controller.view.fit);
+  fitRef.current = controller.view.fit;
   useEffect(() => {
     if (lastScale.current === drawn.scale) return;
     lastScale.current = drawn.scale;
     if (touch) markMoving();
-  }, [drawn.scale, touch, markMoving]);
+    // #30096: a zoom asked for (the zoom buttons, a key) ends a proxy field,
+    // as a pinch does. A fitted view rescaled by its own resize does not:
+    // an on-screen keyboard can resize the canvas as it opens.
+    if (!fitRef.current) sayGesture();
+  }, [drawn.scale, touch, markMoving, sayGesture]);
   const near =
     touch && laidOut && lowZoom
       ? gateFrames(
@@ -1638,6 +1662,10 @@ export function PlanCanvas({
     from: { x: number; y: number };
     at: { x: number; y: number };
   } | null>(null);
+  const carrying = pageDrag !== null;
+  useEffect(() => {
+    if (carrying) sayGesture();
+  }, [carrying, sayGesture]);
   const dragRef = useRef<{
     index: number;
     id: string;
@@ -1985,6 +2013,15 @@ export function PlanCanvas({
         const viewport = event.currentTarget;
         nativeScroll(viewport);
         if (!touch) return;
+        // A finger moving the canvas (not a scroll from script, nor iOS
+        // bringing a focused field into view) is a pan. Its pointer is
+        // cancelled once the pan starts; its touch (`data-touching`, from
+        // the pan-zoom's own touch count) is not.
+        if (
+          fingersRef.current.down.size > 0 ||
+          viewport.hasAttribute("data-touching")
+        )
+          sayGesture();
         markMoving();
         const at = { left: viewport.scrollLeft, top: viewport.scrollTop };
         if (liveScroll === null || windowAt.current(at) !== currentKey)
@@ -2097,6 +2134,7 @@ export function PlanCanvas({
             onFrameFocus={onFrameFocus}
             onPointerAt={notePointer}
             tapAllowed={tapAllowed}
+            gestures={gestureBus}
             frameClip={(() => {
               if (!touch || !twinBacked[index] || !boxes[index]) return null;
               const box = boxes[index]!;
@@ -2280,7 +2318,11 @@ function CanvasPage({
   onPointerAt,
   tapAllowed,
   frameClip = null,
+  gestures = null,
 }: {
+  /** #30096: the canvas's gestures (a pan, a pinch, a wheel, a carried
+   *  page), each of which ends the page's proxy field. */
+  gestures?: PlanGestureBus | null;
   page: PlanCanvasPage;
   /** #30016: the page takes part in the twin engine (it was given `html`,
    *  a string or null): its frame says its DOM, and is drawn over its twin. */
@@ -2504,6 +2546,33 @@ function CanvasPage({
   if (htmlRef.current !== page.html) frameSizedAt.current = null;
   const twinStandsInRef = useRef(false);
   htmlRef.current = page.html;
+  // #30096: in WebKit, a first tap on a text field in its twin focuses the
+  // twin's own field (the proxy) inside the tap, and the person types there
+  // over the frame's field until it ends.
+  const [textProxyWanted] = useState(planTextProxyWanted);
+  const proxy = useTwinTextProxy({
+    enabled: engine && twinShown && textProxyWanted && !baking,
+    frameRef,
+    showing: showing && mounted,
+    mounted,
+    gestures,
+    loadMs: stillLoadingMs,
+    onFocus: () => onFrameFocusRef.current?.(pressIdRef.current, true),
+    // A Tab moved it to another field: said to the frame as after a tap.
+    onRestart: () => readyProxy(),
+  });
+  const proxyRef = useRef(proxy);
+  proxyRef.current = proxy;
+  // The proxy's field is said to the frame once its bridge is heard and the
+  // tap that promoted it was made there.
+  const readyProxy = useCallback(() => {
+    if (!bridgeSent.current || !frameRef.current?.contentWindow) return;
+    const tap = pendingTapRef.current;
+    proxyRef.current.bridgeReady({
+      pendingTap: tap,
+      replayed: tap === null || sentTap.current === tap.step,
+    });
+  }, []);
   const sendTap = useCallback(() => {
     const target = frameRef.current?.contentWindow;
     const tap = pendingTapRef.current;
@@ -2514,7 +2583,10 @@ function CanvasPage({
       onTapDoneRef.current?.(tap.step);
       return;
     }
-    target.postMessage(planReplayTap(tap.x, tap.y, tap.step), "*");
+    target.postMessage(
+      planReplayTap(tap.x, tap.y, tap.step, !proxyRef.current.isActive()),
+      "*",
+    );
     setAwaitTap(tap.step);
   }, []);
   // Once its bridge is heard (its first size, or its load), the frame is
@@ -2540,7 +2612,8 @@ function CanvasPage({
       setAwaitRestore(true);
     }
     sendTap();
-  }, [sendTap]);
+    readyProxy();
+  }, [sendTap, readyProxy]);
   // A clipped frame moved to the part of the page tapped scrolls there; a
   // frame no longer clipped (zoomed past the clip, or a larger budget) has
   // its page scrolled back, at once, to where it was before it went live.
@@ -2564,7 +2637,8 @@ function CanvasPage({
   }, [clipTop]);
   useEffect(() => {
     sendTap();
-  }, [pendingTap, sendTap]);
+    readyProxy();
+  }, [pendingTap, sendTap, readyProxy]);
   useEffect(() => {
     if (!awaitRestore && awaitTap === null) return;
     const timer = setTimeout(() => {
@@ -2649,11 +2723,24 @@ function CanvasPage({
       // #22712), not the canvas's.
       if (!message || message.type === "key" || message.type === "dblclick")
         return;
+      if (
+        message.type === "proxy-ready" ||
+        message.type === "proxy-sync" ||
+        message.type === "proxy-missing"
+      ) {
+        proxyRef.current.onMessage(message);
+        return;
+      }
+      if (message.type === "proxy-used") {
+        proxyRef.current.frameUsed();
+        return;
+      }
       if (message.type === "focus-page") {
         onFocusPage(message.page);
         return;
       }
       if (message.type === "press") {
+        proxyRef.current.frameUsed();
         onPressRef.current?.(pressId);
         // Used, in a frame the person sees: the frame is the page now, at
         // its own size. (A replayed tap's press comes before its frame is
@@ -2705,7 +2792,10 @@ function CanvasPage({
         return;
       }
       if (message.type === "focus") {
-        if (message.focused) onFrameFocusRef.current?.(pressId, true);
+        if (message.focused) {
+          proxyRef.current.frameUsed();
+          onFrameFocusRef.current?.(pressId, true);
+        }
         return;
       }
       if (message.type === "replayed") {
@@ -2892,9 +2982,11 @@ function CanvasPage({
         frame && twinStandsInRef.current && current.kind === "sized"
           ? current.height
           : null;
-      // A frame that goes holds no focus.
-      if (frameRef.current)
+      // A frame that goes holds no focus, and ends its proxy.
+      if (frameRef.current) {
         onFrameFocusRef.current?.(pressIdRef.current, false);
+        proxyRef.current.frameGone();
+      }
     }
     frameRef.current = frame;
     setFramed(frame !== null);
@@ -2970,6 +3062,11 @@ function CanvasPage({
   const twinHandlers = {
     onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
       twinPointerAt.current = Date.now();
+      // On the proxy field itself: its own caret moves.
+      if (proxyRef.current.owns(event.nativeEvent)) {
+        twinTap.current = null;
+        return;
+      }
       if (twinTap.current && !event.isPrimary) {
         twinTap.current.spoiled = true;
         return;
@@ -3016,6 +3113,11 @@ function CanvasPage({
         box.width > 0 && host.offsetWidth > 0
           ? box.width / host.offsetWidth
           : scale || 1;
+      // #30096: a text field takes the focus here, inside the tap, so the
+      // keyboard opens; the page is promoted as for any tap.
+      const control = proxyRef.current.isActive() ? null : twinTextControl(hit);
+      if (control)
+        proxyRef.current.start(control, event.clientX, pendingTapRef.current);
       setReachedFor(true);
       onTwinTapRef.current?.(pressId, {
         x: (event.clientX - box.left) / ratio,
@@ -3057,16 +3159,20 @@ function CanvasPage({
         role: "button",
         "aria-label": page.title,
         "aria-hidden": undefined,
-        onFocus: () => {
+        onFocus: (event: ReactFocusEvent<HTMLDivElement>) => {
+          if (proxyRef.current.owns(event.nativeEvent)) return;
           if (Date.now() - twinPointerAt.current > 1_000) reachTwin();
         },
         onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => {
+          // Typed in the proxy field: its own.
+          if (proxyRef.current.owns(event.nativeEvent)) return;
           if (event.key !== "Enter" && event.key !== " ") return;
           event.preventDefault();
           reachTwin();
         },
         // A screen reader's activation is a click with no pointer.
         onClick: (event: ReactMouseEvent<HTMLDivElement>) => {
+          if (proxyRef.current.owns(event.nativeEvent)) return;
           if (event.detail === 0) reachTwin();
         },
       }
@@ -3075,7 +3181,9 @@ function CanvasPage({
   useLayoutEffect(() => {
     const host = twinHostRef.current;
     if (!showing || !mounted || !host) return;
-    if (document.activeElement === host) frameRef.current?.focus();
+    // The proxy field keeps its focus (#30096).
+    if (document.activeElement === host && !proxyRef.current.isActive())
+      frameRef.current?.focus();
   }, [showing, mounted]);
 
   const frame = (
@@ -3166,13 +3274,17 @@ function CanvasPage({
           width={width}
           height={height}
           referenceHeight={viewport?.height ?? twinReference}
-          // Hidden only where its shown frame covers all of it.
-          covered={showing && mounted && !frameClip}
+          // Hidden only where its shown frame covers all of it: not while
+          // its proxy field shows through the frame's hole (#30096).
+          covered={showing && mounted && !frameClip && !proxy.active}
+          hold={proxy.active}
           scroll={twin.scroll}
           onSize={onTwinSize}
           ref={twinHostRef}
           {...twinHandlers}
           {...twinAccess}
+          // Its proxy field has the focus, and is read out.
+          {...(proxy.active ? { "aria-hidden": undefined } : {})}
         />
       ) : null}
       {mounted && layered ? (
@@ -3195,6 +3307,9 @@ function CanvasPage({
                 width,
                 height: frameHeight,
                 pointerEvents: showing ? "auto" : "none",
+                // #30096: the hole its proxy field shows through.
+                clipPath: proxy.hole,
+                WebkitClipPath: proxy.hole,
               }}
             >
               {lifted ? (
@@ -3218,7 +3333,17 @@ function CanvasPage({
           // Above its twin (which is positioned), so the frame is drawn
           // over it; always there for a page in the engine, so its frame
           // never changes parent (which reloads it).
-          <div className="cpc-twin-frame">{frame}</div>
+          <div
+            className="cpc-twin-frame"
+            // #30096: the hole its proxy field shows through.
+            style={
+              proxy.hole
+                ? { clipPath: proxy.hole, WebkitClipPath: proxy.hole }
+                : undefined
+            }
+          >
+            {frame}
+          </div>
         ) : (
           frame
         )
