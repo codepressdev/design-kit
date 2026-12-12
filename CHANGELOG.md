@@ -1,5 +1,16 @@
 # @codepress/design-kit
 
+## 0.26.5
+
+### Patch Changes
+
+- 802e944: `design-kit canvas` now draws a folder of many pages without running them all at once. Each page it has read is drawn as a Static Twin unless it is one of the few live designs (at most six with a mouse, one or two on a touch screen), so a folder of 50 `.html`, `.jsx`, `.mmd` and `.md` pages keeps a handful of frames running while every page in view stays drawn. JSX and Mermaid pages are rendered once in the background and drawn from what they show.
+  - The viewer reads at most six page documents at a time: the page a `?node=` link opened, the page shown from the Pages menu and the page in view first, then the pages around them. A page you jump to is read next. A file saved on disk is read before every other page, and its twin is drawn anew as soon as its new version arrives.
+  - Link pages, and pages still loading or that failed to load, are drawn as before.
+  - New exports: `createPlanFetchQueue`, `planFetchRanks` and `PLAN_FETCH_CONCURRENCY`, the bounded, view-first queue the viewer reads its pages with.
+
+- c032425: `PlanCanvas`: in Safari and every iOS browser (WebKit), the first tap on a text field in a design drawn as a Static Twin now focuses that field and takes typing, with no second tap. The twin's own copy of the field takes the focus inside the tap, so the on-screen keyboard can open. Once the live frame is shown, that copy sits over the frame's field, seen through a hole cut in the frame, and forwards each value, caret and committed composition over the bridge. The frame's field takes them as typing and dispatches `input`, and `change` when the proxy ends. Blur, Enter, a pan or pinch, eviction, the field going away or the frame failing to load all end the proxy and close the hole with no visible change. The new bridge messages are additive (`cp-plan-proxy-begin`, `-input`, `-end`, and back `-ready`, `-sync`, `-missing`, `-used`): a page with an older bridge never answers, and the canvas falls back to the second tap. Chromium keeps its direct focus.
+
 ## 0.26.4
 
 ### Patch Changes
