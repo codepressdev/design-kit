@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.9
+
+### Patch Changes
+
+- 3ab98cb: Plan canvas: a Static Twin starts from a new frame's defaults instead of the page around it: a light scheme (or the one its `color-scheme` meta names), the scheme's text colour and the browser's own font. A design that sets no colour of its own no longer draws its twin with the canvas's dark scheme, grey text or font, beside a live frame drawn black on white.
+
 ## 0.26.8
 
 ### Patch Changes
