@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.6
+
+### Patch Changes
+
+- 6b26679: A pinch, or the rest of a wheel or trackpad pan, that crosses a live design on the plan canvas moves the canvas again instead of going into the design. Since Static Twins, a live frame shown over its twin set its own pointer style, which overrode the canvas's rule that keeps frames from taking a gesture already under way.
+
 ## 0.26.5
 
 ### Patch Changes
