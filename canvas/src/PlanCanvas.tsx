@@ -32,6 +32,7 @@ import {
   EMPTY_CANVAS_METRICS,
   INITIAL_CANVAS_VIEW,
   fitView,
+  measureFlipsBack,
   focusView,
   PLAN_TOUCH_LIVE_BUDGET,
   layoutPages,
@@ -848,6 +849,9 @@ export function PlanCanvas({
   // canvas's height) until it shows and can say its size.
   const [viewHidden, setViewHidden] = useState(false);
   const measureRef = useRef<() => void>(() => {});
+  // #30320: this frame's measures so far, and the frame that forgets them.
+  const seenRef = useRef<CanvasMetrics[]>([]);
+  const seenFrame = useRef<number | null>(null);
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     const content = contentRef.current;
@@ -860,22 +864,46 @@ export function PlanCanvas({
         return;
       }
       setViewHidden(false);
-      setMetrics({
+      const next = {
         viewWidth: viewport.clientWidth,
         viewHeight: viewport.clientHeight,
         contentWidth: content.offsetWidth,
         contentHeight: content.offsetHeight,
         insetBottom: insetRef.current?.offsetHeight ?? 0,
-      });
+      };
+      // #30320: a size that only flips back to the one before the last, in
+      // the same frame, is the canvas measuring its own layout (a scrollbar
+      // coming and going, say), not a resize: it keeps the last, so it
+      // settles there rather than looping until React gives up. The next
+      // frame forgets them, so a resize then is taken. With no frames to
+      // forget them by, nothing is kept.
+      if (typeof requestAnimationFrame !== "undefined") {
+        const seen = seenRef.current;
+        if (measureFlipsBack(seen, next)) return;
+        seenRef.current = [...seen.slice(-1), next];
+        seenFrame.current ??= requestAnimationFrame(() => {
+          seenFrame.current = null;
+          seenRef.current = [];
+        });
+      }
+      setMetrics(next);
     };
     measureRef.current = measure;
     measure();
-    if (typeof ResizeObserver === "undefined") return;
+    const forget = () => {
+      if (seenFrame.current !== null) cancelAnimationFrame(seenFrame.current);
+      seenFrame.current = null;
+      seenRef.current = [];
+    };
+    if (typeof ResizeObserver === "undefined") return forget;
     const observer = new ResizeObserver(measure);
     observer.observe(viewport);
     observer.observe(content);
     if (insetRef.current) observer.observe(insetRef.current);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      forget();
+    };
   }, [setMetrics]);
 
   // Wheel, pinch, drag, Space + drag and double-click, over the canvas

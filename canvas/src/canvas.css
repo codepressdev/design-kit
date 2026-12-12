@@ -46,6 +46,21 @@
 .cpc-canvas--touch {
   overflow: auto;
   overscroll-behavior: contain;
+  /* #30320: no scrollbar, so the canvas's width never follows its pages'
+     height. Where a scrollbar takes room (a host's `::-webkit-scrollbar`
+     width, classic scrollbars), pages that filled the height exactly
+     overflowed by a pixel, the scrollbar narrowed the canvas, Fit and the
+     pages' fill height shrank, the overflow and the scrollbar went, and that
+     repeated until React gave up. A finger pans it, and phones draw overlay
+     scrollbars anyway. `scrollbar-gutter` would not do: WebKit ignores it
+     for a styled scrollbar. */
+  scrollbar-width: none;
+}
+
+.cpc-canvas--touch::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .cpc-canvas--mouse {

@@ -67,6 +67,37 @@ export const EMPTY_CANVAS_METRICS: CanvasMetrics = {
   insetBottom: 0,
 };
 
+function sameMetrics(a: CanvasMetrics, b: CanvasMetrics): boolean {
+  return (
+    a.viewWidth === b.viewWidth &&
+    a.viewHeight === b.viewHeight &&
+    a.contentWidth === b.contentWidth &&
+    a.contentHeight === b.contentHeight &&
+    a.insetBottom === b.insetBottom
+  );
+}
+
+/**
+ * #30320: whether `next`, measured just after `seen` (this frame's earlier
+ * measures, oldest first), only flips back to the one before the last: A,
+ * B, then A again. Laid out at A the canvas measures B, laid out at B it
+ * measures A, and so on until React gives up; the canvas keeps B instead.
+ * A measure equal to the last is no flip (setting it changes nothing).
+ */
+export function measureFlipsBack(
+  seen: readonly CanvasMetrics[],
+  next: CanvasMetrics,
+): boolean {
+  const last = seen[seen.length - 1];
+  const before = seen[seen.length - 2];
+  return (
+    last !== undefined &&
+    before !== undefined &&
+    !sameMetrics(last, next) &&
+    sameMetrics(before, next)
+  );
+}
+
 /** What makes this canvas the plan's: its range, the pages' room (their
  *  labels above, the floating composer below), and a Fit about the width. */
 const PLAN_RULES: panZoom.PanZoomRules<CanvasMetrics> = {
