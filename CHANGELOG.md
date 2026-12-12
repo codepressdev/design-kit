@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.11
+
+### Patch Changes
+
+- 398c2ae: Plan canvas: a live page frame draws what its Static Twin does. A design that may be dark (a `color-scheme` meta or a root `color-scheme` rule taking `dark`, including `light dark`, `html.dark` or one in a media query) and paints no background no longer turns white text on white paper when it goes live on a dark canvas: its frame is drawn on the page box's own colour (`--cpc-background`), the one its twin shows through, so the browser draws the page's own backdrop exactly where the twin does and its light words keep the twin's weight (a transparent frame drew them heavier). Light, plain and URL-only frames keep their white paper, and a twin is drawn on its frame's paper, so a plain design reads black on white as a twin too on a host whose dark theme sets no `color-scheme`. The new `planPagePaper(html)` export in `@codepress/design-kit/canvas` returns the style a host gives the frame.
+
 ## 0.26.10
 
 ### Patch Changes
