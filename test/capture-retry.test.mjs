@@ -5,6 +5,9 @@
  * browser and no real time.
  */
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import {
@@ -628,5 +631,41 @@ test("a retry capture that throws keeps its story's first-pass rows and the othe
       "retry: a could not be captured again (newContext failed); its first-pass rows stay",
     ),
     lines.join("\n"),
+  );
+});
+
+test("the watchdog can identify a pending story on either pass", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "story-progress-"));
+  const file = join(dir, "progress");
+  const previous = process.env.DESIGN_KIT_PROGRESS_FILE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DESIGN_KIT_PROGRESS_FILE;
+    else process.env.DESIGN_KIT_PROGRESS_FILE = previous;
+    rmSync(dir, { recursive: true });
+  });
+  process.env.DESIGN_KIT_PROGRESS_FILE = file;
+  const events = () =>
+    readFileSync(file, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => {
+        const [event, id, pass, width, at] = JSON.parse(line);
+        assert.ok(at > 0 && at <= Number(process.hrtime.bigint()) / 1e9);
+        return [event, id, pass, width];
+      });
+  const seen = [];
+  await run([story("card--dark")], {
+    capture: async (_, __, pass) => {
+      seen.push(events().at(-1));
+      return pass === "first" ? timedOut() : rendered();
+    },
+  });
+  assert.deepEqual(seen, [
+    ["start", "card--dark", "first", 1280],
+    ["start", "card--dark", "retry", 1280],
+  ]);
+  assert.deepEqual(
+    events(),
+    seen.flatMap((event) => [event, ["end", ...event.slice(1)]]),
   );
 });

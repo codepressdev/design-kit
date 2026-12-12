@@ -18,6 +18,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  appendFileSync,
   copyFileSync,
   createReadStream,
   existsSync,
@@ -1074,6 +1075,22 @@ export async function captureAll({
   // Resolves after `ms`, or rejects once `signal` aborts.
   wait = (ms, signal) => delay(ms, undefined, { signal, ref: false }),
 }) {
+  // The CI watchdog runs outside this process so it can diagnose even a
+  // blocked event loop. Only finished captures count as forward progress.
+  const progressFile = process.env.DESIGN_KIT_PROGRESS_FILE;
+  const report = (event, story, pass, viewport) => {
+    if (progressFile)
+      appendFileSync(
+        progressFile,
+        JSON.stringify([
+          event,
+          story.id,
+          pass,
+          viewport.width,
+          Number(process.hrtime.bigint()) / 1e9,
+        ]) + "\n",
+      );
+  };
   const attempts = []; // every capture's timing, kept or not
   // What the timings report needs from a capture, without its result.
   const attempt = (result) => {
@@ -1097,7 +1114,13 @@ export async function captureAll({
     pass = "first",
   ) => {
     const fresh = async (viewport) => {
-      const result = await capture(story, viewport, pass);
+      report("start", story, pass, viewport);
+      let result;
+      try {
+        result = await capture(story, viewport, pass);
+      } finally {
+        report("end", story, pass, viewport);
+      }
       const record = attempt(result);
       // Kept as it arrives, so a run holds each shared sheet once.
       if (result.result) result.result = keep(result.result);
