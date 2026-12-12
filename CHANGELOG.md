@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.10
+
+### Patch Changes
+
+- b3310b5: Plan canvas: a Static Twin draws the backdrop its live frame does. A design that paints no background of its own, in a scheme other than the canvas's (a plain design on a dark canvas, or a dark one on a light canvas), now shows its scheme's own canvas colour behind it, as the frame does, instead of the page box's; the twin follows when the page's theme changes. A `color-scheme` meta that CSS would refuse (commas, `normal` with other words, a misplaced `only`) is read as no scheme, as the browser reads it.
+
 ## 0.26.9
 
 ### Patch Changes
