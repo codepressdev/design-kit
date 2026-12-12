@@ -1,5 +1,15 @@
 # @codepress/design-kit
 
+## 0.26.12
+
+### Patch Changes
+
+- ffb23b4: On a touch screen, the canvas's frame layer marks the hidden frame it uses to draw a design's scripts into its Static Twin (`data-baking`), so it can be counted apart from the live designs.
+- ffb23b4: Plan canvas: on a touch screen, a live design no longer keeps a stale strip of iOS's focus ring under a field after the keyboard's next, previous and Done. The bridge nudges the page to redraw when the focus leaves a field, and leaves the page's own styles as they were.
+- ffb23b4: Canvas page labels fit at low zoom. In a narrow label (a phone page at 25%, say), the Linked chip a `?node=` link puts on its page is its link icon, never a cut-off word; screen readers still hear "Linked", and its tooltip says what it marks. A label now sits clear of its page's ring, and where rows are close together at low zoom it keeps to the room above its page, its actions held to its line's height, so the selected page's ring never covers the label of the page below it.
+- ffb23b4: Plan canvas: a Static Twin away from the screen is no longer drawn (`content-visibility: auto`), so a canvas of chart-heavy designs holds far less memory on a phone. Twins on and near the screen draw exactly as before, and a twin tapped the moment it comes into view still takes the tap on its field. A DOM the page says while the bridge's focus-ring repaint is on never carries its temporary `will-change` into the twin. A twin reads an SVG's self-closing slash as the HTML parser does, also after a valueless attribute and not when a space follows it.
+- ffb23b4: On a touch screen the plan canvas keeps one design live at a time, not two (the last one tapped, or else the one in view); every other page is drawn as its Static Twin. A page being edited stays live beside it, so a tap on another page still makes that page live. On an iPhone-sized Simulator this keeps a ten-page plan at 25% under 600 MB.
+
 ## 0.26.11
 
 ### Patch Changes
