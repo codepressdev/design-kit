@@ -1,5 +1,18 @@
 # @codepress/design-kit
 
+## 0.26.4
+
+### Patch Changes
+
+- 24b3562: `PlanCanvas` can draw designs as Static Twins: give a page its `html` and, unless it is one of the few live designs, it is drawn as a script-free copy in a shadow root instead of a live iframe. A canvas of many designs then keeps only a handful of frames running (at most six with a mouse, one or two on a touch screen) while every design in view stays fully drawn, never "Tap to load".
+  - The live designs are the ones you are reaching for: pinned (`pinnedLive`), under or near the pointer, focused or recently clicked, else nearest the centre. Nothing changes while you pan, scroll or pinch. A design you used in the last ten seconds is only let go for one you reach for since.
+  - Tapping a twin makes it live and replays the tap in its frame, so the first tap works. A `#cp-page:` link in a twin shows its page at once. A frame that is let go keeps what it showed (inputs, opened panels, scroll) as its twin and gets that state back when it is live again.
+  - A twin looks the same as its live frame. `@media` queries and `vw`/`vh` units follow the design's own viewport, `:root`, `html` and `body` rules apply, `position: fixed` stays inside the card, and animation is off. Identical CSS shares one constructed stylesheet.
+  - Twins are inert. Scripts, frames, embeds, event handlers and `javascript:` URLs are removed. A design with a script it would run (inline or `src`) is rendered once, in one hidden frame at a time, nearest the view first, and its twin is drawn from what it shows once loaded, so rows or content its scripts add are there before it is ever live. Until then its twin is drawn from its HTML.
+  - New exports: `ShadowTwin` (from `canvas/react`), the twin compiler (`compileTwin`, `isScriptRenderedHtml` and others), the live-pool helpers (`selectLivePool`, `twinWindow`, `PLAN_DESKTOP_LIVE_POOL`) and the bridge messages `planCapture`, `planRestore` and `planReplayTap`. `isScriptRenderedHtml` also says `runsScripts`, and a `PlanDomSnapshot` says whether it was `settled` (taken once the page had loaded and gone quiet). `PlanCanvas` takes `desktopLivePool`.
+
+  Pages that omit `html` behave exactly as before. A page given `html: null` behaves as before too until its live frame has sent its DOM. From then on it is drawn as a twin of that DOM whenever it is not live.
+
 ## 0.26.3
 
 ### Patch Changes
