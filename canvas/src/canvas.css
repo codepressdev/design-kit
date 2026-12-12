@@ -141,6 +141,20 @@
   border-radius: 3px;
 }
 
+/* #30155: a page reached by the keyboard (its box, or the twin standing in
+   for it): a ring outside the box at 2 screen px whatever the zoom
+   (`--cpc-focus-width` and `--cpc-focus-offset` follow the scale), as the
+   linked ring is. A mouse or touch press shows none. */
+.cpc-page:focus-visible,
+.cpc-page:has(.cpc-twin:focus-visible) {
+  outline: var(--cpc-focus-width, 2px) solid var(--cpc-primary);
+  outline-offset: var(--cpc-focus-offset, 3px);
+}
+
+.cpc-twin:focus-visible {
+  outline: none;
+}
+
 /* A page's label, drawn above its box at the screen's size. */
 .cpc-label {
   container: label / inline-size;

@@ -232,6 +232,52 @@ test("figure --page leaves no iframe, CSP meta, script or new external URL", () 
   assert.deepEqual([...externalUrls(html)], ["http://www.w3.org/2000/svg"]);
 });
 
+test("figure --page leaves no live aria-modal, and its dialog draws as it did", () => {
+  // #30155: a modal dialog in a picture has no accessible content, and
+  // WebKit then searches for a modal again for every object it reads.
+  const source = `<!doctype html>
+<html><head><style>
+[aria-modal="true"]{border:3px solid red}
+.panel[ aria-modal ]{padding:4px}
+</style></head><body>
+<p title="aria-modal is named here">Text about aria-modal stays.</p>
+<div class="panel" role="dialog" ARIA-MODAL="true" aria-labelledby="t" tabindex="-1">
+<h2 id="t">Settings</h2>
+</div>
+<div role="alertdialog" aria-modal='true'>Sure?</div>
+</body></html>`;
+  const page = join(dir, "modal.html");
+  writeFileSync(page, source);
+  const out = join(dir, "modal-figure.html");
+  const result = figure(["--page", page, "--out", out]);
+  assert.equal(result.code, 0, result.err);
+  const html = readFileSync(out, "utf8");
+  const tags = elements(html);
+  assert.ok(
+    tags.every((node) => !Object.hasOwn(node.attrs, "aria-modal")),
+    "no element keeps aria-modal",
+  );
+  const dialogs = tags.filter((node) =>
+    ["dialog", "alertdialog"].includes(node.attrs.role),
+  );
+  assert.deepEqual(
+    dialogs.map((node) => node.attrs["data-kit-aria-modal"]),
+    ["true", "true"],
+  );
+  assert.equal(dialogs[0].attrs.class, "panel");
+  assert.equal(dialogs[0].attrs["aria-labelledby"], "t");
+  // Its style sheet selects the renamed attribute, so it draws the same.
+  assert.match(
+    html,
+    /\[data-kit-aria-modal="true"\]\s*\{\s*border:3px solid red/,
+  );
+  assert.match(html, /\.panel\[ data-kit-aria-modal \]/);
+  assert.doesNotMatch(html, /\[\s*aria-modal/i);
+  // Text and other attributes that name it are the page's own words.
+  assert.match(html, /title="aria-modal is named here"/);
+  assert.match(html, /Text about aria-modal stays\./);
+});
+
 test("figure --page on a composed page has no <script> and does not warn", () => {
   const page = join(dir, "plain.html");
   writeFileSync(page, composedPage());

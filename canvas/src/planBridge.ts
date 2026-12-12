@@ -1166,6 +1166,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     });
     window.addEventListener("message", onMessage);
     window.addEventListener("click", onClick, true);
+    window.addEventListener("DOMContentLoaded", stillFigures);
     if (nested) return;
     window.addEventListener("keydown", onKey);
     window.addEventListener("dblclick", onDoubleClick);
@@ -1184,7 +1185,36 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
         window.addEventListener(name, onTouch, { passive: false });
       });
   }
+  // #30155: a kit figure (\`figure --page\`) is a picture (role "img", its
+  // box inert), so a modal dialog drawn in it has no accessible content.
+  // WebKit then never settles on a current modal: with an accessibility
+  // client attached it searches for one again for every object it reads,
+  // which froze the app for seconds with a few such pages on the canvas,
+  // exposed or not. Its aria-modal is renamed, as the kit now writes it.
+  function stillFigures() {
+    var figures = document.querySelectorAll("[data-kit-figure-page]");
+    for (var i = 0; i < figures.length; i++) {
+      var root = figures[i].shadowRoot;
+      if (!root) continue;
+      var modals = root.querySelectorAll("[aria-modal]");
+      if (!modals.length) continue;
+      for (var j = 0; j < modals.length; j++) {
+        modals[j].setAttribute("data-kit-aria-modal",
+          modals[j].getAttribute("aria-modal"));
+        modals[j].removeAttribute("aria-modal");
+      }
+      // Its style sheet selects the new name, so it draws the same.
+      var sheets = root.querySelectorAll("style");
+      for (var k = 0; k < sheets.length; k++) {
+        var text = sheets[k].textContent;
+        var renamed = text.replace(/\\[(\\s*)aria-modal(?=[\\s\\]=~|^$*])/gi,
+          "[$1data-kit-aria-modal");
+        if (renamed !== text) sheets[k].textContent = renamed;
+      }
+    }
+  }
   function check() {
+    stillFigures();
     alive = false;
     try { window.dispatchEvent(new Event("cp-plan-bridge-probe")); }
     catch (error) { alive = true; }
@@ -1197,6 +1227,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   }
   window.__cpPlanBridge = { check: check };
   arm();
+  stillFigures();
   schedule();
   watch();
   if (!nested && document.fonts && document.fonts.ready)

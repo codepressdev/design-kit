@@ -3177,6 +3177,10 @@ function CanvasPage({
         },
       }
     : { tabIndex: -1 };
+  const boxAccess =
+    mounted && !twinStandsIn
+      ? { role: "group", "aria-label": page.title, tabIndex: 0 }
+      : {};
   // Before the browser can drop the focus from the twin it has just hidden.
   useLayoutEffect(() => {
     const host = twinHostRef.current;
@@ -3222,6 +3226,11 @@ function CanvasPage({
           : undefined
       }
       data-lifted={lifted ? true : undefined}
+      // #30155: while its frame is live, the page is one stop for the
+      // keyboard and a screen reader, named by its title; the next Tab
+      // enters its frame. While its twin stands in, the twin is that stop
+      // (`twinAccess`).
+      {...boxAccess}
       // Clicks on a page are the page's; this keeps them off the canvas's drag.
       onPointerDown={(event) => event.stopPropagation()}
       onDoubleClick={(event) => event.stopPropagation()}
@@ -3235,12 +3244,17 @@ function CanvasPage({
       // `cpc-bg-background`: the box is drawn in the canvas's background
       // colour (`--cpc-background`), under its frame until that draws.
       className={cx("cpc-page cpc-bg-background", lifted && "cpc-lifted")}
-      style={{
-        left: lifted?.x ?? position.x,
-        top: lifted?.y ?? position.y,
-        width,
-        height,
-      }}
+      style={
+        {
+          left: lifted?.x ?? position.x,
+          top: lifted?.y ?? position.y,
+          width,
+          height,
+          // #30155: its keyboard focus ring, at 2 screen px whatever the zoom.
+          "--cpc-focus-width": `${2 / scale}px`,
+          "--cpc-focus-offset": `${3 / scale}px`,
+        } as CSSProperties
+      }
     >
       {linked ? (
         // #25494: around the frame, at 2 screen px whatever the zoom, outside

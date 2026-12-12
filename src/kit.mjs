@@ -2961,6 +2961,41 @@ function inlineStylesToPixels(html, box) {
   );
 }
 
+/** What a figure's page calls `aria-modal` (#30155), on its elements and in
+ *  its style sheet's attribute selectors, so it draws the same. */
+const FIGURE_MODAL_ATTRIBUTE = "data-kit-aria-modal";
+
+/**
+ * #30155: a figure's page with no live modal dialog. A figure is a picture
+ * (`role="img"`, its box `inert`), so a dialog in it has no accessible
+ * content, and WebKit then never settles on a current modal: with an
+ * accessibility client attached it searches the modal again for every
+ * object it reads, which freezes a canvas of a few such pages for seconds.
+ * Each `aria-modal` is renamed `FIGURE_MODAL_ATTRIBUTE`, its value kept.
+ */
+function withoutLiveModals(html) {
+  let out = "";
+  let at = 0;
+  for (const token of tokenize(html)) {
+    if (token.type !== "open" || !Object.hasOwn(token.attrs, "aria-modal"))
+      continue;
+    const tag = html.slice(token.start, token.end);
+    const nameEnd = /^<[^\s/>]+/.exec(tag)?.[0].length ?? 1;
+    const attributes = tag
+      .slice(nameEnd)
+      .replace(
+        /([^\s"'>/=]+)((?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)/g,
+        (whole, name, value) =>
+          name.toLowerCase() === "aria-modal"
+            ? `${FIGURE_MODAL_ATTRIBUTE}${value}`
+            : whole,
+      );
+    out += html.slice(at, token.start) + tag.slice(0, nameEnd) + attributes;
+    at = token.end;
+  }
+  return out + html.slice(at);
+}
+
 /**
  * A self-contained `<figure>` that renders `page` (a composed page or any
  * self-contained HTML page) at `width` × `height` design pixels, scaled to
@@ -3020,7 +3055,7 @@ export function pageFigureHtml(
   body = sanitizeMarkup(
     withoutElements(body, new Set(["style", "head", ...PAGE_DROPPED])),
   );
-  body = inlineStylesToPixels(body, box);
+  body = withoutLiveModals(inlineStylesToPixels(body, box));
 
   const htmlOpen = `<cp-page-html${pageAttributes(htmlTag?.attrs, "cp-page-root", box)}>`;
   const bodyOpen = `<cp-page-body${pageAttributes(bodyTag?.attrs, "", box)}>`;
@@ -3045,6 +3080,9 @@ export function pageFigureHtml(
     ).join("\n"),
     box.width,
     box.height,
+  ).replace(
+    /\[(\s*)aria-modal(?=[\s\]=~|^$*])/gi,
+    `[$1${FIGURE_MODAL_ATTRIBUTE}`,
   );
   const declarations = (list) =>
     list.map((p) => `${p.name}:${p.value}`).join(";");
