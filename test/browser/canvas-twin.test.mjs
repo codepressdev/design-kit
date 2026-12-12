@@ -116,9 +116,13 @@ body { margin: 0; background: rgb(17, 17, 17); color: var(--brand); font: 16px s
 const sharedPage = (label) =>
   `<!doctype html><html class="dark"><head><style>${SHARED_CSS}</style></head><body><div class="hero">${label}</div><div class="sidebar">side</div></body></html>`;
 
-/** A canvas mounted with `config`, at 100% with its corner at the canvas's. */
-async function mount(page, config) {
+/**
+ * A canvas mounted with `config`, at 100% with its corner at the canvas's;
+ * `before`, if given, runs on the page first (its theme, say).
+ */
+async function mount(page, config, before) {
   await page.goto(pageUrl);
+  await before?.();
   await page.evaluate((c) => window.__mount(c), config);
   await page.waitForSelector('[data-testid="plan-canvas"]');
   await page.evaluate(() =>
@@ -354,9 +358,13 @@ const STYLE_OF = (element, names) => {
   return out;
 };
 
-/** In page: the canvas's own page is dark, with its own text colour and font. */
-const darkHost = (page) =>
-  page.evaluate(() => {
+/**
+ * In page: the canvas's own page dark (with its own text colour, font and a
+ * dark page box, as Plans' dark theme), or left light with white boxes.
+ */
+const schemeHost = (page, scheme) =>
+  page.evaluate((dark) => {
+    if (!dark) return;
     const meta = document.createElement("meta");
     meta.name = "color-scheme";
     meta.content = "dark";
@@ -366,13 +374,40 @@ const darkHost = (page) =>
       color: "rgba(120, 120, 120, 0.3)",
       fontFamily: "Georgia",
     });
+    // The page box, themed on the canvas as a host does.
+    const theme = document.createElement("style");
+    theme.textContent = ".cpc-canvas { --cpc-background: rgb(20, 20, 20); }";
+    document.head.append(theme);
+  }, scheme === "dark");
+
+/** The colour drawn at a page box's empty bottom-right corner, as "r,g,b". */
+async function cornerColour(page, key) {
+  const box = await page.locator(`[data-page-key="${key}"]`).boundingBox();
+  const png = await page.screenshot({
+    clip: {
+      x: box.x + box.width - 12,
+      y: box.y + box.height - 12,
+      width: 1,
+      height: 1,
+    },
   });
+  return page.evaluate(async (b64) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${b64}`;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d");
+    context.drawImage(image, 0, 0);
+    return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)].join(",");
+  }, png.toString("base64"));
+}
 
 for (const [name, engine] of [
   ["Chromium", chromium],
   ["WebKit", webkit],
 ]) {
-  test(`${name}: in a dark canvas, a twin takes no colour, font or scheme from the page around it, so it starts from what its frame does; a design's own dark, by meta or CSS, is kept (#30019)`, async () => {
+  test(`${name}: on a dark or light canvas, a twin takes no colour, font or scheme from the page around it, so it starts from what its frame does, backdrop included; a design's own dark, by meta or CSS, is kept (#30019)`, async () => {
     const browser = await engine.launch();
     try {
       const page = await browser.newPage({
@@ -389,47 +424,72 @@ for (const [name, engine] of [
           };
         return out;
       };
-      await mount(page, { pool: 0, pages: SCHEME_PAGES });
-      await darkHost(page);
-      for (const { key } of SCHEME_PAGES)
-        await page.waitForSelector(
-          `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]`,
+      // Dark, light, and dark only once the twins are drawn (a theme
+      // switched under them).
+      for (const scheme of ["dark", "light", "dark later"]) {
+        const later = scheme === "dark later";
+        await mount(page, { pool: 0, pages: SCHEME_PAGES }, () =>
+          later ? undefined : schemeHost(page, scheme),
         );
-      const twins = await read(async (key, sel, props) => {
-        const element = await page.evaluateHandle(
-          ([k, s]) =>
-            document
-              .querySelector(
-                `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
-              )
-              .shadowRoot.querySelector(s),
-          [key, sel],
+        if (later) {
+          for (const { key } of SCHEME_PAGES)
+            await page.waitForSelector(
+              `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]`,
+            );
+          await schemeHost(page, "dark");
+        }
+        for (const { key } of SCHEME_PAGES)
+          await page.waitForSelector(
+            `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]`,
+          );
+        const twins = await read(async (key, sel, props) => {
+          const element = await page.evaluateHandle(
+            ([k, s]) =>
+              document
+                .querySelector(
+                  `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+                )
+                .shadowRoot.querySelector(s),
+            [key, sel],
+          );
+          return element.evaluate(STYLE_OF, props);
+        });
+        for (const { key } of SCHEME_PAGES)
+          twins[key].backdrop = await cornerColour(page, key);
+        await mount(
+          page,
+          {
+            pool: 6,
+            pages: SCHEME_PAGES.map((p) => ({ ...p, pinnedLive: true })),
+          },
+          () => schemeHost(page, later ? "dark" : scheme),
         );
-        return element.evaluate(STYLE_OF, props);
-      });
-      await mount(page, {
-        pool: 6,
-        pages: SCHEME_PAGES.map((p) => ({ ...p, pinnedLive: true })),
-      });
-      await darkHost(page);
-      for (const { key } of SCHEME_PAGES)
-        await page.waitForSelector(
-          `[data-page-key="${key}"][data-revealed="true"]`,
-        );
-      const lives = await read(async (key, sel, props) => {
-        const frame = await (
-          await page.$(`iframe[title="${key}"]`)
-        ).contentFrame();
-        return frame.$eval(sel, STYLE_OF, props);
-      });
-      assert.deepEqual(twins, lives);
-      // Not the canvas's: the plain design's text is not its grey, nor its
-      // field the dark one.
-      assert.notEqual(twins.plain.text.color, "rgba(120, 120, 120, 0.3)");
-      assert.notEqual(
-        twins.plain.field["background-color"],
-        twins.meta.field["background-color"],
-      );
+        for (const { key } of SCHEME_PAGES)
+          await page.waitForSelector(
+            `[data-page-key="${key}"][data-revealed="true"]`,
+          );
+        const lives = await read(async (key, sel, props) => {
+          const frame = await (
+            await page.$(`iframe[title="${key}"]`)
+          ).contentFrame();
+          return frame.$eval(sel, STYLE_OF, props);
+        });
+        for (const { key } of SCHEME_PAGES)
+          lives[key].backdrop = await cornerColour(page, key);
+        // Its text, field and what is drawn behind the page: a frame whose
+        // scheme is not the canvas's draws its own backdrop.
+        assert.deepEqual(twins, lives, `${scheme} canvas`);
+        if (scheme !== "light") {
+          // Not the canvas's: the plain design's text is not its grey, nor
+          // its field the dark one, nor its backdrop the dark box.
+          assert.notEqual(twins.plain.text.color, "rgba(120, 120, 120, 0.3)");
+          assert.notEqual(
+            twins.plain.field["background-color"],
+            twins.meta.field["background-color"],
+          );
+          assert.notEqual(twins.plain.backdrop, "20,20,20");
+        } else assert.notEqual(twins.meta.backdrop, "255,255,255");
+      }
     } finally {
       await browser.close();
     }

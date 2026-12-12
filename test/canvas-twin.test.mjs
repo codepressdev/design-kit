@@ -149,6 +149,29 @@ test("a twin's root starts light, as a frame's document does, unless the page's 
     "light",
   );
   assert.equal(scheme('<meta name="color-scheme" content="normal">'), "light");
+  // As the browser reads it, a value CSS would refuse is no scheme at all:
+  // commas, normal with others, only twice or in the middle, only alone.
+  for (const content of [
+    "light, dark",
+    "normal dark",
+    "only light only",
+    "light only dark",
+    "only",
+  ])
+    assert.equal(
+      scheme(`<meta name="color-scheme" content="${content}">`),
+      "light",
+      content,
+    );
+  // An unknown word is allowed and ignored; only may come last.
+  assert.equal(
+    scheme('<meta name="color-scheme" content="dark sepia">'),
+    "dark",
+  );
+  assert.equal(
+    scheme('<meta name="color-scheme" content="dark only">'),
+    "dark only",
+  );
   assert.equal(scheme('<meta name="theme-color" content="dark">'), "light");
 });
 

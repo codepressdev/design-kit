@@ -60,10 +60,72 @@ function paintRootBackground(host: HTMLElement, root: ShadowRoot) {
     return null;
   };
   const found = paints(html) ?? paints(body);
-  if (!found) return;
+  if (!found) {
+    // #30019: a frame whose scheme is not the canvas's draws its own
+    // canvas colour behind a page that paints none; the same scheme, none.
+    const own = canvasColour(html, view);
+    if (own && own !== canvasColour(host, view))
+      host.style.backgroundColor = own;
+    return;
+  }
   host.style.backgroundColor = found.color;
   if (found.image && found.image !== "none")
     host.style.backgroundImage = found.image;
+}
+
+/**
+ * Calls `repaint` whenever the document's theme may have changed: its
+ * `<html>` or `<body>` attributes (a theme class, `style`, `data-*`) or the
+ * system's light or dark. One observer serves every twin of the document;
+ * the returned function stops this one.
+ */
+const themeWatchers = new WeakMap<
+  Document,
+  { repaints: Set<() => void>; stop: () => void }
+>();
+function onThemeChange(document: Document, repaint: () => void): () => void {
+  let watch = themeWatchers.get(document);
+  const view = document.defaultView;
+  if (!watch && view && typeof view.MutationObserver === "function") {
+    const repaints = new Set<() => void>();
+    const run = () => repaints.forEach((each) => each());
+    const observer = new view.MutationObserver(run);
+    observer.observe(document.documentElement, { attributes: true });
+    if (document.body) observer.observe(document.body, { attributes: true });
+    const dark = view.matchMedia?.("(prefers-color-scheme: dark)");
+    dark?.addEventListener?.("change", run);
+    watch = {
+      repaints,
+      stop: () => {
+        observer.disconnect();
+        dark?.removeEventListener?.("change", run);
+      },
+    };
+    themeWatchers.set(document, watch);
+  }
+  if (!watch) return () => {};
+  const current = watch;
+  current.repaints.add(repaint);
+  return () => {
+    current.repaints.delete(repaint);
+    if (current.repaints.size > 0) return;
+    current.stop();
+    themeWatchers.delete(document);
+  };
+}
+
+/** The `Canvas` system colour in an element's own scheme, as "rgb(…)". */
+function canvasColour(element: Element, view: Window): string | null {
+  const { style } = element as Partial<HTMLElement>;
+  if (!style) return null;
+  const attribute = element.getAttribute("style");
+  style.backgroundColor = "Canvas";
+  const colour = view.getComputedStyle(element).backgroundColor;
+  // Its style attribute as it was, absent included (a page's
+  // `html[style]` rule must not start to match).
+  if (attribute === null) element.removeAttribute("style");
+  else element.setAttribute("style", attribute);
+  return colour || null;
 }
 
 export interface ShadowTwinProps extends Omit<
@@ -183,6 +245,15 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
         element.scrollLeft = area.left;
       }
     }, [html, scrollY, innerKey, covered, hold]);
+    // #30019: the canvas page's theme can change under a drawn twin; its
+    // backdrop (the frame's own, when their schemes differ) follows.
+    useEffect(() => {
+      const host = hostRef.current;
+      if (!host) return;
+      return onThemeChange(host.ownerDocument, () => {
+        if (host.shadowRoot) paintRootBackground(host, host.shadowRoot);
+      });
+    }, []);
     useEffect(() => {
       const box =
         hostRef.current?.shadowRoot?.querySelector("[data-cp-twin-box]");

@@ -736,18 +736,26 @@ export function compileTwinCss(
 
 /**
  * A page's `<meta name="color-scheme">` content as the twin root's
- * `color-scheme`: its keywords only, `light` when it names none (#30019).
+ * `color-scheme`, read as the browser reads it (#30019): its `light` and
+ * `dark`, `only` first or last, unknown words ignored; a value CSS would
+ * refuse (commas, `normal` with others, `only` alone, twice or between) is
+ * no scheme, so `light`, as a frame's document starts.
  */
 export function twinColorScheme(content: string): string {
-  const words = content
-    .toLowerCase()
-    .split(/[\s,]+/)
-    .filter(Boolean);
-  const kept = words.filter(
-    (w) => w === "light" || w === "dark" || w === "only",
-  );
-  if (words.includes("normal") && kept.length === 0) return "light";
-  return kept.some((w) => w !== "only") ? kept.join(" ") : "light";
+  const value = content.trim().toLowerCase();
+  if (!value || value.includes(",")) return "light";
+  const words = value.split(/\s+/);
+  const only = words.filter((w) => w === "only").length;
+  const placed =
+    only === 0 ||
+    (only === 1 && (words[0] === "only" || words.at(-1) === "only"));
+  if (words.includes("normal") || !placed || words.length === only)
+    return "light";
+  const kept = words.filter((w) => w === "light" || w === "dark");
+  if (kept.length === 0) return "light";
+  const first = only && words[0] === "only" ? "only " : "";
+  const last = only && words[0] !== "only" ? " only" : "";
+  return `${first}${kept.join(" ")}${last}`;
 }
 
 // ── HTML ───────────────────────────────────────────────────────────────────
