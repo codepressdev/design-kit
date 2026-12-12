@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.13
+
+### Patch Changes
+
+- 35af25b: Report active story IDs and viewport widths to the CI watchdog when DESIGN_KIT_PROGRESS_FILE is set.
+
 ## 0.26.12
 
 ### Patch Changes
