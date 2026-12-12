@@ -72,6 +72,12 @@ body {
   overflow: hidden;
   background: var(--cpv-background);
   color: var(--cpv-foreground);
+}
+
+/* The viewer's text size is on body, not html: the root keeps the browser's
+   size, the one a live page frame has, so a Static Twin's `rem` sizes match
+   its live page and the canvas's own `rem` sizes match the app's. */
+body {
   font:
     13px/1.4 ui-sans-serif,
     system-ui,

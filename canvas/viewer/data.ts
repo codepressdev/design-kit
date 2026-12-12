@@ -11,6 +11,11 @@ import {
   type ViewerPage,
   type ViewerState,
 } from "./model.ts";
+import {
+  createPlanFetchQueue,
+  planFetchRanks,
+  PLAN_FETCH_CONCURRENCY,
+} from "../src/fetchQueue.ts";
 import { withRuntimes } from "./runtimes.ts";
 
 export type Connection = "connecting" | "live" | "lost" | "static";
@@ -68,10 +73,17 @@ export type DocLoad =
  * Each page's document, by key. Live, a page's document is read again when
  * its version goes up; until the new one has arrived the old one stays on
  * the canvas, so an edit never flashes the page empty.
+ *
+ * #30018: at most `PLAN_FETCH_CONCURRENCY` documents are read at once. A
+ * page saved on disk (its version up) or tried again is read before every
+ * other; then the `first` pages (the `?node=` page, the page shown, the page
+ * in view), then the pages nearest them in the folder's order. The order is
+ * read again each time a read ends, so a page jumped to is read next.
  */
 export function usePageDocs(
   config: ViewerConfig,
   pages: readonly ViewerPage[],
+  first: readonly (string | null | undefined)[] = [],
 ): {
   docs: Record<string, DocLoad>;
   retry: (page: ViewerPage) => void;
@@ -89,36 +101,72 @@ export function usePageDocs(
   });
   const asked = useRef<Record<string, number>>({});
   const tokens = useRef<Record<string, number>>({});
-
-  const load = useCallback((page: ViewerPage) => {
-    const { key, version } = page;
-    asked.current[key] = version;
-    const token = (tokens.current[key] = (tokens.current[key] ?? 0) + 1);
-    const settle = (next: DocLoad) => {
-      if (tokens.current[key] === token)
-        setDocs((held) => ({ ...held, [key]: next }));
+  const ranks = useRef<Map<string, number>>(new Map());
+  ranks.current = planFetchRanks(
+    pages.map((page) => page.key),
+    first,
+  );
+  const [queue] = useState(() =>
+    createPlanFetchQueue({
+      concurrency: PLAN_FETCH_CONCURRENCY,
+      rank: (key) => ranks.current.get(key) ?? Infinity,
+    }),
+  );
+  useEffect(() => {
+    const held = tokens.current;
+    return () => {
+      // Unmounted (or a dev double-mount): nothing in flight may land,
+      // nothing queued starts, and a mount again asks for every page.
+      for (const key of Object.keys(held)) held[key] = (held[key] ?? 0) + 1;
+      asked.current = {};
+      queue.clear();
     };
-    setDocs((held) =>
-      held[key]?.status === "ready"
-        ? held
-        : { ...held, [key]: { status: "loading" } },
-    );
-    void fetch(`/_canvas/doc?key=${encodeURIComponent(key)}&v=${version}`, {
-      cache: "no-store",
-    })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(String(response.status));
-        settle({ status: "ready", html: await response.text(), version });
-      })
-      .catch(() => settle({ status: "error", version }));
-  }, []);
+  }, [queue]);
+
+  const load = useCallback(
+    (page: ViewerPage, urgent: boolean) => {
+      const { key, version } = page;
+      asked.current[key] = version;
+      const token = (tokens.current[key] = (tokens.current[key] ?? 0) + 1);
+      const current = () => tokens.current[key] === token;
+      const settle = (next: DocLoad) => {
+        if (current()) setDocs((held) => ({ ...held, [key]: next }));
+      };
+      setDocs((held) =>
+        held[key]?.status === "ready"
+          ? held
+          : { ...held, [key]: { status: "loading" } },
+      );
+      queue.add(
+        key,
+        async () => {
+          // A newer version of this page was asked for since.
+          if (!current()) return;
+          try {
+            const response = await fetch(
+              `/_canvas/doc?key=${encodeURIComponent(key)}&v=${version}`,
+              { cache: "no-store" },
+            );
+            if (!response.ok) throw new Error(String(response.status));
+            settle({ status: "ready", html: await response.text(), version });
+          } catch {
+            settle({ status: "error", version });
+          }
+        },
+        { urgent },
+      );
+    },
+    [queue],
+  );
 
   useEffect(() => {
     if (config.mode !== "live") return;
     for (const page of pages) {
       if (page.kind === "link") continue;
-      if (asked.current[page.key] === page.version) continue;
-      load(page);
+      const before = asked.current[page.key];
+      if (before === page.version) continue;
+      // A file saved on disk: its page is read before the pages not yet read.
+      load(page, before !== undefined);
     }
   }, [config.mode, pages, load]);
 
@@ -126,7 +174,7 @@ export function usePageDocs(
     (page: ViewerPage) => {
       if (config.mode !== "live") return;
       setDocs((held) => ({ ...held, [page.key]: { status: "loading" } }));
-      load(page);
+      load(page, true);
     },
     [config.mode, load],
   );

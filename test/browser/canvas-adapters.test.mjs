@@ -120,6 +120,27 @@ function adapterFolder(name) {
     join(dir, "flow.mmd"),
     "flowchart LR\n  A[Agent writes file] --> B{Canvas}\n  B --> C[Page]\n",
   );
+  // Three to a row, so every page is in view (and live, as a desktop
+  // keeps up to six pages live) at the window's size: a page off the view
+  // is drawn as its Static Twin, with no frame to read.
+  const keys = [
+    "counter.jsx",
+    "typed.tsx",
+    "flow.mmd",
+    "needs-lodash.jsx",
+    "broken.jsx",
+  ];
+  writeFileSync(
+    join(dir, "canvas.json"),
+    JSON.stringify({
+      version: 1,
+      pages: keys.map((key, at) => ({
+        key,
+        viewport: { width: 1280, height: 800 },
+        placement: { x: (at % 3) * 1400, y: Math.floor(at / 3) * 1000 },
+      })),
+    }),
+  );
   return dir;
 }
 

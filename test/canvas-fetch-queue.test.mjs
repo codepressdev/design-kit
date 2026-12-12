@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import { loadCanvas } from "./helpers/canvas.mjs";
+
+/**
+ * #30018: the order a canvas reads its pages' HTML in, a few at a time
+ * (`createPlanFetchQueue`, `planFetchRanks`). Promises only: no timers.
+ */
+
+const canvas = await loadCanvas();
+
+/** Lets the queue's microtask and the fetches' settles run. */
+const flush = async () => {
+  for (let step = 0; step < 6; step += 1) await Promise.resolve();
+};
+
+/** A fetch per key that settles only when told. */
+function held() {
+  const open = new Map();
+  const started = [];
+  const state = { inFlight: 0, most: 0 };
+  const run =
+    (key, fail = false) =>
+    () =>
+      new Promise((resolve, reject) => {
+        started.push(key);
+        state.inFlight += 1;
+        state.most = Math.max(state.most, state.inFlight);
+        open.set(key, () => {
+          open.delete(key);
+          state.inFlight -= 1;
+          if (fail) reject(new Error("403"));
+          else resolve();
+        });
+      });
+  const settle = async (key) => {
+    open.get(key)();
+    await flush();
+  };
+  return { run, started, state, open, settle };
+}
+
+describe("createPlanFetchQueue", () => {
+  it("runs at most `concurrency` at once, the lowest rank first, all added in one go ranked together", async () => {
+    const ranks = new Map([
+      ["far", 9],
+      ["mid", 5],
+      ["near", 1],
+    ]);
+    const queue = canvas.createPlanFetchQueue({
+      concurrency: 2,
+      rank: (key) => ranks.get(key) ?? Infinity,
+    });
+    const fetches = held();
+    for (const key of ["far", "mid", "near"]) queue.add(key, fetches.run(key));
+    await flush();
+    assert.deepEqual(fetches.started, ["near", "mid"]);
+    assert.equal(queue.active, 2);
+    assert.equal(queue.queued, 1);
+    await fetches.settle("near");
+    assert.deepEqual(fetches.started, ["near", "mid", "far"]);
+    assert.equal(fetches.state.most, 2);
+  });
+
+  it("reads the rank again when a slot frees: a page jumped to is taken next", async () => {
+    let ranks = canvas.planFetchRanks(
+      Array.from({ length: 10 }, (_, at) => `p${at}`),
+    );
+    const queue = canvas.createPlanFetchQueue({
+      concurrency: 2,
+      rank: (key) => ranks.get(key) ?? Infinity,
+    });
+    const fetches = held();
+    for (let at = 0; at < 10; at += 1)
+      queue.add(`p${at}`, fetches.run(`p${at}`));
+    await flush();
+    assert.deepEqual(fetches.started, ["p0", "p1"]);
+    ranks = canvas.planFetchRanks(
+      Array.from({ length: 10 }, (_, at) => `p${at}`),
+      ["p8"],
+    );
+    await fetches.settle("p0");
+    assert.equal(fetches.started[2], "p8");
+  });
+
+  it("takes an urgent fetch (a saved file, Try again) before every ranked one", async () => {
+    const queue = canvas.createPlanFetchQueue({
+      concurrency: 1,
+      rank: (key) => (key === "a" ? 0 : 1),
+    });
+    const fetches = held();
+    queue.add("a", fetches.run("a"));
+    queue.add("b", fetches.run("b"));
+    await flush();
+    queue.add("saved", fetches.run("saved"), { urgent: true });
+    await fetches.settle("a");
+    assert.deepEqual(fetches.started, ["a", "saved"]);
+  });
+
+  it("a fetch added again while queued replaces it, keeping its place; a failed fetch frees its slot", async () => {
+    const queue = canvas.createPlanFetchQueue({
+      concurrency: 1,
+      rank: () => 0,
+    });
+    const fetches = held();
+    const calls = [];
+    queue.add("first", fetches.run("first", true));
+    queue.add("x", () => {
+      calls.push("old x");
+      return Promise.resolve();
+    });
+    queue.add("y", fetches.run("y"));
+    queue.add("x", () => {
+      calls.push("new x");
+      return Promise.resolve();
+    });
+    await flush();
+    await fetches.settle("first");
+    assert.deepEqual(calls, ["new x"]);
+    assert.deepEqual(fetches.started, ["first", "y"]);
+  });
+
+  it("clear drops what waits; what is in flight runs on", async () => {
+    const queue = canvas.createPlanFetchQueue({
+      concurrency: 1,
+      rank: () => 0,
+    });
+    const fetches = held();
+    queue.add("a", fetches.run("a"));
+    queue.add("b", fetches.run("b"));
+    await flush();
+    queue.clear();
+    assert.equal(queue.queued, 0);
+    await fetches.settle("a");
+    assert.deepEqual(fetches.started, ["a"]);
+    assert.equal(queue.active, 0);
+  });
+
+  it("caps a canvas's reads at PLAN_FETCH_CONCURRENCY (6) by default", async () => {
+    assert.equal(canvas.PLAN_FETCH_CONCURRENCY, 6);
+    const queue = canvas.createPlanFetchQueue({ rank: () => 0 });
+    const fetches = held();
+    for (let at = 0; at < 30; at += 1)
+      queue.add(`p${at}`, fetches.run(`p${at}`));
+    await flush();
+    assert.equal(fetches.started.length, 6);
+    while (fetches.open.size) await fetches.settle([...fetches.open.keys()][0]);
+    assert.equal(fetches.started.length, 30);
+    assert.equal(fetches.state.most, 6);
+  });
+});
+
+describe("planFetchRanks", () => {
+  const order = ["a", "b", "c", "d", "e"];
+
+  it("with no first page, position order", () => {
+    const ranks = canvas.planFetchRanks(order);
+    assert.deepEqual(
+      [...order].sort((x, y) => ranks.get(x) - ranks.get(y)),
+      order,
+    );
+  });
+
+  it("the first pages lead, then the pages nearest the first of them, the next before the one above", () => {
+    const ranks = canvas.planFetchRanks(order, [null, "d", "a", "missing"]);
+    assert.deepEqual(
+      [...order].sort((x, y) => ranks.get(x) - ranks.get(y)),
+      ["d", "a", "e", "c", "b"],
+    );
+  });
+});

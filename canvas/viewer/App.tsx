@@ -265,14 +265,29 @@ type NoticeTone = "error" | "warning";
 
 export function App({ config }: { config: ViewerConfig }) {
   const { state, connection, loaded, share } = useViewerState(config);
-  const { docs, retry } = usePageDocs(config, state.pages);
   const view = usePlanCanvasView();
   const { setLinked, focusPage, focuser, focused, linked } = view;
+  // `?node=`: the page this canvas was opened at (see below).
+  const [opened] = useState(initialNode);
+  // #30018: the page with the most of it in view; with the page opened
+  // alone, the page shown and the `?node=` page, read before the rest.
+  const [inView, setInView] = useState<string | null>(null);
+  const [alone, setAlone] = useState<string | null>(null);
+  // The `?node=` page leads until the canvas has marked it (then `linked`
+  // carries it, until another page is clicked).
+  const openedPending = useRef(true);
+  if (linked) openedPending.current = false;
+  const { docs, retry } = usePageDocs(config, state.pages, [
+    alone,
+    focused,
+    linked,
+    openedPending.current ? opened : null,
+    inView,
+  ]);
   const [notices, setNotices] = useState<
     { id: number; text: string; tone?: NoticeTone }[]
   >([]);
   const [dismissedWarnings, setDismissedWarnings] = useState<string[]>([]);
-  const [alone, setAlone] = useState<string | null>(null);
   const [dropping, setDropping] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   // Moves shown before the server has said them back.
@@ -320,7 +335,6 @@ export function App({ config }: { config: ViewerConfig }) {
 
   // `?node=`: the page this canvas was opened at, shown and marked Linked
   // once it is laid out; a key no page has opens at Fit with a notice.
-  const [opened] = useState(initialNode);
   const pendingFocus = useRef<string | null>(opened);
   const [missingShown, setMissingShown] = useState(false);
   useEffect(() => {
@@ -519,6 +533,11 @@ export function App({ config }: { config: ViewerConfig }) {
           meta: meta || null,
           placement: moved[page.key] ?? page.placement,
           viewport: page.viewport,
+          // #30016: a page read is drawn as its Static Twin whenever it is
+          // not in the live pool, so a folder of 50 pages holds a few frames.
+          // A link page, or one still loading or failed, has no frame of
+          // ours: drawn as before, so its card takes the pointer.
+          ...(page.kind !== "link" && ready ? { html: ready.html } : {}),
           actions: (
             <>
               <CopyPageLink
@@ -682,6 +701,7 @@ export function App({ config }: { config: ViewerConfig }) {
             pages={pages}
             onMovePage={live ? onMovePage : undefined}
             onPressPage={onPressPage}
+            onPageInView={setInView}
           />
         )}
         <div className="cpv-notices" aria-live="polite">
