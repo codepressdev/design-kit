@@ -702,6 +702,7 @@ export const TWIN_INERT_CSS =
 export function compileTwinCss(
   css: string,
   box: TwinBox,
+  scheme = "",
 ): { css: string; fonts: string[] } {
   const quiet = quietCss(css);
   const out: CssOut = { fonts: [], properties: [] };
@@ -717,7 +718,10 @@ export function compileTwinCss(
   const local = out.properties.filter((p) => !p.inherits);
   const inherited = out.properties.filter((p) => p.inherits);
   const base = [
-    "cp-page-html{all:initial;display:flow-root;position:relative;min-height:100%}",
+    // A frame's document starts light unless its meta says otherwise, in
+    // its scheme's text colour and the browser's own font; a shadow root
+    // would take the canvas page's (WebKit's initial font and colour do).
+    `cp-page-html{all:initial;color-scheme:${twinColorScheme(scheme)};color:CanvasText;font-family:-webkit-standard;display:flow-root;position:relative;min-height:100%}`,
     "cp-page-body{display:block;margin:8px}",
     inherited.length ? `cp-page-html{${declarations(inherited)}}` : "",
     local.length ? `*,::before,::after,::backdrop{${declarations(local)}}` : "",
@@ -728,6 +732,22 @@ export function compileTwinCss(
     css: `@layer cp-page-base{\n${base}\n}\n${transformed}\n${TWIN_INERT_CSS}`,
     fonts: out.fonts,
   };
+}
+
+/**
+ * A page's `<meta name="color-scheme">` content as the twin root's
+ * `color-scheme`: its keywords only, `light` when it names none (#30019).
+ */
+export function twinColorScheme(content: string): string {
+  const words = content
+    .toLowerCase()
+    .split(/[\s,]+/)
+    .filter(Boolean);
+  const kept = words.filter(
+    (w) => w === "light" || w === "dark" || w === "only",
+  );
+  if (words.includes("normal") && kept.length === 0) return "light";
+  return kept.some((w) => w !== "only") ? kept.join(" ") : "light";
 }
 
 // ── HTML ───────────────────────────────────────────────────────────────────
@@ -1026,7 +1046,22 @@ export function compileTwin(html: string, box: TwinBox): CompiledTwin {
     }
     return `${classes ? ` class="${escapeAttr(classes)}"` : ""}${kept.join("")}`;
   };
-  const { css, fonts } = compileTwinCss(styles.join("\n"), box);
+  const schemeMeta = tags.find(
+    (tag) =>
+      !tag.closing &&
+      tag.name === "meta" &&
+      tag.attributes.some(
+        (a) =>
+          a.name === "name" &&
+          decodeEntities(a.value ?? "")
+            .trim()
+            .toLowerCase() === "color-scheme",
+      ),
+  );
+  const scheme = decodeEntities(
+    schemeMeta?.attributes.find((a) => a.name === "content")?.value ?? "",
+  );
+  const { css, fonts } = compileTwinCss(styles.join("\n"), box, scheme);
   const { scriptOnly, runtime } = isScriptRenderedHtml(html);
   return {
     css,

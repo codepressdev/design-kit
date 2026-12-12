@@ -323,6 +323,119 @@ for (const [name, engine] of [
   });
 }
 
+// A design that sets no colour, font or scheme of its own, one that asks for
+// dark by its meta, and one by its CSS.
+const SCHEME_PAGES = [
+  ["plain", ""],
+  ["meta", '<meta name="color-scheme" content="dark">'],
+  ["css", "<style>:root { color-scheme: dark; }</style>"],
+].map(([key, head], n) => ({
+  key,
+  title: key,
+  html: `<!doctype html><html><head>${head}</head><body><p id="p">Words</p><input id="i"></body></html>`,
+  viewport: { width: 320, height: 200 },
+  placement: { x: n * 360, y: 0 },
+}));
+
+/**
+ * In page: an element's computed `names`, and for text the width its words
+ * draw at (its font, which engines name differently).
+ */
+const STYLE_OF = (element, names) => {
+  const style = getComputedStyle(element);
+  const out = Object.fromEntries(
+    names.map((n) => [n, style.getPropertyValue(n)]),
+  );
+  if (element.firstChild?.nodeType === Node.TEXT_NODE) {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    out.textWidth = Math.round(range.getBoundingClientRect().width * 10) / 10;
+  }
+  return out;
+};
+
+/** In page: the canvas's own page is dark, with its own text colour and font. */
+const darkHost = (page) =>
+  page.evaluate(() => {
+    const meta = document.createElement("meta");
+    meta.name = "color-scheme";
+    meta.content = "dark";
+    document.head.append(meta);
+    Object.assign(document.documentElement.style, {
+      colorScheme: "dark",
+      color: "rgba(120, 120, 120, 0.3)",
+      fontFamily: "Georgia",
+    });
+  });
+
+for (const [name, engine] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+]) {
+  test(`${name}: in a dark canvas, a twin takes no colour, font or scheme from the page around it, so it starts from what its frame does; a design's own dark, by meta or CSS, is kept (#30019)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 900 },
+      });
+      const PROPS = ["color"];
+      const FIELD = ["color", "background-color"];
+      const read = async (style) => {
+        const out = {};
+        for (const { key } of SCHEME_PAGES)
+          out[key] = {
+            text: await style(key, "#p", PROPS),
+            field: await style(key, "#i", FIELD),
+          };
+        return out;
+      };
+      await mount(page, { pool: 0, pages: SCHEME_PAGES });
+      await darkHost(page);
+      for (const { key } of SCHEME_PAGES)
+        await page.waitForSelector(
+          `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]`,
+        );
+      const twins = await read(async (key, sel, props) => {
+        const element = await page.evaluateHandle(
+          ([k, s]) =>
+            document
+              .querySelector(
+                `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+              )
+              .shadowRoot.querySelector(s),
+          [key, sel],
+        );
+        return element.evaluate(STYLE_OF, props);
+      });
+      await mount(page, {
+        pool: 6,
+        pages: SCHEME_PAGES.map((p) => ({ ...p, pinnedLive: true })),
+      });
+      await darkHost(page);
+      for (const { key } of SCHEME_PAGES)
+        await page.waitForSelector(
+          `[data-page-key="${key}"][data-revealed="true"]`,
+        );
+      const lives = await read(async (key, sel, props) => {
+        const frame = await (
+          await page.$(`iframe[title="${key}"]`)
+        ).contentFrame();
+        return frame.$eval(sel, STYLE_OF, props);
+      });
+      assert.deepEqual(twins, lives);
+      // Not the canvas's: the plain design's text is not its grey, nor its
+      // field the dark one.
+      assert.notEqual(twins.plain.text.color, "rgba(120, 120, 120, 0.3)");
+      assert.notEqual(
+        twins.plain.field["background-color"],
+        twins.meta.field["background-color"],
+      );
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
 test("Chromium: five script-rendered designs are baked one hidden frame at a time, each drawn as a twin from its DOM (#30016)", async () => {
   const browser = await chromium.launch();
   try {

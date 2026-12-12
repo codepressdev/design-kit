@@ -127,6 +127,31 @@ test(":root, html and body (themes included) follow the stand-ins at the same sp
   assert.ok(twin.css.endsWith(TWIN_INERT_CSS));
 });
 
+test("a twin's root starts light, as a frame's document does, unless the page's color-scheme meta asks for another (#30019)", () => {
+  const scheme = (head) =>
+    compileTwin(
+      `<!doctype html><html><head>${head}</head><body><p>Hi</p></body></html>`,
+      DESKTOP,
+    ).css.match(/cp-page-html\{all:initial;color-scheme:([^;]*);/)?.[1];
+  assert.equal(scheme(""), "light");
+  assert.equal(scheme('<meta name="color-scheme" content="dark">'), "dark");
+  assert.equal(
+    scheme('<meta name="Color-Scheme" content="light dark">'),
+    "light dark",
+  );
+  assert.equal(
+    scheme('<meta name="color-scheme" content="only light">'),
+    "only light",
+  );
+  // Nothing but keywords reaches the CSS.
+  assert.equal(
+    scheme('<meta name="color-scheme" content="dark;}*{color:red">'),
+    "light",
+  );
+  assert.equal(scheme('<meta name="color-scheme" content="normal">'), "light");
+  assert.equal(scheme('<meta name="theme-color" content="dark">'), "light");
+});
+
 test("two pages with the same CSS at the same viewport share one transformed sheet; a different viewport is a different one (#30016)", () => {
   const a = compileTwin(page("<h1>One</h1>"), PHONE);
   const b = compileTwin(page("<h2>Two</h2>"), PHONE);
