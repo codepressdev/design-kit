@@ -3330,6 +3330,9 @@ export function isMain(moduleUrl = import.meta.url, script = process.argv[1]) {
   }
 }
 
+// load-time-env-ok: the CLI entry guard. isMain() is true only when node runs
+// kit.mjs itself, never when it is imported or bundled, so run() never runs on
+// import (apps/agent-runner/scripts/check-load-time-env.mjs).
 if (isMain()) {
   process.exitCode = run(process.argv.slice(2));
 }
