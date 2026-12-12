@@ -2006,6 +2006,288 @@ for (const [name, engine, width, height] of [
   });
 }
 
+// ---- A live frame covers its box (#30324) ----------------------------------
+// The hosts style every scrollbar 8px wide with a clear track, and WebKit
+// gives a frame's root that style when the page sets none. A page a hair
+// wider than its box (as the hosts' pages often are) scrolled sideways, so
+// on a touch screen, where the root kept its scrollbar, 8px went to a bar on
+// the right and the bottom: the page laid out 8px narrower than its twin and
+// the frame's paper showed through the track, an L-shaped strip at the swap.
+
+/** The hosts' scrollbar (Terminal's: a clear track). */
+const HOST_SCROLLBAR =
+  "::-webkit-scrollbar{width:8px;height:8px}" +
+  "::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}" +
+  "::-webkit-scrollbar-thumb{background:rgb(136,136,136);border-radius:4px}";
+
+/** Three designs 4px wider than their box: plain (white paper), styled dark,
+ *  and dark by meta (the box's paper, `planPagePaper`). */
+const EDGE_PAGES = [
+  ["plain", "", ""],
+  ["styled", "", "background:rgb(15,23,42);color:rgb(226,232,240);"],
+  ["meta", '<meta name="color-scheme" content="dark">', ""],
+].map(([key, head, body]) => ({
+  key,
+  title: key,
+  html: `<!doctype html><html><head>${head}</head><body style="margin:0;${body}"><div style="width:244px;padding:12px;box-sizing:border-box">Words</div></body></html>`,
+  viewport: { width: 240, height: 160 },
+}));
+
+/**
+ * In page: for each strip ([x, y, width, height] in CSS px), the share of
+ * its pixels that differ by more than 40/255 between shots `a` and `b`, and
+ * how many of `b`'s are magenta.
+ */
+const stripsCompared = (page, a, b, strips, ratio) =>
+  page.evaluate(
+    async ([one, two, list, r]) => {
+      const read = async (data) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${data}`;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const context = canvas.getContext("2d");
+        context.drawImage(image, 0, 0);
+        return context;
+      };
+      const [x, y] = await Promise.all([read(one), read(two)]);
+      return list.map(([left, top, width, height]) => {
+        const box = [left * r, top * r, width * r, height * r].map(Math.round);
+        const p = x.getImageData(...box).data;
+        const q = y.getImageData(...box).data;
+        let differ = 0;
+        let magenta = 0;
+        for (let i = 0; i < p.length; i += 4) {
+          if (
+            Math.abs(p[i] - q[i]) > 40 ||
+            Math.abs(p[i + 1] - q[i + 1]) > 40 ||
+            Math.abs(p[i + 2] - q[i + 2]) > 40
+          )
+            differ += 1;
+          if (q[i] > 200 && q[i + 1] < 80 && q[i + 2] > 200) magenta += 1;
+        }
+        return { differ: differ / (p.length / 4), magenta };
+      });
+    },
+    [a.toString("base64"), b.toString("base64"), strips, ratio],
+  );
+
+for (const [name, engine, width, height, touch] of [
+  ["WebKit", webkit, 390, 844, true],
+  ["WebKit", webkit, 844, 390, true],
+  ["WebKit", webkit, 1280, 800, false],
+  ["Chromium", chromium, 390, 844, true],
+  ["Chromium", chromium, 1280, 800, false],
+]) {
+  test(`${name} ${width} × ${height}${touch ? " touch" : ""}: a live frame covers its box at every zoom, its page takes the whole frame (no scrollbar), and its right and bottom edges draw what its twin does on a light, a dark and a magenta box (#30324)`, async () => {
+    const browser = await engine.launch();
+    try {
+      // In a row where the screen is wide, else in a column.
+      const row = width > height;
+      const pages = EDGE_PAGES.map((page, n) => ({
+        ...page,
+        placement: row ? { x: n * 270, y: 0 } : { x: 0, y: n * 200 },
+        pinnedLive: true,
+      }));
+      for (const host of ["light", "dark", "magenta"]) {
+        const context = await browser.newContext({
+          viewport: { width, height },
+          deviceScaleFactor: 2,
+          hasTouch: touch,
+          colorScheme: host === "dark" ? "dark" : "light",
+        });
+        const page = await context.newPage();
+        // A touch screen keeps two frames live (`PLAN_TOUCH_LIVE_POOL`).
+        for (const group of touch
+          ? [pages.slice(0, 2), pages.slice(2)]
+          : [pages]) {
+          await mount(
+            page,
+            { touch, pool: 6, paper: "page", pages: group },
+            async () => {
+              await schemeHost(page, host);
+              await page.addStyleTag({
+                content:
+                  HOST_SCROLLBAR +
+                  (host === "magenta"
+                    ? ".cpc-canvas { --cpc-background: rgb(255, 0, 255); }"
+                    : ""),
+              });
+            },
+          );
+          // The Plans overview's low zoom, a fractional one, 50% and 100%.
+          for (const scale of [0.2884, 0.37, 0.5, 1]) {
+            const where = `${host} at ${scale}`;
+            await page.evaluate(
+              (s) =>
+                window.__view.update(() => ({
+                  fit: false,
+                  scale: s,
+                  x: 0,
+                  y: 0,
+                })),
+              scale,
+            );
+            await page.waitForSelector(
+              `[data-testid="plan-canvas"][data-scale="${scale}"]`,
+            );
+            await page
+              .waitForFunction(
+                (n) =>
+                  document.querySelectorAll('[data-revealed="true"]').length ===
+                  n,
+                group.length,
+                { timeout: 8000 },
+              )
+              .catch(async () => {
+                throw new Error(
+                  `${where}: ` +
+                    (await page.evaluate(() =>
+                      JSON.stringify(
+                        [
+                          ...document.querySelectorAll(
+                            '[data-testid="plan-canvas-page"]',
+                          ),
+                        ].map((e) => ({ ...e.dataset })),
+                      ),
+                    )),
+                );
+              });
+            await page.evaluate(
+              () =>
+                new Promise((done) =>
+                  requestAnimationFrame(() => requestAnimationFrame(done)),
+                ),
+            );
+            const strips = [];
+            for (const { key } of group) {
+              const rects = await page.evaluate((k) => {
+                const of = (element) => {
+                  const r = element.getBoundingClientRect();
+                  return [r.left, r.top, r.right, r.bottom];
+                };
+                return {
+                  box: of(document.querySelector(`[data-page-key="${k}"]`)),
+                  frame: of(document.querySelector(`iframe[title="${k}"]`)),
+                };
+              }, key);
+              const [left, top, right, bottom] = rects.box;
+              const [fl, ft, fr, fb] = rects.frame;
+              assert.ok(
+                fl <= left + 0.01 &&
+                  ft <= top + 0.01 &&
+                  fr >= right - 0.01 &&
+                  fb >= bottom - 0.01,
+                `${where}: ${key}'s frame ${JSON.stringify(rects.frame)} covers its box ${JSON.stringify(rects.box)}`,
+              );
+              // Its page's viewport is the whole frame: no bar takes its edge.
+              const frame = await (
+                await page.$(`iframe[title="${key}"]`)
+              ).contentFrame();
+              assert.deepEqual(
+                await frame.evaluate(() => ({
+                  right:
+                    window.innerWidth - document.documentElement.clientWidth,
+                  bottom:
+                    window.innerHeight - document.documentElement.clientHeight,
+                })),
+                { right: 0, bottom: 0 },
+                `${where}: ${key}'s page takes its whole frame`,
+              );
+              // Its right and bottom 4px, just inside the box, in view.
+              const r = Math.min(Math.floor(right), width);
+              const b = Math.min(Math.floor(bottom), height);
+              const l = Math.max(Math.ceil(left), 0);
+              const t = Math.max(Math.ceil(top), 0);
+              if (r - l > 8 && b - t > 8)
+                strips.push(
+                  { key, edge: "right", at: [r - 4, t, 4, b - t] },
+                  { key, edge: "bottom", at: [l, b - 4, r - l, 4] },
+                );
+            }
+            assert.ok(strips.length >= 2, `${where}: a page is in view`);
+            const live = await page.screenshot();
+            // The twin under each frame, drawn in its place.
+            await page.evaluate(() => {
+              for (const frame of document.querySelectorAll("iframe"))
+                frame.style.visibility = "hidden";
+              for (const twin of document.querySelectorAll(
+                '[data-testid="plan-canvas-twin"]',
+              )) {
+                twin.dataset.edgeWas = twin.style.visibility;
+                twin.style.visibility = "visible";
+              }
+            });
+            await page.evaluate(
+              () =>
+                new Promise((done) =>
+                  requestAnimationFrame(() => requestAnimationFrame(done)),
+                ),
+            );
+            const twin = await page.screenshot();
+            await page.evaluate(() => {
+              for (const frame of document.querySelectorAll("iframe"))
+                frame.style.visibility = "";
+              for (const twin of document.querySelectorAll(
+                '[data-testid="plan-canvas-twin"]',
+              )) {
+                twin.style.visibility = twin.dataset.edgeWas;
+                delete twin.dataset.edgeWas;
+              }
+            });
+            if (process.env.TWIN_QA_DIR) {
+              writeFileSync(
+                join(
+                  process.env.TWIN_QA_DIR,
+                  `edge-${name}-${width}x${height}-${host}-${group.map((g) => g.key).join("+")}-${scale}-live.png`,
+                ),
+                live,
+              );
+              writeFileSync(
+                join(
+                  process.env.TWIN_QA_DIR,
+                  `edge-${name}-${width}x${height}-${host}-${group.map((g) => g.key).join("+")}-${scale}-twin.png`,
+                ),
+                twin,
+              );
+              writeFileSync(
+                join(
+                  process.env.TWIN_QA_DIR,
+                  `edge-${name}-${width}x${height}-${host}-${group.map((g) => g.key).join("+")}-${scale}.json`,
+                ),
+                JSON.stringify(strips),
+              );
+            }
+            const compared = await stripsCompared(
+              page,
+              twin,
+              live,
+              strips.map((strip) => strip.at),
+              2,
+            );
+            strips.forEach(({ key, edge }, n) => {
+              assert.ok(
+                compared[n].differ < 0.01,
+                `${where}: ${key}'s ${edge} edge: ${(compared[n].differ * 100).toFixed(1)}% of its pixels differ from its twin's`,
+              );
+              assert.equal(
+                compared[n].magenta,
+                0,
+                `${where}: ${key}'s ${edge} edge shows the box ${JSON.stringify(strips[n].at)}`,
+              );
+            });
+          }
+        }
+        await context.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
 // ---- The proxy field (#30096) ---------------------------------------------
 // In WebKit a first tap on a twin's text field focuses the twin's own copy of
 // it inside the tap (the keyboard opens), and the person types there, over

@@ -262,17 +262,16 @@ test("every CSP meta of the page is edited; one in a script's string or a commen
     assert.ok(hash === sources.script || hash === sources.style);
 });
 
-test("on a fine pointer the page root's scrollbar is hidden, on a coarse pointer it is not, and nothing else's (#11391)", () => {
+test("on any pointer the page root's scrollbar is hidden, and nothing else's (#11391, #30324)", () => {
   assert.equal(
     PLAN_SCROLLBAR_STYLE,
-    // Everything under a pointer that is not coarse: a touch screen keeps
-    // its scrollbar, as its frame stops at 8,000px and scrolls inside.
-    "@media not all and (pointer: coarse){" +
-      // The root's only, so the page's own scroll areas keep theirs.
-      "html::-webkit-scrollbar{display:none!important}" +
+    // Under every pointer: a touch screen's root scrollbar took 8px on the
+    // frame's right and bottom, a strip of its paper at the swap (#30324).
+    // The root's only, so the page's own scroll areas keep theirs.
+    "html::-webkit-scrollbar{display:none!important}" +
       // Never in WebKit, where it would hand the scrollbar to the <iframe>.
       "@supports not selector(::-webkit-scrollbar){" +
-      "html{scrollbar-width:none!important}}}",
+      "html{scrollbar-width:none!important}}",
   );
   // It hides the bar only: scrolling stays, so a page the vh guard stopped
   // growing still reaches its end.

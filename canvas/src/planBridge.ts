@@ -1258,24 +1258,27 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
 })();`;
 
 /**
- * With a mouse or trackpad (a fine pointer) the canvas pans the page, so the
- * page's root has no scrollbar of its own (#11391). WebKit styles a frame's
- * scrollbar from its `<iframe>` when the page does not, and Terminal styles
- * every scrollbar 8px wide: so each time the frame started shorter than the
- * page, an 8px scrollbar was drawn over it, and narrowing the page by 8px
- * reflowed it to a new height, which could toggle the scrollbar without
- * end. Only the scrollbar goes: a page that stops growing still scrolls to
- * its end, and the page's own scroll areas keep theirs. `scrollbar-width` is
- * set only where `::-webkit-scrollbar` is not supported: in WebKit it turns
- * the root's pseudo off, which hands the scrollbar back to the `<iframe>`.
- * A touch screen keeps it, as its frame stops at
- * `PLAN_PAGE_TOUCH_MAX_HEIGHT` and scrolls inside.
+ * The page's root draws no scrollbar of its own, so its viewport is its box,
+ * as its Static Twin's is (#11391, #30324). With a mouse or trackpad the
+ * canvas pans the page; WebKit styles a frame's scrollbar from its
+ * `<iframe>` when the page does not, and the hosts style every scrollbar
+ * 8px wide: so each time the frame started shorter than the page, an 8px
+ * scrollbar was drawn over it, and narrowing the page by 8px reflowed it to
+ * a new height, which could toggle the scrollbar without end. On a touch
+ * screen too (#30324): a page a hair wider than its box, or a tall one its
+ * frame stops at `PLAN_PAGE_TOUCH_MAX_HEIGHT`, took those 8px on the right
+ * and the bottom, laid out 8px narrower than its twin, and showed the
+ * frame's paper through the transparent track, a strip at the twin→live
+ * swap. Only the scrollbar goes: a page still scrolls to its end (a finger,
+ * the wheel), and the page's own scroll areas keep theirs.
+ * `scrollbar-width` is set only where `::-webkit-scrollbar` is not
+ * supported: in WebKit it turns the root's pseudo off, which hands the
+ * scrollbar back to the `<iframe>`.
  */
 export const PLAN_SCROLLBAR_STYLE =
-  "@media not all and (pointer: coarse){" +
   "html::-webkit-scrollbar{display:none!important}" +
   "@supports not selector(::-webkit-scrollbar){" +
-  "html{scrollbar-width:none!important}}}";
+  "html{scrollbar-width:none!important}}";
 
 const PLAN_SCROLLBAR_TAG = `<style data-codepress-plan-scrollbar>${PLAN_SCROLLBAR_STYLE}</style>`;
 const PLAN_BRIDGE_TAG = `<script data-codepress-plan-bridge>${PLAN_BRIDGE_SCRIPT}</script>`;
