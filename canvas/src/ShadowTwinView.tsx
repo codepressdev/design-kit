@@ -44,7 +44,11 @@ const TRANSPARENT =
  * document's (the root's background, else the body's, covers the whole
  * frame however short the page is).
  */
-function paintRootBackground(host: HTMLElement, root: ShadowRoot) {
+function paintRootBackground(
+  host: HTMLElement,
+  root: ShadowRoot,
+  paper?: string,
+) {
   const view = host.ownerDocument.defaultView;
   const html = root.querySelector("cp-page-html");
   const body = root.querySelector("cp-page-body");
@@ -62,10 +66,12 @@ function paintRootBackground(host: HTMLElement, root: ShadowRoot) {
   const found = paints(html) ?? paints(body);
   if (!found) {
     // #30019: a frame whose scheme is not the canvas's draws its own
-    // canvas colour behind a page that paints none; the same scheme, none.
+    // canvas colour behind a page that paints none; the same scheme, none,
+    // so its host's paper shows (#30289).
     const own = canvasColour(html, view);
     if (own && own !== canvasColour(host, view))
       host.style.backgroundColor = own;
+    else if (paper) host.style.backgroundColor = paper;
     return;
   }
   host.style.backgroundColor = found.color;
@@ -149,6 +155,10 @@ export interface ShadowTwinProps extends Omit<
   hold?: boolean;
   /** Where the page and its areas were scrolled, from its snapshot. */
   scroll?: PlanScrollState | null;
+  /** #30289: the paper its live frame is drawn on (a CSS colour), drawn
+   *  behind a page that paints no background where the frame's shows: not
+   *  the host's `style`, whose background the twin paints itself. */
+  paper?: string;
   /** The page's own size as the twin lays it out (CSS px), whenever it
    *  changes; a zero height (nothing laid out) is not said. */
   onSize?: (size: { width: number; height: number }) => void;
@@ -172,6 +182,7 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       covered = false,
       hold = false,
       scroll = null,
+      paper,
       onSize,
       onDrawn,
       style,
@@ -186,6 +197,8 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
     onSizeRef.current = onSize;
     const onDrawnRef = useRef(onDrawn);
     onDrawnRef.current = onDrawn;
+    const paperRef = useRef(paper);
+    paperRef.current = paper;
     const setRef = useCallback(
       (element: HTMLDivElement | null) => {
         hostRef.current = element;
@@ -223,7 +236,7 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
       renderTwin(root, compileCached(html, boxWidth, boxHeight));
       drawnRef.current = { html, key };
-      paintRootBackground(host, root);
+      paintRootBackground(host, root, paperRef.current);
       onDrawnRef.current?.(html);
       measure();
     }, [html, boxWidth, boxHeight, covered, hold, measure]);
@@ -251,9 +264,16 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       const host = hostRef.current;
       if (!host) return;
       return onThemeChange(host.ownerDocument, () => {
-        if (host.shadowRoot) paintRootBackground(host, host.shadowRoot);
+        if (host.shadowRoot)
+          paintRootBackground(host, host.shadowRoot, paperRef.current);
       });
     }, []);
+    // A new paper on a twin already drawn.
+    useEffect(() => {
+      const host = hostRef.current;
+      if (host?.shadowRoot && drawnRef.current)
+        paintRootBackground(host, host.shadowRoot, paper);
+    }, [paper]);
     useEffect(() => {
       const box =
         hostRef.current?.shadowRoot?.querySelector("[data-cp-twin-box]");

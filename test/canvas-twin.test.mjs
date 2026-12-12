@@ -16,6 +16,7 @@ const {
   compileTwinCss,
   isScriptRenderedHtml,
   isRiskyUrl,
+  planPagePaper,
   sanitizeTwinMarkup,
   twinDrawsSomething,
   twinFixedToAbsolute,
@@ -125,6 +126,93 @@ test(":root, html and body (themes included) follow the stand-ins at the same sp
   // The base layer comes first, the inert override last.
   assert.match(twin.css, /^@layer cp-page-base\{/);
   assert.ok(twin.css.endsWith(TWIN_INERT_CSS));
+});
+
+test("a live page frame takes white paper unless its page may be dark, by its meta or a root color-scheme rule, which then draws its own backdrop as its twin does (#30289)", () => {
+  const WHITE = { backgroundColor: "#fff" };
+  // The page box's colour, the one its twin shows through.
+  const BOX = { backgroundColor: "var(--cpc-background, transparent)" };
+  const page = (head, html = "<html>") =>
+    planPagePaper(
+      `<!doctype html>${html}<head>${head}</head><body><p>Hi</p></body></html>`,
+    );
+  // No text (a URL alone): white, as before.
+  for (const none of [undefined, null, ""])
+    assert.deepEqual(planPagePaper(none), WHITE);
+  // Light or unstated: white, so a host whose dark theme sets no scheme
+  // still draws black on white (#29251).
+  assert.deepEqual(page(""), WHITE);
+  assert.deepEqual(page('<meta name="color-scheme" content="light">'), WHITE);
+  assert.deepEqual(
+    page('<meta name="color-scheme" content="only light">'),
+    WHITE,
+  );
+  assert.deepEqual(
+    page("<style>:root { color-scheme: light; }</style>"),
+    WHITE,
+  );
+  // A meta the browser refuses (as `twinColorScheme` reads it) is light.
+  assert.deepEqual(
+    page('<meta name="color-scheme" content="light, dark">'),
+    WHITE,
+  );
+  assert.deepEqual(page('<meta name="color-scheme" content="normal">'), WHITE);
+  // Dark, by meta or root CSS: the page box's colour.
+  for (const head of [
+    '<meta name="color-scheme" content="dark">',
+    '<meta name="Color-Scheme" content="light dark">',
+    '<meta name="color-scheme" content="only dark">',
+    "<style>:root { color-scheme: dark; }</style>",
+    "<style>html{color-scheme:light dark !important}</style>",
+    "<style>body { margin: 0 }\n:root, .x { --c: 1; color-scheme: dark }</style>",
+  ])
+    assert.deepEqual(page(head), BOX, head);
+  // The root rule wins over the meta, the last one over earlier ones.
+  assert.deepEqual(
+    page(
+      '<meta name="color-scheme" content="dark"><style>:root{color-scheme:light}</style>',
+    ),
+    WHITE,
+  );
+  assert.deepEqual(
+    page(
+      '<meta name="color-scheme" content="light"><style>:root{color-scheme:dark}</style>',
+    ),
+    BOX,
+  );
+  assert.deepEqual(
+    page(
+      "<style>:root{color-scheme:dark}</style><style>html{color-scheme:light}</style>",
+    ),
+    WHITE,
+  );
+  // Dark only sometimes (a class on <html>, a media query): it may be dark,
+  // and white paper behind a dark page is what breaks, so the box's colour.
+  for (const head of [
+    "<style>html.dark { color-scheme: dark; }</style>",
+    '<style>:root[data-theme="dark"] { color-scheme: dark; }</style>',
+    "<style>@media (prefers-color-scheme: dark) { :root { color-scheme: dark; } }</style>",
+    '<style media="(prefers-color-scheme: dark)">:root { color-scheme: dark; }</style>',
+  ])
+    assert.deepEqual(page(head), BOX, head);
+  // The root's own style attribute wins over its rules.
+  assert.deepEqual(page("", '<html style="color-scheme: dark">'), BOX);
+  assert.deepEqual(
+    page(
+      "<style>html.dark{color-scheme:dark}</style>",
+      '<html class="dark" style="color-scheme:light">',
+    ),
+    WHITE,
+  );
+  // Not the root's: a descendant, another element, a comment, another
+  // property's name.
+  for (const head of [
+    "<style>html body { color-scheme: dark; }</style>",
+    "<style>body, .card { color-scheme: dark; }</style>",
+    "<style>:root { /* color-scheme: dark; */ color: red; }</style>",
+    "<style>:root { --color-scheme: dark; }</style>",
+  ])
+    assert.deepEqual(page(head), WHITE, head);
 });
 
 test("a twin's root starts light, as a frame's document does, unless the page's color-scheme meta asks for another (#30019)", () => {

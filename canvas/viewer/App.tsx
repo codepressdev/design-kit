@@ -26,6 +26,7 @@ import {
 } from "../src/PlanCanvas.tsx";
 import { PlanSkeleton } from "../src/parts.tsx";
 import { injectPlanBridge } from "../src/planBridge.ts";
+import { planPagePaper } from "../src/shadowTwin.ts";
 import { CanvasBar } from "./Bar.tsx";
 import {
   addFile,
@@ -52,8 +53,9 @@ import {
 } from "./model.ts";
 import { CanvasToolbar } from "./Toolbar.tsx";
 
-/** What a page with no background of its own is drawn on. */
-const PAGE_PAPER: CSSProperties = { backgroundColor: "#fff" };
+/** What a link page's frame (another site, its scheme unknown) is drawn on;
+ *  a page of ours takes its own (`planPagePaper`, #30289). */
+const SITE_PAPER: CSSProperties = planPagePaper(null);
 
 /** How long a notice stays. */
 const NOTICE_MS = 4_000;
@@ -237,7 +239,7 @@ function PageAlone({
           sandbox="allow-scripts"
           srcDoc={doc.html}
           referrerPolicy="no-referrer"
-          style={PAGE_PAPER}
+          style={planPagePaper(doc.html)}
           className="cpv-alone-frame"
           data-testid="canvas-page-alone-frame"
         />
@@ -537,7 +539,10 @@ export function App({ config }: { config: ViewerConfig }) {
           // not in the live pool, so a folder of 50 pages holds a few frames.
           // A link page, or one still loading or failed, has no frame of
           // ours: drawn as before, so its card takes the pointer.
-          ...(page.kind !== "link" && ready ? { html: ready.html } : {}),
+          // Its twin is drawn on its frame's paper (#30289).
+          ...(page.kind !== "link" && ready
+            ? { html: ready.html, paper: planPagePaper(ready.html) }
+            : {}),
           actions: (
             <>
               <CopyPageLink
@@ -575,7 +580,7 @@ export function App({ config }: { config: ViewerConfig }) {
               return (
                 <iframe
                   ref={frame.ref}
-                  style={{ ...frame.style, ...frame.reveal, ...PAGE_PAPER }}
+                  style={{ ...frame.style, ...frame.reveal, ...SITE_PAPER }}
                   onLoad={frame.onLoad}
                   title={page.title}
                   src={page.url}
@@ -596,7 +601,11 @@ export function App({ config }: { config: ViewerConfig }) {
               return (
                 <iframe
                   ref={frame.ref}
-                  style={{ ...frame.style, ...frame.reveal, ...PAGE_PAPER }}
+                  style={{
+                    ...frame.style,
+                    ...frame.reveal,
+                    ...planPagePaper(ready.html),
+                  }}
                   onLoad={frame.onLoad}
                   title={page.title}
                   sandbox="allow-scripts"

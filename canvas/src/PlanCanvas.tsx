@@ -96,6 +96,7 @@ import {
   isScriptRenderedHtml,
   twinDrawsSomething,
   twinElementAt,
+  type PlanPagePaper,
 } from "./shadowTwin.ts";
 import { ShadowTwin } from "./ShadowTwinView.tsx";
 import {
@@ -151,6 +152,10 @@ export interface PlanCanvasPage {
    * frame mounted near the view ("Tap to load" on a touch screen).
    */
   html?: string | null;
+  /** #30289: the paper the host draws this page's live frame on
+   *  (`planPagePaper`): its twin is drawn on the same, under a page that
+   *  paints no background of its own, so the two look the same. */
+  paper?: PlanPagePaper | null;
   /** #30016: keep this page's frame in the live pool (while it is being
    *  hand-edited, say). */
   pinnedLive?: boolean;
@@ -3285,6 +3290,7 @@ function CanvasPage({
       {twin ? (
         <ShadowTwin
           html={twin.html}
+          paper={page.paper?.backgroundColor}
           width={width}
           height={height}
           referenceHeight={viewport?.height ?? twinReference}

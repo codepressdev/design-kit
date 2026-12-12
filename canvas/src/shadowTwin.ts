@@ -758,6 +758,118 @@ export function twinColorScheme(content: string): string {
   return `${first}${kept.join(" ")}${last}`;
 }
 
+/** The paper a live page frame is drawn on (`planPagePaper`). */
+export interface PlanPagePaper {
+  backgroundColor?: string;
+}
+
+const WHITE_PAPER: PlanPagePaper = { backgroundColor: "#fff" };
+/** The page box's own colour (`.cpc-bg-background`), where the canvas
+ *  defines it; outside a canvas (a page alone), none. */
+const BOX_PAPER: PlanPagePaper = {
+  backgroundColor: "var(--cpc-background, transparent)",
+};
+
+/**
+ * The style a host gives a live page's `<iframe>` behind its page (#30289),
+ * so the frame draws what its Static Twin does.
+ *
+ * - A page with no text (a URL-only frame) and a light or unstated one: white
+ *   paper, as before (#29251). On a host whose dark theme sets no
+ *   `color-scheme` (Terminal's), its frame would otherwise be transparent and
+ *   draw black text on the dark box.
+ * - A page that may be dark (`pageMayBeDark`): the page box's own colour,
+ *   the one its twin shows through. The browser draws that page's own canvas
+ *   colour over it on a host of another scheme, and nothing on one of the
+ *   same, which is what the twin draws (`paintRootBackground`). White paper
+ *   showed through a dark page on a dark host as white text on white; paper
+ *   in the page's `Canvas` would be the browser's dark, not the box; and no
+ *   paper leaves the frame transparent, where Chromium and WebKit draw light
+ *   words heavier than the twin's, drawn over the opaque box.
+ */
+export function planPagePaper(html: string | null | undefined): PlanPagePaper {
+  return html && pageMayBeDark(html) ? BOX_PAPER : WHITE_PAPER;
+}
+
+const ROOT_SELECTOR = /^\s*(?::root|html)\s*$/i;
+/** `:root` or `html` qualified (`html.dark`, `:root[data-theme=dark]`). */
+const QUALIFIED_ROOT_SELECTOR = /^\s*(?::root|html)[.#[:][^\s>+~]*\s*$/i;
+
+/** The `color-scheme` values a declaration block sets, in order. */
+function colorSchemesIn(block: string): string[] {
+  return [...block.matchAll(/(?:^|[{;])\s*color-scheme\s*:\s*([^;}]*)/gi)].map(
+    (match) => twinColorScheme(match[1]!.replace(/!\s*important\s*$/i, "")),
+  );
+}
+
+const takesDark = (scheme: string) => scheme.split(" ").includes("dark");
+
+/**
+ * Whether a page's document may take a dark scheme, read as the twin reads it
+ * (`twinColorScheme`): its scheme is the root's `color-scheme` (an inline
+ * `<html style>`, else the last top-level `:root` or `html` rule), else its
+ * `color-scheme` meta; and a root rule that only sometimes applies (a class
+ * on `<html>`, a media query) may make it dark.
+ */
+function pageMayBeDark(html: string): boolean {
+  const tags = [...scanHtmlTags(html)];
+  let declared: string | undefined;
+  let sometimes = false;
+  const walk = (nodes: CssNode[], conditional: boolean) => {
+    for (const node of nodes) {
+      if (node.type === "wrapper") walk(node.children, true);
+      if (node.type !== "rule") continue;
+      const parts = selectorParts(node.prelude);
+      const always = !conditional && parts.some((p) => ROOT_SELECTOR.test(p));
+      const root = parts.some(
+        (p) => ROOT_SELECTOR.test(p) || QUALIFIED_ROOT_SELECTOR.test(p),
+      );
+      if (!root) continue;
+      for (const scheme of colorSchemesIn(node.text.slice(node.prelude.length)))
+        if (always) declared = scheme;
+        else sometimes ||= takesDark(scheme);
+    }
+  };
+  for (const [n, tag] of tags.entries()) {
+    const next = tags[n + 1];
+    if (tag.closing || tag.name !== "style") continue;
+    if (next?.closing !== true || next.name !== "style") continue;
+    const css = html
+      .slice(tag.end, next.start)
+      .replace(/\/\*[\s\S]*?\*\//g, "");
+    const media = tag.attributes.some((a) => a.name === "media");
+    walk(parseCssList(css, 0, css.length), media);
+  }
+  const htmlTag = tags.find((tag) => !tag.closing && tag.name === "html");
+  const inline = colorSchemesIn(
+    decodeEntities(
+      htmlTag?.attributes.find((a) => a.name === "style")?.value ?? "",
+    ),
+  ).at(-1);
+  if (inline !== undefined) return takesDark(inline);
+  if (sometimes) return true;
+  if (declared !== undefined) return takesDark(declared);
+  const meta = tags.find(
+    (tag) =>
+      !tag.closing &&
+      tag.name === "meta" &&
+      tag.attributes.some(
+        (a) =>
+          a.name === "name" &&
+          decodeEntities(a.value ?? "")
+            .trim()
+            .toLowerCase() === "color-scheme",
+      ),
+  );
+  return takesDark(
+    twinColorScheme(
+      decodeEntities(
+        meta?.attributes.find((a) => a.name === "content")?.value ?? "",
+      ),
+    ),
+  );
+}
+
 // ── HTML ───────────────────────────────────────────────────────────────────
 
 /** A tag rebuilt from its kept attributes, each value double-quoted, and

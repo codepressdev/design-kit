@@ -13,6 +13,9 @@
  *   its DOM as its twin (Chromium, touch);
  * - a twin and its live frame draw the same pixels (Chromium, 1280 × 800
  *   and 390 × 844);
+ * - with the hosts' paper (`planPagePaper`), a design that paints no
+ *   background, plain or dark by meta or CSS, is drawn the same as a twin and
+ *   live on a dark, an unschemed dark and a light canvas (#30289);
  * - in WebKit, a first tap on a twin's text field types (the proxy field,
  *   #30096): its caret, a script's reformatting, a composition, the hand-off
  *   to the frame and an editor's fallback; Chromium keeps its direct focus.
@@ -37,20 +40,35 @@ after(() => rmSync(scratch, { recursive: true, force: true }));
 const ENTRY = `
 import { createRoot } from "react-dom/client";
 import { PlanCanvas, usePlanCanvasView } from ${JSON.stringify(join(root, "canvas/src/react.ts"))};
-import { injectPlanBridge } from ${JSON.stringify(join(root, "canvas/src/index.ts"))};
+import { injectPlanBridge, planPagePaper } from ${JSON.stringify(join(root, "canvas/src/index.ts"))};
+
+/** The paper a host draws a page's frame on: none (this harness's own),
+ *  the hosts' fixed white of before #30289 (their twins on none), or the
+ *  page's own, its twin's too (planPagePaper). */
+const paperOf = (paper, html) =>
+  paper === "page"
+    ? planPagePaper(html)
+    : paper === "white"
+      ? { backgroundColor: "#fff" }
+      : (paper ?? {});
 
 function Host({ config }) {
   const view = usePlanCanvasView();
   window.__view = view;
   const pages = config.pages.map((page) => ({
     ...page,
+    ...(config.paper === "page" ? { paper: planPagePaper(page.html) } : {}),
     render: (frame) => (
       <iframe
         ref={frame.ref}
         title={page.key}
         srcDoc={injectPlanBridge(page.html)}
         sandbox="allow-scripts"
-        style={{ ...frame.style, ...frame.reveal }}
+        style={{
+          ...frame.style,
+          ...frame.reveal,
+          ...paperOf(config.paper, page.html),
+        }}
         onLoad={frame.onLoad}
       />
     ),
@@ -120,15 +138,18 @@ const sharedPage = (label) =>
  * A canvas mounted with `config`, at 100% with its corner at the canvas's;
  * `before`, if given, runs on the page first (its theme, say).
  */
-async function mount(page, config, before) {
+async function mount(page, config, before, scale = 1) {
   await page.goto(pageUrl);
   await before?.();
   await page.evaluate((c) => window.__mount(c), config);
   await page.waitForSelector('[data-testid="plan-canvas"]');
-  await page.evaluate(() =>
-    window.__view.update(() => ({ fit: false, scale: 1, x: 0, y: 0 })),
+  await page.evaluate(
+    (s) => window.__view.update(() => ({ fit: false, scale: s, x: 0, y: 0 })),
+    scale,
   );
-  await page.waitForSelector('[data-testid="plan-canvas"][data-scale="1"]');
+  await page.waitForSelector(
+    `[data-testid="plan-canvas"][data-scale="${scale}"]`,
+  );
 }
 
 /** In page: what a twin's element computes, by the page key and selector. */
@@ -489,6 +510,165 @@ for (const [name, engine] of [
           );
           assert.notEqual(twins.plain.backdrop, "20,20,20");
         } else assert.notEqual(twins.meta.backdrop, "255,255,255");
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+// #30289: designs that paint no background, each with its own scheme.
+const PAPER_PAGES = [
+  ["plain", ""],
+  ["meta", '<meta name="color-scheme" content="dark">'],
+  ["both", '<meta name="color-scheme" content="light dark">'],
+  ["css", "<style>:root { color-scheme: dark; }</style>"],
+].map(([key, head], n) => ({
+  key,
+  title: key,
+  html: `<!doctype html><html><head>${head}</head><body><p id="p">Words</p></body></html>`,
+  viewport: { width: 320, height: 200 },
+  placement: { x: n * 360, y: 0 },
+}));
+
+/**
+ * In page: a host whose dark theme sets no `color-scheme` (Terminal's): its
+ * page box dark, its scheme left light.
+ */
+const unschemedDarkHost = (page) =>
+  page.evaluate(() => {
+    const theme = document.createElement("style");
+    theme.textContent = ".cpc-canvas { --cpc-background: rgb(20, 20, 20); }";
+    document.head.append(theme);
+  });
+
+/**
+ * In page, for each of `pages`: the colour at its box's empty corner and its
+ * words' colour, as its twin (`live` false) or its live frame draws them.
+ */
+async function drawnAs(page, pages, live) {
+  const out = {};
+  for (const { key } of pages) {
+    await page.waitForSelector(
+      live
+        ? `[data-page-key="${key}"][data-revealed="true"]`
+        : `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]`,
+    );
+    const text = live
+      ? await (
+          await (await page.$(`iframe[title="${key}"]`)).contentFrame()
+        ).$eval("#p", (p) => getComputedStyle(p).color)
+      : await page.evaluate(
+          (k) =>
+            getComputedStyle(
+              document
+                .querySelector(
+                  `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+                )
+                .shadowRoot.querySelector("#p"),
+            ).color,
+          key,
+        );
+    // Its words, as drawn: the box's top-left corner, where they are.
+    const box = await page.locator(`[data-page-key="${key}"]`).boundingBox();
+    const words = (
+      await page.screenshot({
+        clip: {
+          x: box.x,
+          y: box.y,
+          width: Math.round(box.width * 0.4),
+          height: Math.round(box.height * 0.3),
+        },
+      })
+    ).toString("base64");
+    out[key] = { backdrop: await cornerColour(page, key), text, words };
+  }
+  return out;
+}
+
+for (const [name, engine] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+]) {
+  test(`${name}: with the hosts' paper, a design that paints no background looks the same as a twin and live on a dark, an unschemed dark and a light canvas; a dark one is not white live and its words keep their weight, a plain one is white wherever the host sets no scheme, and a light canvas draws as before (#30289)`, async () => {
+    const browser = await engine.launch();
+    try {
+      for (const host of ["dark", "unschemed", "light"]) {
+        const page = await browser.newPage({
+          viewport: { width: 1600, height: 600 },
+          colorScheme: host === "light" ? "light" : "dark",
+        });
+        const theme = () =>
+          host === "dark"
+            ? schemeHost(page, "dark")
+            : host === "unschemed"
+              ? unschemedDarkHost(page)
+              : undefined;
+        const draw = async (paper, live, scale = 1) => {
+          await mount(
+            page,
+            {
+              pool: live ? 6 : 0,
+              paper,
+              pages: PAPER_PAGES.map((p) => ({ ...p, pinnedLive: live })),
+            },
+            theme,
+            scale,
+          );
+          const drawn = await drawnAs(page, PAPER_PAGES, live);
+          const words = {};
+          for (const key of Object.keys(drawn)) {
+            words[key] = drawn[key].words;
+            delete drawn[key].words;
+          }
+          return { seen: drawn, words };
+        };
+        const { seen: twins } = await draw("page", false);
+        const { seen: lives } = await draw("page", true);
+        const WHITE = { backdrop: "255,255,255", text: "rgb(0, 0, 0)" };
+        if (host === "unschemed")
+          // #29251 stays fixed, twin and live: a plain design is black on
+          // white where the host's dark theme sets no scheme.
+          assert.deepEqual(
+            { twin: twins.plain, live: lives.plain },
+            { twin: WHITE, live: WHITE },
+            `${host}: plain`,
+          );
+        assert.deepEqual(twins, lives, `${host} canvas: twin and live`);
+        if (host === "dark") {
+          // The dark designs are the dark box's, white words on it.
+          for (const key of ["meta", "both", "css"])
+            assert.deepEqual(
+              lives[key],
+              { backdrop: "20,20,20", text: "rgb(255, 255, 255)" },
+              `${host}: ${key}`,
+            );
+          assert.deepEqual(lives.plain, WHITE, `${host}: plain`);
+        }
+        // The words keep their weight when they go live: a transparent frame
+        // draws them heavier than the twin, which draws them over the opaque
+        // box (at half size, 26–42% more ink). The ink, not a pixel count, is
+        // compared: how a machine antialiases text can differ between a frame
+        // and its twin without changing its weight.
+        const twinWords = (await draw("page", false, 0.5)).words;
+        const liveWords = (await draw("page", true, 0.5)).words;
+        for (const key of Object.keys(twinWords)) {
+          const ratio =
+            (await wordsInk(page, liveWords[key])) /
+            (await wordsInk(page, twinWords[key]));
+          assert.ok(
+            Math.abs(ratio - 1) < 0.1,
+            `${host}: ${key}'s words carry ${ratio.toFixed(3)}× their twin's ink live`,
+          );
+        }
+        if (host === "light")
+          // As with the fixed white paper of before.
+          assert.deepEqual(
+            lives,
+            (await draw("white", true)).seen,
+            "light: as before",
+          );
+        await page.close();
       }
     } finally {
       await browser.close();
@@ -1649,6 +1829,35 @@ for (const [engine, launcher] of [
       await browser.close();
     }
   });
+
+/**
+ * In page: how much ink the words in a crop carry against the crop's own
+ * backdrop (its bottom-right pixel): the summed lightness difference of the
+ * pixels that differ from it. A heavier stroke carries more, whichever way
+ * the text is antialiased.
+ */
+async function wordsInk(page, png) {
+  return page.evaluate(async (data) => {
+    const img = new Image();
+    img.src = `data:image/png;base64,${data}`;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = img.width;
+    canvas.height = img.height;
+    const context = canvas.getContext("2d");
+    context.drawImage(img, 0, 0);
+    const p = context.getImageData(0, 0, img.width, img.height).data;
+    const lightness = (i) =>
+      (p[i] * 299 + p[i + 1] * 587 + p[i + 2] * 114) / 1000;
+    const backdrop = lightness(p.length - 4);
+    let ink = 0;
+    for (let i = 0; i < p.length; i += 4) {
+      const d = Math.abs(lightness(i) - backdrop);
+      if (d > 24) ink += d;
+    }
+    return ink;
+  }, png);
+}
 
 /** The share of pixels that differ by more than `tolerance` in any channel
  *  between two PNG screenshots of the same size, decoded in the page. */
