@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.14
+
+### Patch Changes
+
+- 77bcb77: Plan canvas: a design whose Static Twin has not drawn yet is no longer a bare box in the canvas's background colour (black in a dark theme). It shows its title (cut with an ellipsis when long), "Drawing…" and skeleton rows, at the screen's size whatever the zoom, on a paper a step off the background. Its twin fades in over it in 150 ms, or at once when the person asks for reduced motion. With a mouse or trackpad, twins of designs just panned past stay drawn until they are two viewports away; touch screens keep their windows as before.
+
 ## 0.26.13
 
 ### Patch Changes
