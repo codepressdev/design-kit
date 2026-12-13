@@ -601,14 +601,52 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       return text;
     } catch (error) { return ""; }
   }
+  // #30585: an element's open shadow root (a kit figure's) as the
+  // declarative \`<template shadowrootmode="open">\` it was written as, so the
+  // snapshot, and the twin drawn from it, keep it. Nested ones too.
+  function shadowMarkup(shadow) {
+    var box = document.createElement("div");
+    var adopted = shadow.adoptedStyleSheets || [], text = "";
+    for (var a = 0; a < adopted.length; a++) text += rulesOf(adopted[a]);
+    if (text) {
+      var sheet = document.createElement("style");
+      sheet.textContent = text;
+      box.appendChild(sheet);
+    }
+    for (var c = shadow.firstChild; c; c = c.nextSibling)
+      box.appendChild(c.cloneNode(true));
+    var inner = [], live = shadow.querySelectorAll("*"),
+      copy = box.getElementsByTagName("*"), skip = text ? 1 : 0;
+    if (live.length + skip === copy.length)
+      for (var n = 0; n < live.length; n++)
+        if (live[n].shadowRoot) inner.push([copy[n + skip], live[n].shadowRoot]);
+    embedShadows(inner);
+    var drop = box.querySelectorAll("script");
+    for (var d = 0; d < drop.length; d++)
+      if (drop[d].parentNode) drop[d].parentNode.removeChild(drop[d]);
+    return box.innerHTML;
+  }
+  // Each [copy, shadow root] pair's template, first in its copy. Put in last:
+  // the copy's element indexes are read before (\`reflect\`, the focus look).
+  function embedShadows(pairs) {
+    for (var n = 0; n < pairs.length; n++) {
+      var template = document.createElement("template");
+      template.setAttribute("shadowrootmode", "open");
+      try { template.innerHTML = shadowMarkup(pairs[n][1]); } catch (error) { continue; }
+      pairs[n][0].insertBefore(template, pairs[n][0].firstChild);
+    }
+  }
   function serialize() {
     var root = document.documentElement;
     if (!root) return null;
     var clone = root.cloneNode(true);
     var live = root.getElementsByTagName("*"), copy = clone.getElementsByTagName("*");
-    var swaps = [];
+    var swaps = [], shadows = [];
     if (live.length === copy.length)
-      for (var n = 0; n < live.length; n++) reflect(live[n], copy[n], swaps);
+      for (var n = 0; n < live.length; n++) {
+        reflect(live[n], copy[n], swaps);
+        if (live[n].shadowRoot) shadows.push([copy[n], live[n].shadowRoot]);
+      }
     // The canvas proxy's focus look (#30096) is never the page's own.
     if (proxy && proxy.looks.length && live.length === copy.length)
       for (var k = proxy.looks.length - 1; k >= 0; k--) {
@@ -660,6 +698,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       var head = clone.querySelector("head") || clone;
       head.appendChild(style);
     }
+    embedShadows(shadows);
     return "<!doctype html>" + clone.outerHTML;
   }
   function snapshot() {

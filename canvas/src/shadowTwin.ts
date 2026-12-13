@@ -27,6 +27,11 @@
  *   `will-change` are off while the page is a twin (WebKit's compositor);
  * - scripts, frames, plugins, `<meta>`, `<base>`, handlers and
  *   `javascript:` URLs are dropped, as text and again in the parsed tree;
+ * - a kit figure (`kit figure --page`, #30585), a declarative shadow root
+ *   (`<template shadowrootmode>`, its host's first element child), is kept,
+ *   swept by the same rules, and attached by hand as a nested shadow root
+ *   (`renderTwin`); its CSS, isolated at the figure's box by the kit, is
+ *   left as it is. Every other `<template>` goes with its content;
  * - one constructable `CSSStyleSheet` per distinct transformed CSS is shared
  *   by every twin that uses it (`twinSheet`), and `@font-face` rules, which a
  *   shadow root does not load, go once into the document's head.
@@ -891,10 +896,12 @@ function writeTag(
   return `<${name}${attrs}${selfClosing ? "/" : ""}>`;
 }
 
-/** What a twin keeps of one element's attributes; values as written. */
+/** What a twin keeps of one element's attributes; values as written. `box`
+ *  null: inside a kit figure, whose inline styles the kit already sized to
+ *  the figure's box, so they are only quieted. */
 function keptAttributes(
   tag: HtmlTag,
-  box: TwinBox,
+  box: TwinBox | null,
 ): { name: string; value: string | null }[] {
   const kept: { name: string; value: string | null }[] = [];
   for (const attribute of tag.attributes) {
@@ -915,9 +922,10 @@ function keptAttributes(
     )
       continue;
     if (name === "style" && value !== null) {
+      const style = decodeEntities(value);
       kept.push({
         name,
-        value: escapeAttr(twinInlineStyle(decodeEntities(value), box)),
+        value: escapeAttr(box ? twinInlineStyle(style, box) : quietCss(style)),
       });
       continue;
     }
@@ -931,6 +939,79 @@ function keptAttributes(
   return kept;
 }
 
+/** Elements that hold nothing, so a `<template>` after one is its sibling. */
+const VOID_TAGS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+/** Elements `attachShadow` takes as a host (and any custom element). */
+const SHADOW_HOSTS = new Set([
+  "article",
+  "aside",
+  "blockquote",
+  "div",
+  "footer",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "header",
+  "main",
+  "nav",
+  "p",
+  "section",
+  "span",
+]);
+
+const canHostShadow = (name: string) =>
+  SHADOW_HOSTS.has(name) || /^[a-z][a-z0-9._]*-[a-z0-9._-]*$/.test(name);
+
+const isShadowRootMode = (value: string | null | undefined) =>
+  value != null && /^(?:open|closed)$/i.test(decodeEntities(value).trim());
+
+/**
+ * Whether the `<template>` at `tags[n]` is a kit figure's declarative shadow
+ * root (#30585): `shadowrootmode` open or closed, the first element child of
+ * a host that can take a shadow root, and closed by the next tag (the scanner
+ * steps over a template's content).
+ */
+function isFigureTemplateTag(html: string, tags: HtmlTag[], n: number) {
+  const tag = tags[n]!;
+  const host = tags[n - 1];
+  const close = tags[n + 1];
+  if (
+    !isShadowRootMode(
+      tag.attributes.find((a) => a.name === "shadowrootmode")?.value,
+    )
+  )
+    return false;
+  if (!host || host.closing || host.selfClosing || VOID_TAGS.has(host.name))
+    return false;
+  if (!canHostShadow(host.name)) return false;
+  if (close?.closing !== true || close.name !== "template") return false;
+  return (
+    html
+      .slice(host.end, tag.start)
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .trim() === ""
+  );
+}
+
 /**
  * A page's body markup for its twin (#30016): scripts, frames, plugins,
  * `<meta>`, `<base>`, `<link>`, `<style>` (its CSS is the twin's sheet),
@@ -938,8 +1019,19 @@ function keptAttributes(
  * viewport units as px of `box`, and fixed as absolute. Text between tags is
  * kept exactly. The twin sweeps the parsed tree again (`sanitizeTwinTree`),
  * which is what holds against markup this reading takes differently.
+ *
+ * A kit figure's `<template shadowrootmode>` (#30585) is kept, as
+ * `shadowrootmode="open"`, with its content swept the same way except that
+ * its `<style>` stays (quieted, not rewritten) and its inline styles keep
+ * their lengths: the kit isolated both at the figure's box. Any other
+ * `<template>` goes with its content.
  */
 export function sanitizeTwinMarkup(html: string, box: TwinBox): string {
+  return sanitizeMarkup(html, box);
+}
+
+/** `sanitizeTwinMarkup`; `box` null for a kit figure's content. */
+function sanitizeMarkup(html: string, box: TwinBox | null): string {
   let out = "";
   let at = 0;
   let skipUntil: { name: string; depth: number } | null = null;
@@ -964,11 +1056,30 @@ export function sanitizeTwinMarkup(html: string, box: TwinBox): string {
       continue;
     }
     const next = tags[n + 1];
+    if (tag.name === "template" && isFigureTemplateTag(html, tags, n)) {
+      const content = html.slice(tag.end, next!.start);
+      out += `<template shadowrootmode="open">${sanitizeMarkup(content, null)}</template>`;
+      at = next!.end;
+      n += 1;
+      continue;
+    }
     const rawText =
       RAW_TEXT.has(tag.name) &&
       next?.closing === true &&
       next.name === tag.name &&
       /<[a-z!/?]/i.test(html.slice(tag.end, next.start));
+    if (
+      box === null &&
+      tag.name === "style" &&
+      !rawText &&
+      next?.closing === true &&
+      next.name === "style"
+    ) {
+      out += `<style>${quietCss(html.slice(tag.end, next.start))}</style>`;
+      at = next.end;
+      n += 1;
+      continue;
+    }
     if (DROPPED_WITH_CONTENT.has(tag.name) || rawText) {
       const selfClosing = /\/\s*>$/.test(html.slice(tag.start, tag.end));
       if (
@@ -1006,19 +1117,33 @@ const VISUAL_TAGS = new Set([
 ]);
 
 /** Whether body markup (already a twin's) draws anything: text, or an
- *  element that draws without text, or one styled to show a box. */
+ *  element that draws without text, or one styled to show a box. A kit
+ *  figure's content counts as the page's (#30585); its CSS is no text. */
 export function hasVisibleContent(markup: string): boolean {
+  let text = "";
+  let at = 0;
+  let inside: string | null = null;
   for (const tag of scanHtmlTags(markup)) {
+    if (inside === null) text += markup.slice(at, tag.start);
+    else if (
+      inside === "template" &&
+      hasVisibleContent(markup.slice(at, tag.start))
+    )
+      return true;
+    at = tag.end;
+    inside = null;
     if (tag.closing) continue;
+    if (tag.name === "template" || tag.name === "style") inside = tag.name;
     if (VISUAL_TAGS.has(tag.name)) return true;
     const style = tag.attributes.find((a) => a.name === "style")?.value ?? "";
     if (/\b(?:background|border|box-shadow|outline)\s*:/i.test(style))
       return true;
   }
-  const text = decodeEntities(
-    markup.replace(/<!--[\s\S]*?-->/g, "").replace(/<[^>]*>/g, ""),
-  ).replace(/[\s ​]+/g, "");
-  return text.length > 0;
+  if (inside === null) text += markup.slice(at);
+  const visible = decodeEntities(
+    text.replace(/<!--[\s\S]*?-->/g, "").replace(/<[^>]*>/g, ""),
+  ).replace(/[\s\u00a0\u200b]+/g, "");
+  return visible.length > 0;
 }
 
 /** Script `type`s a browser runs (#30016): none, a JavaScript MIME type, or
@@ -1290,14 +1415,42 @@ export function hoistTwinFonts(
   style.appendChild(doc.createTextNode(`${added.join("\n")}\n`));
 }
 
+/** Whether a parsed `<template>` is a kit figure's shadow root (#30585),
+ *  as `isFigureTemplateTag` reads one in text. */
+function isFigureTemplate(element: Element): boolean {
+  const host = element.parentElement;
+  return (
+    isShadowRootMode(element.getAttribute("shadowrootmode")) &&
+    host !== null &&
+    host.firstElementChild === element &&
+    canHostShadow(host.localName.toLowerCase())
+  );
+}
+
 /**
  * The parsed tree swept for anything that acts (#30016): what the text pass
  * keeps out, again, after the browser's own parse (SVG and MathML read some
- * text as markup that the scanner reads as text).
+ * text as markup that the scanner reads as text). A kit figure's template
+ * (#30585) stays, its content swept the same way, its `<style>` kept and
+ * quieted; any other `<template>` goes.
  */
-export function sanitizeTwinTree(root: ParentNode): void {
+export function sanitizeTwinTree(root: ParentNode, figure = false): void {
   for (const element of Array.from(root.querySelectorAll("*"))) {
     const name = element.localName.toLowerCase();
+    if (name === "template" && isFigureTemplate(element)) {
+      for (const attribute of Array.from(element.attributes))
+        element.removeAttribute(attribute.name);
+      element.setAttribute("shadowrootmode", "open");
+      sanitizeTwinTree((element as HTMLTemplateElement).content, true);
+      continue;
+    }
+    if (figure && name === "style" && element.children.length === 0) {
+      for (const attribute of Array.from(element.attributes))
+        if (attribute.name.toLowerCase() !== "media")
+          element.removeAttribute(attribute.name);
+      element.textContent = quietCss(element.textContent ?? "");
+      continue;
+    }
     if (
       DROPPED_WITH_CONTENT.has(name) ||
       (DROPPED_TAG.has(name) && name !== "html" && name !== "body")
@@ -1322,10 +1475,45 @@ export function sanitizeTwinTree(root: ParentNode): void {
   }
 }
 
+/** A kit figure's own pause (#30585): its CSS is left as the kit wrote it,
+ *  and this, after it, stops what `TWIN_INERT_CSS` stops in the page. */
+export const TWIN_FIGURE_INERT_CSS =
+  "*,*::before,*::after{animation:none !important;transition:none !important;will-change:auto !important}";
+
+/**
+ * Each kit figure's template under `root` (swept: `sanitizeTwinTree`) made
+ * its host's open shadow root by hand (#30585), as the parser would have
+ * made it: markup put in with `innerHTML` keeps a declarative shadow root as
+ * a plain `<template>`. Nested figures in turn.
+ */
+export function attachTwinFigures(root: ParentNode): void {
+  for (const template of Array.from(root.querySelectorAll("template"))) {
+    const host = template.parentElement;
+    const figure = isFigureTemplate(template);
+    template.remove();
+    if (!figure || !host || host.shadowRoot) continue;
+    let shadow: ShadowRoot;
+    try {
+      shadow = host.attachShadow({ mode: "open" });
+    } catch {
+      continue;
+    }
+    const doc = host.ownerDocument;
+    const pause = doc.createElement("style");
+    pause.textContent = TWIN_FIGURE_INERT_CSS;
+    shadow.append(
+      doc.importNode((template as HTMLTemplateElement).content, true),
+      pause,
+    );
+    attachTwinFigures(shadow);
+  }
+}
+
 /**
  * `compiled` drawn into `root` (a shadow root): its sheet adopted (or a
  * `<style>` where sheets cannot be shared), its fonts in the document, and
- * its markup parsed inert in a `<template>`, swept, then put in place.
+ * its markup parsed inert in a `<template>`, swept, then put in place, its
+ * kit figures attached as nested shadow roots (#30585).
  */
 export function renderTwin(root: ShadowRoot, compiled: CompiledTwin): void {
   const doc = root.ownerDocument;
@@ -1344,8 +1532,10 @@ export function renderTwin(root: ShadowRoot, compiled: CompiledTwin): void {
     style.textContent = `${TWIN_HOST_CSS}\n${compiled.css}`;
     nodes.push(style);
   }
-  nodes.push(doc.importNode(template.content, true));
+  const content = doc.importNode(template.content, true);
+  nodes.push(content);
   root.replaceChildren(...nodes);
+  attachTwinFigures(root);
 }
 
 /** A twin host's `content-visibility` put back after two frames (#30019). */
