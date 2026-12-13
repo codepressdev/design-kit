@@ -993,15 +993,24 @@ export function twinWindow(
  * longer `wanted` unmounts at once, and at most `perFrame` new ones mount,
  * the nearest the view's centre first, so a fling across many designs never
  * builds them all in one frame.
+ *
+ * #30586: a page `held` (on a fine pointer, a twin page within
+ * `keepWindow`) that is mounted stays mounted though no longer `wanted`, so
+ * pages just panned past stay drawn; it is never mounted for being held.
  */
 export function sliceTwinMounts(
   wanted: readonly boolean[],
   mounted: readonly boolean[],
   boxes: readonly CanvasRect[],
   visible: CanvasRect,
-  perFrame = PLAN_TWINS_PER_FRAME,
+  {
+    perFrame = PLAN_TWINS_PER_FRAME,
+    held,
+  }: { perFrame?: number; held?: readonly boolean[] } = {},
 ): boolean[] {
-  const next = wanted.map((on, index) => on && mounted[index] === true);
+  const next = wanted.map(
+    (on, index) => (on || held?.[index] === true) && mounted[index] === true,
+  );
   const centre = {
     x: visible.x + visible.width / 2,
     y: visible.y + visible.height / 2,

@@ -402,6 +402,11 @@ const schemeHost = (page, scheme) =>
   }, scheme === "dark");
 
 /** The colour drawn at a page box's empty bottom-right corner, as "r,g,b". */
+/** A page's twin once drawn and done fading in over its "Drawing…"
+ *  placeholder (#30586): its pixels are its own, not mid-fade. */
+const settledTwin = (key) =>
+  `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]:not([data-fade-in])`;
+
 async function cornerColour(page, key) {
   const box = await page.locator(`[data-page-key="${key}"]`).boundingBox();
   const png = await page.screenshot({
@@ -454,15 +459,11 @@ for (const [name, engine] of [
         );
         if (later) {
           for (const { key } of SCHEME_PAGES)
-            await page.waitForSelector(
-              `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]`,
-            );
+            await page.waitForSelector(settledTwin(key));
           await schemeHost(page, "dark");
         }
         for (const { key } of SCHEME_PAGES)
-          await page.waitForSelector(
-            `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]`,
-          );
+          await page.waitForSelector(settledTwin(key));
         const twins = await read(async (key, sel, props) => {
           const element = await page.evaluateHandle(
             ([k, s]) =>
@@ -552,7 +553,7 @@ async function drawnAs(page, pages, live) {
     await page.waitForSelector(
       live
         ? `[data-page-key="${key}"][data-revealed="true"]`
-        : `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]`,
+        : settledTwin(key),
     );
     const text = live
       ? await (
@@ -2121,10 +2122,7 @@ for (const [name, engine, width, height] of [
           await page.waitForSelector(
             '[data-page-key="d"][data-revealed="true"]',
           );
-        else
-          await page.waitForSelector(
-            '[data-page-key="d"] [data-testid="plan-canvas-twin"]',
-          );
+        else await page.waitForSelector(settledTwin("d"));
         // Its fonts loaded and two frames drawn since.
         await page.evaluate(() =>
           document.fonts.ready.then(
@@ -2407,6 +2405,10 @@ for (const [name, engine, width, height, touch] of [
                 twin.style.visibility = "visible";
               }
             });
+            // #30586: each twin done fading in over its placeholder.
+            await page.waitForFunction(
+              () => !document.querySelector("[data-fade-in]"),
+            );
             await page.evaluate(
               () =>
                 new Promise((done) =>

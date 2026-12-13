@@ -26,6 +26,7 @@ import {
   type PanZoomOps,
   type PanZoomPinch,
 } from "./usePanZoom.ts";
+import { useReducedMotion } from "./useCoarsePointer.ts";
 import {
   CANVAS_LABEL,
   CANVAS_PAD,
@@ -833,6 +834,9 @@ export function PlanCanvas({
   const drawn = resolveView(controller.view, metrics);
   const coarse = useCoarsePointer();
   const touch = coarsePointer ?? coarse;
+  // #30586: a twin fades in over its "Drawing…" placeholder, unless the
+  // person asked for less motion.
+  const reducedMotion = useReducedMotion();
   const viewportRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const insetRef = useRef<HTMLDivElement>(null);
@@ -1378,11 +1382,22 @@ export function PlanCanvas({
       )
     : boxes.map((_, index) => measured && twinBacked[index] === true);
   const [twinsMounted, setTwinsMounted] = useState<Record<string, true>>({});
+  // #30586: on a fine pointer a twin already mounted stays until its page
+  // leaves `keepWindow` (two viewports), so pages just panned past are still
+  // drawn when the view comes back; a touch screen's twins go at
+  // `twinWindow`, as its memory budget (#30019) was tuned for.
+  const twinHeld =
+    laidOut && !touch
+      ? keepWindow(boxes, visible).map(
+          (on, index) => on && twinBacked[index] === true,
+        )
+      : undefined;
   const twinSlice = sliceTwinMounts(
     twinWanted,
     pages.map((page) => twinsMounted[idOf(page)] === true),
     boxes,
     visible,
+    { held: twinHeld },
   );
   const twinSliceKey = pages
     .filter((_, index) => twinSlice[index])
@@ -2148,6 +2163,7 @@ export function PlanCanvas({
                 : undefined
             }
             engine={page.html !== undefined}
+            fadeTwin={!reducedMotion}
             twin={
               twinBacked[index] &&
               (twinSlice[index] || livePool[index] || bakingIndex === index)
@@ -2345,6 +2361,7 @@ function CanvasPage({
   layered = false,
   frameLayer = null,
   engine = false,
+  fadeTwin = true,
   twin = null,
   restore = null,
   baking = false,
@@ -2367,6 +2384,9 @@ function CanvasPage({
   /** #30016: the page takes part in the twin engine (it was given `html`,
    *  a string or null): its frame says its DOM, and is drawn over its twin. */
   engine?: boolean;
+  /** #30586: a twin that mounts where its "Drawing…" placeholder was fades
+   *  in over it; false (reduced motion), it is drawn at once. */
+  fadeTwin?: boolean;
   /** #30016: its Static Twin, drawn under its frame (and in its place when
    *  it has none): the HTML or snapshot, and the snapshot's scroll. */
   twin?: { html: string; scroll: PlanScrollState | null } | null;
@@ -2533,6 +2553,23 @@ function CanvasPage({
   const shownRef = useRef(showing);
   shownRef.current = showing;
   const twinShown = twin !== null;
+  // #30586: a page in the engine with neither twin nor frame draws its
+  // title, "Drawing…" and skeleton rows on a paper a step off the canvas's
+  // background, never a bare box. Its twin, once it mounts, fades in over
+  // that placeholder (`fading`), which goes once the fade is done.
+  const pending = engine && !mounted && !twinShown && !tapToLoad;
+  const [wasPending, setWasPending] = useState(pending);
+  const [fading, setFading] = useState(false);
+  if (pending !== wasPending) {
+    setWasPending(pending);
+    if (wasPending && twinShown && fadeTwin) setFading(true);
+  }
+  if (fading && (!twinShown || !fadeTwin)) setFading(false);
+  useEffect(() => {
+    if (!fading) return;
+    const timer = setTimeout(() => setFading(false), PLAN_TWIN_FADE_MS + 50);
+    return () => clearTimeout(timer);
+  }, [fading]);
   const bridgeSent = useRef(false);
   const sentTap = useRef<number | null>(null);
   const engineRef = useRef(engine);
@@ -3256,6 +3293,12 @@ function CanvasPage({
     </Fragment>
   );
 
+  // Hidden only where its shown frame covers all of it: not while its proxy
+  // field shows through the frame's hole (#30096). #30586: once covered, the
+  // placeholder it was fading in over goes too, so a frame that paints no
+  // background of its own never shows the placeholder through it.
+  const twinCovered = showing && mounted && !frameClip && !proxy.active;
+
   return (
     <div
       data-testid="plan-canvas-page"
@@ -3326,16 +3369,33 @@ function CanvasPage({
           movable && onGrab ? (event) => onGrab(index, event) : undefined
         }
       />
+      {pending || (fading && !twinCovered) ? (
+        <PendingPage
+          page={page}
+          width={width}
+          height={height}
+          scale={scale}
+          shown={shown}
+        />
+      ) : null}
       {twin ? (
         <ShadowTwin
           html={twin.html}
+          // #30586: mounted where its placeholder was, it fades in over it;
+          // a frame swapped over it later is not faded (as before).
+          data-fade-in={fading || undefined}
+          style={
+            fading
+              ? { animation: `cpc-fade-in ${PLAN_TWIN_FADE_MS}ms ease-out` }
+              : undefined
+          }
           paper={page.paper?.backgroundColor}
           width={width}
           height={height}
           referenceHeight={viewport?.height ?? twinReference}
           // Hidden only where its shown frame covers all of it: not while
           // its proxy field shows through the frame's hole (#30096).
-          covered={showing && mounted && !frameClip && !proxy.active}
+          covered={twinCovered}
           hold={proxy.active}
           scroll={twin.scroll}
           onSize={onTwinSize}
@@ -3409,7 +3469,7 @@ function CanvasPage({
         ) : (
           frame
         )
-      ) : twin ? null : tapToLoad ? (
+      ) : twin || pending ? null : tapToLoad ? (
         <TapToLoad
           page={page}
           waiting={waiting}
@@ -3468,6 +3528,77 @@ function CanvasPage({
           </div>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/** #30586: how long a twin takes to fade in over its placeholder, in ms. */
+const PLAN_TWIN_FADE_MS = 150;
+
+/** #30586: the least on-screen width (screen px) of a placeholder's box
+ *  that draws its title and rows; a narrower slice is its paper alone. */
+const PLAN_PENDING_MIN_TEXT_PX = 64;
+
+/**
+ * A page in the twin engine whose twin or frame has not drawn yet (#30586):
+ * its box on a paper a step off the canvas's background (never a dark
+ * design's black), with its title (cut with an ellipsis), "Drawing…" and
+ * skeleton rows drawn at the screen's size whatever the zoom, as the label
+ * is, at the top of the part of the box on screen and clipped to the box.
+ */
+function PendingPage({
+  page,
+  width,
+  height,
+  scale,
+  shown = null,
+}: {
+  page: PlanCanvasPage;
+  width: number;
+  height: number;
+  scale: number;
+  /** The part of the box on screen, from its top-left; null: all of it. */
+  shown?: CanvasRect | null;
+}) {
+  // A sliver of a box at the screen's edge is drawn as paper alone: its text
+  // squeezed in there would be stray marks, not a title.
+  const room = (shown?.width ?? width) * scale;
+  return (
+    <div
+      data-testid="plan-canvas-placeholder"
+      data-kind="pending"
+      aria-hidden="true"
+      className="cpc-pending"
+      style={{ width, height }}
+    >
+      {room < PLAN_PENDING_MIN_TEXT_PX ? null : (
+        <div
+          data-testid="plan-canvas-placeholder-text"
+          className="cpc-pending-text"
+          style={{
+            left: shown?.x ?? 0,
+            top: shown?.y ?? 0,
+            width: (shown?.width ?? width) * scale,
+            maxHeight: (shown?.height ?? height) * scale,
+            transform: `scale(${1 / scale})`,
+            transformOrigin: "0 0",
+          }}
+        >
+          <span
+            data-testid="plan-canvas-placeholder-title"
+            className="cpc-pending-title"
+          >
+            {page.title}
+          </span>
+          <span
+            data-testid="plan-canvas-placeholder-hint"
+            className="cpc-pending-hint"
+          >
+            Drawing…
+          </span>
+          <PlanSkeleton rows={5} />
+        </div>
+      )}
     </div>
   );
 }

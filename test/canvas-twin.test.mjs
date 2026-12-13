@@ -29,6 +29,7 @@ const {
   PLAN_TOUCH_LIVE_POOL,
   PLAN_HOVER_HALO_PX,
   twinWindow,
+  keepWindow,
   sliceTwinMounts,
   pagesNearPointer,
   selectLivePool,
@@ -482,6 +483,26 @@ test("twins mount at most four per step, nearest the centre first; one no longer
   );
   assert.equal(gone[0], false);
   assert.equal(gone.filter(Boolean).length, 19);
+});
+
+test("held twins (#30586): a mounted twin within the keep window stays past the twin window and goes past two viewports; one never mounted is not mounted for it, and with nothing held (touch) it goes at the twin window", () => {
+  const boxes = [{ x: 0, y: 0, width: 400, height: 300 }];
+  const at = (x) => ({ x, y: 0, width: 1000, height: 700 });
+  const step = (x, mounted, held) =>
+    sliceTwinMounts(
+      twinWindow(boxes, at(x)),
+      mounted,
+      boxes,
+      at(x),
+      held ? { held: keepWindow(boxes, at(x)) } : {},
+    )[0];
+  // A viewport and a half on: out of the twin window, within the keep one.
+  assert.equal(twinWindow(boxes, at(1500))[0], false);
+  assert.equal(step(1500, [true], true), true);
+  assert.equal(step(1500, [false], true), false);
+  assert.equal(step(1500, [true], false), false);
+  // Past two viewports: out of the keep window too.
+  assert.equal(step(2500, [true], true), false);
 });
 
 test("the pointer's halo: pages within 140 screen px of their edge, nearest first, with the zoom accounted for (#30016)", () => {

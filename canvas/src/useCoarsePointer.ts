@@ -11,6 +11,29 @@ function matches(query: string): boolean {
   );
 }
 
+/** Whether `query` matches, followed live; false on the server and where
+ *  `matchMedia` is missing (jsdom without a polyfill). */
+function useMediaQuery(query: string): boolean {
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      if (
+        typeof window === "undefined" ||
+        typeof window.matchMedia !== "function"
+      )
+        return () => {};
+      const list = window.matchMedia(query);
+      list.addEventListener?.("change", onChange);
+      return () => list.removeEventListener?.("change", onChange);
+    },
+    [query],
+  );
+  return useSyncExternalStore(
+    subscribe,
+    () => matches(query),
+    () => false,
+  );
+}
+
 /**
  * The primary pointer is coarse (a finger), whatever the viewport width: an
  * iPad at desktop width still swipes. Followed live (#10356). The first
@@ -18,19 +41,10 @@ function matches(query: string): boolean {
  * without `matchMedia` (jsdom without a polyfill), answer false.
  */
 export function useCoarsePointer(): boolean {
-  const subscribe = useCallback((onChange: () => void) => {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    )
-      return () => {};
-    const list = window.matchMedia(COARSE_POINTER_QUERY);
-    list.addEventListener?.("change", onChange);
-    return () => list.removeEventListener?.("change", onChange);
-  }, []);
-  return useSyncExternalStore(
-    subscribe,
-    () => matches(COARSE_POINTER_QUERY),
-    () => false,
-  );
+  return useMediaQuery(COARSE_POINTER_QUERY);
+}
+
+/** The person asked for less motion (#30586): no fades. */
+export function useReducedMotion(): boolean {
+  return useMediaQuery("(prefers-reduced-motion: reduce)");
 }

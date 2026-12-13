@@ -460,3 +460,74 @@
 .cpc-tap-to-load-hint {
   color: var(--cpc-muted-foreground);
 }
+
+/* #30586: a page in the twin engine whose twin or frame has not drawn yet:
+   its title, "Drawing…" and skeleton rows on a paper a step off the
+   canvas's background, so it never matches a dark design's black. The
+   text is drawn at the screen's size (`PendingPage`), clipped to the box. */
+.cpc-pending {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: hidden;
+  background-color: var(
+    --cpc-pending-paper,
+    color-mix(in oklab, var(--cpc-muted) 94%, var(--cpc-foreground))
+  );
+}
+
+.cpc-pending-text {
+  pointer-events: none;
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  overflow: hidden;
+  padding: 1rem;
+  font-size: 12px;
+}
+
+.cpc-pending-title {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--cpc-foreground);
+}
+
+.cpc-pending-hint {
+  max-width: 100%;
+  margin-bottom: 0.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* A step toward the foreground, so the 12px hint keeps 4.5:1 on the
+     placeholder's paper in both themes (#30586). */
+  color: color-mix(
+    in oklab,
+    var(--cpc-muted-foreground) 75%,
+    var(--cpc-foreground)
+  );
+}
+
+.cpc-pending .cpc-skeleton {
+  gap: 0.625rem;
+}
+
+.cpc-pending .cpc-skeleton-row {
+  height: 0.5rem;
+  background-color: color-mix(in oklab, var(--cpc-foreground) 10%, transparent);
+}
+
+/* #30586: a twin mounted where its placeholder was fades in over it (set
+   inline, and not at all under reduced motion). */
+@keyframes cpc-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
