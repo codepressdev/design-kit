@@ -57,6 +57,9 @@
   --cpc-ring: var(--cpv-ring);
   --cpc-radius-md: calc(var(--cpv-radius) - 2px);
   --cpc-linked-glow: color-mix(in oklab, var(--cpv-primary) 16%, transparent);
+  --cpc-popover: var(--cpv-popover);
+  --cpc-popover-foreground: var(--cpv-foreground);
+  --cpc-shadow-toolbar: var(--cpv-shadow);
 }
 
 *,
@@ -728,10 +731,6 @@ body {
   min-width: 0;
 }
 
-.cpv-label-words {
-  white-space: nowrap;
-}
-
 .cpv-page-wait {
   overflow: hidden;
   background: var(--cpv-background);
@@ -921,18 +920,4 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-}
-
-/* A narrow label keeps its actions' icons and tooltips, not their words. */
-@container label (width < 260px) {
-  .cpv-label-words {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-  .cpv-label-action {
-    padding: 0 4px;
-  }
 }

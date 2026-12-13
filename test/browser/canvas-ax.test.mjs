@@ -232,8 +232,19 @@ for (const [name, engine] of [
       assert.equal(await box.getAttribute("aria-label"), "Design 2");
       assert.equal(await box.getAttribute("tabindex"), "0");
       await box.focus();
-      // Past the label's own actions (none here), into the frame.
+      // Its label's title (a button that fits the page, #30590), then past
+      // its toolbar's actions (none here), into the frame. WebKit on macOS,
+      // as Safari does, leaves buttons out of Tab; on Linux it does not.
+      const focused = () =>
+        page.evaluate(() => document.activeElement?.dataset.testid);
       await page.keyboard.press("Tab");
+      const titleStop =
+        name === "Chromium" ||
+        (name === "WebKit" && process.platform !== "darwin");
+      if (titleStop) {
+        assert.equal(await focused(), "plan-canvas-title");
+        await page.keyboard.press("Tab");
+      }
       assert.equal(
         await page.evaluate(() => document.activeElement?.dataset.testid),
         "frame-p2",
@@ -254,6 +265,8 @@ for (const [name, engine] of [
           };
         });
       await page.keyboard.press("Shift+Tab");
+      if (titleStop) await page.keyboard.press("Shift+Tab");
+      assert.equal(await focused(), "plan-canvas-page");
       const atFull = await ring();
       assert.equal(atFull.style, "solid");
       await page.evaluate(() =>

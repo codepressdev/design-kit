@@ -1238,3 +1238,103 @@ export function labelFit(
     maxHeight: Math.max(PLAN_LABEL_LINE, screen - PLAN_LABEL_RING_OUT * 2),
   };
 }
+
+// ── A page's side toolbar (#30590) ──────────────────────────────────────────
+
+/** How far a page's side toolbar sits off its box, outside it, or in from
+ *  its top-right corner inside it, in screen px. */
+export const PLAN_TOOLBAR_GAP = 6;
+
+/** A toolbar button's side, in screen px: with a fine pointer, and on a
+ *  touch screen, where it is a finger's 44 px target, as large as the
+ *  header's buttons beside it. */
+export const PLAN_TOOLBAR_BUTTON = 28;
+export const PLAN_TOOLBAR_BUTTON_COARSE = 44;
+
+/** The toolbar's padding and border around its buttons, in screen px. */
+const PLAN_TOOLBAR_FRAME = 3 * 2 + 1 * 2;
+
+/** The screen px a page's label reaches above its box (its line, padding
+ *  and lift): a neighbour's label is as much in the way as its box. */
+export const PLAN_TOOLBAR_LABEL_REACH = 16 + 3 + PLAN_LABEL_RING_OUT;
+
+/** A page's side toolbar's width, in screen px. */
+export function toolbarWidth(coarse: boolean): number {
+  return (
+    (coarse ? PLAN_TOOLBAR_BUTTON_COARSE : PLAN_TOOLBAR_BUTTON) +
+    PLAN_TOOLBAR_FRAME
+  );
+}
+
+/** A side toolbar of `count` buttons, its height in screen px, before it is
+ *  drawn and measured. */
+export function toolbarHeight(count: number, coarse: boolean): number {
+  const button = coarse ? PLAN_TOOLBAR_BUTTON_COARSE : PLAN_TOOLBAR_BUTTON;
+  return count * button + Math.max(0, count - 1) * 2 + PLAN_TOOLBAR_FRAME;
+}
+
+/**
+ * The room to the right of each page for its side toolbar (#30590), in
+ * content px: from its box's right edge to the nearest other page that
+ * reaches into the band the toolbar takes (from the box's top down
+ * `spans[index]` content px), its label above it counted (`labelReach`,
+ * content px); Infinity when none does. A page that reaches back over the
+ * box's right edge leaves no room. Pages keep `CANVAS_GAP` apart, but the
+ * toolbar keeps its screen size at every zoom, so at low zoom a row's gaps
+ * are narrower than it.
+ */
+export function toolbarRooms(
+  boxes: readonly CanvasRect[],
+  spans: readonly number[],
+  labelReach = 0,
+): number[] {
+  return boxes.map((box, index) => {
+    const right = box.x + box.width;
+    const top = box.y;
+    const bottom = box.y + (spans[index] ?? box.height);
+    let room = Infinity;
+    boxes.forEach((other, at) => {
+      if (at === index) return;
+      if (other.x + other.width <= right + 0.5) return;
+      if (other.y - labelReach >= bottom || other.y + other.height <= top)
+        return;
+      room = Math.min(room, Math.max(0, other.x - right));
+    });
+    return room;
+  });
+}
+
+/** Where a page's side toolbar is drawn: beside its box's right edge, in
+ *  its top-right corner, or there as one ⋯ button whose menu holds them. */
+export type ToolbarPlacement = "outside" | "inside" | "collapsed";
+
+/**
+ * Where a page's side toolbar goes (#30590): outside its box's right edge,
+ * top-aligned, when the `room` to its right (content px, `toolbarRooms`) at
+ * `scale` and the canvas's own visible edge (`edge`, screen px from the
+ * box's right edge; Infinity when not known) both hold it and its gap.
+ * Else inside the box's top-right corner, over the page; and where the box
+ * (`boxHeight`, content px) is shorter than the toolbar (`height`, screen
+ * px) and its inset, one ⋯ button there.
+ */
+export function toolbarPlacement({
+  room,
+  edge = Infinity,
+  scale,
+  width,
+  height,
+  boxHeight,
+}: {
+  room: number;
+  edge?: number;
+  scale: number;
+  width: number;
+  height: number;
+  boxHeight: number;
+}): ToolbarPlacement {
+  const need = width + PLAN_TOOLBAR_GAP;
+  if (room * scale >= need && edge >= need) return "outside";
+  return boxHeight * scale >= height + PLAN_TOOLBAR_GAP * 2
+    ? "inside"
+    : "collapsed";
+}

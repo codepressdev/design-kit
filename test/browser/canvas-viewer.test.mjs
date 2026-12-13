@@ -262,13 +262,14 @@ test(
         /6 pages/,
       );
 
-      // Drag plan.html's label 300 px right and 200 px down.
+      // Drag plan.html's label by its handle 300 px right and 200 px down
+      // (its title is a button that fits the page, #30590).
       const label = page
-        .locator('[data-page-key^="plan.html|"] .cpc-label')
+        .locator('[data-page-key^="plan.html|"] .cpc-label-handle')
         .first();
       const box = await label.boundingBox();
       assert.ok(box, "plan.html has a label");
-      const start = { x: box.x + 30, y: box.y + box.height / 2 };
+      const start = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
       const moved = moveAnswered(page, "plan.html");
       await page.mouse.move(start.x, start.y);
       await page.mouse.down();

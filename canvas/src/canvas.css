@@ -20,6 +20,18 @@
   --cpc-shadow-sm:
     0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
   --cpc-shadow-lifted: 0 25px 50px -12px rgb(0 0 0 / 0.25);
+  /* A page's side toolbar (#30590): a box of its own on the dotted ground. */
+  --cpc-popover: #ffffff;
+  --cpc-popover-foreground: #0a0a0a;
+  /* Its border, from the text colour so it reads on the dotted ground in a
+     dark theme too, where a popover is close to the canvas's colour. */
+  --cpc-toolbar-border: color-mix(
+    in oklab,
+    var(--cpc-foreground) 18%,
+    transparent
+  );
+  --cpc-shadow-toolbar:
+    0 4px 12px -2px rgb(0 0 0 / 0.12), 0 1px 3px 0 rgb(0 0 0 / 0.08);
   /* The glow around a linked page's ring. */
   --cpc-linked-glow: color-mix(in oklab, var(--cpc-primary) 16%, transparent);
   /* How much of the canvas's end something floating over it covers. */
@@ -189,19 +201,11 @@
 }
 
 /* #30019: too little room above the box for the whole label (rows close
-   together at low zoom): its actions are held to its line's height, so the
-   label is its line and its padding, and it is no taller than its inline
+   together at low zoom): the label is its line, no taller than its inline
    max-height. */
 .cpc-label--compact {
   align-items: center;
   padding-bottom: 0;
-}
-
-.cpc-label--compact .cpc-label-actions,
-.cpc-label--compact .cpc-label-actions > * {
-  height: 1rem;
-  min-height: 0;
-  max-height: 1rem;
 }
 
 .cpc-label--lifted {
@@ -265,6 +269,32 @@
   color: var(--cpc-foreground);
 }
 
+/* #30590: the title is a button that fits its page to the screen. */
+button.cpc-label-title {
+  margin: 0;
+  border: 0;
+  border-radius: 2px;
+  padding: 0;
+  background: none;
+  font: inherit;
+  font-weight: 500;
+  line-height: inherit;
+  text-align: left;
+  cursor: zoom-in;
+}
+
+@media (hover: hover) {
+  button.cpc-label-title:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+}
+
+button.cpc-label-title:focus-visible {
+  outline: 2px solid var(--cpc-ring);
+  outline-offset: 1px;
+}
+
 .cpc-label--lifted .cpc-label-title {
   color: var(--cpc-primary);
 }
@@ -273,19 +303,95 @@
   flex-shrink: 0;
 }
 
-.cpc-label-actions {
-  margin-left: auto;
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 0.125rem;
-  align-self: center;
+/* #30590: a page's side toolbar. Its anchor is the page's box (in the box,
+   or at its place in the frames' layer on a touch screen); the toolbar is
+   beside its right edge or in its top-right corner (inline), at the
+   screen's size whatever the zoom. */
+.cpc-toolbar-anchor {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  z-index: 2;
 }
 
-@container label (width < 140px) {
-  .cpc-label-actions {
-    gap: 0;
-  }
+.cpc-toolbar-anchor--raised {
+  z-index: 11;
+}
+
+.cpc-toolbar {
+  pointer-events: auto;
+  position: absolute;
+  font-size: 12px;
+  --cpc-toolbar-button: 28px;
+}
+
+.cpc-toolbar--coarse {
+  --cpc-toolbar-button: 44px;
+}
+
+.cpc-toolbar-box {
+  border: 1px solid var(--cpc-toolbar-border);
+  border-radius: 8px;
+  background-color: var(--cpc-popover);
+  color: var(--cpc-popover-foreground);
+  box-shadow: var(--cpc-shadow-toolbar);
+  padding: 3px;
+}
+
+.cpc-toolbar-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Its buttons, whatever the host draws them with: square, the icon
+   centred. */
+.cpc-toolbar .cpc-toolbar-stack > * {
+  display: inline-flex;
+  width: var(--cpc-toolbar-button);
+  height: var(--cpc-toolbar-button);
+  min-width: 0;
+  min-height: 0;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 6px;
+}
+
+/* Folded to one ⋯ button: its actions in a menu below it. */
+.cpc-toolbar-more {
+  display: flex;
+  box-sizing: content-box;
+  width: var(--cpc-toolbar-button);
+  height: var(--cpc-toolbar-button);
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.cpc-toolbar-more:hover {
+  background-color: var(--cpc-accent);
+}
+
+.cpc-toolbar-more:focus-visible {
+  outline: 2px solid var(--cpc-ring);
+  outline-offset: 1px;
+}
+
+.cpc-toolbar-more-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.cpc-toolbar-stack--menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+}
+
+.cpc-toolbar-stack--closed {
+  visibility: hidden;
 }
 
 .cpc-linked-chip {

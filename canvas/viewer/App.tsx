@@ -179,7 +179,7 @@ function CopyPageLink({ url, title }: { url: string; title: string }) {
   return (
     <button
       type="button"
-      className="cpv-action cpv-label-action"
+      className="cpv-icon-button"
       data-state={state}
       data-testid="canvas-copy-link"
       aria-label={state === "idle" ? `Copy link to ${title}` : words}
@@ -189,7 +189,6 @@ function CopyPageLink({ url, title }: { url: string; title: string }) {
       }
     >
       {state === "copied" ? <CheckIcon className="cpv-icon" /> : <LinkIcon />}
-      <span className="cpv-label-words">{words}</span>
     </button>
   );
 }
@@ -543,36 +542,37 @@ export function App({ config }: { config: ViewerConfig }) {
           ...(page.kind !== "link" && ready
             ? { html: ready.html, paper: planPagePaper(ready.html) }
             : {}),
+          // In the order of the Designs tab's toolbar: Open, then Copy link.
           actions: (
             <>
-              <CopyPageLink
-                url={nodeUrl(window.location.href, page.key)}
-                title={page.title}
-              />
               {page.kind === "link" && page.url ? (
                 <a
                   href={page.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="cpv-action cpv-label-action"
+                  className="cpv-icon-button"
                   aria-label={`Open ${page.title}`}
+                  title={`Open ${page.title}`}
                   data-testid="canvas-open-page"
                 >
                   <MaximizeIcon />
-                  <span className="cpv-label-words">Open</span>
                 </a>
               ) : (
                 <button
                   type="button"
-                  className="cpv-action cpv-label-action"
+                  className="cpv-icon-button"
                   aria-label={`Open ${page.title}`}
+                  title={`Open ${page.title}`}
                   data-testid="canvas-open-page"
                   onClick={() => setAlone(page.key)}
                 >
                   <MaximizeIcon />
-                  <span className="cpv-label-words">Open</span>
                 </button>
               )}
+              <CopyPageLink
+                url={nodeUrl(window.location.href, page.key)}
+                title={page.title}
+              />
             </>
           ),
           render: (frame) => {

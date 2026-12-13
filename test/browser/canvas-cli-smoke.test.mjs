@@ -104,12 +104,14 @@ test(
       );
       assert.equal(await plan.locator("#probe").textContent(), "Plan page");
 
-      const label = page
-        .locator('[data-page-key^="screens/phone.html|"] .cpc-label')
+      // Dragged by its label's handle: its title is a button that fits the
+      // page (#30590).
+      const handle = page
+        .locator('[data-page-key^="screens/phone.html|"] .cpc-label-handle')
         .first();
-      const box = await label.boundingBox();
+      const box = await handle.boundingBox();
       assert.ok(box);
-      const start = { x: box.x + 30, y: box.y + box.height / 2 };
+      const start = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
       // The move's answer, waited for from before the drag: once it is in,
       // canvas.json is written.
       const moved = page.waitForResponse(

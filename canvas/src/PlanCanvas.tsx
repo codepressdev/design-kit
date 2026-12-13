@@ -2,6 +2,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useMemo,
@@ -62,6 +63,13 @@ import {
   PLAN_TOUCH_LIVE_POOL,
   labelFit,
   labelRooms,
+  PLAN_TOOLBAR_GAP,
+  PLAN_TOOLBAR_LABEL_REACH,
+  toolbarHeight,
+  toolbarPlacement,
+  toolbarRooms,
+  toolbarWidth,
+  type ToolbarPlacement,
   rasterCost,
   selectLivePool,
   sliceTwinMounts,
@@ -135,7 +143,9 @@ export interface PlanCanvasPage {
   title: string;
   /** Beside the title, e.g. the page's age. */
   meta?: string | null;
-  /** Ends the label, e.g. the page's own links (#10110). */
+  /** The page's own actions (#10110), e.g. its links: icon buttons, each
+   *  named, stacked in its side toolbar beside its box (#30590). Absent, it
+   *  has no toolbar. */
   actions?: ReactNode;
   /** Its top-left in content px at 100% zoom; absent or null, after the
    *  previous page in a row (#10110). */
@@ -1139,6 +1149,39 @@ export function PlanCanvas({
   }));
   // #30019: the room above each page for its label, in a tight grid.
   const rooms = labelRooms(boxes);
+  // #30590: where each page's side toolbar goes: beside its box while its
+  // row's gap and the canvas's visible edge hold it, else in its corner.
+  const [toolbarHeights, setToolbarHeights] = useState<Record<string, number>>(
+    {},
+  );
+  const onToolbarSize = useCallback((id: string, height: number) => {
+    setToolbarHeights((was) =>
+      was[id] === height ? was : { ...was, [id]: height },
+    );
+  }, []);
+  const barWidth = toolbarWidth(touch);
+  const barHeightOf = (page: PlanCanvasPage) =>
+    toolbarHeights[page.id ?? page.key] ?? toolbarHeight(3, touch);
+  const barRooms = toolbarRooms(
+    boxes,
+    pages.map((page) => barHeightOf(page) / drawn.scale),
+    PLAN_TOOLBAR_LABEL_REACH / drawn.scale,
+  );
+  const barPlaces: ToolbarPlacement[] = boxes.map((box, index) =>
+    toolbarPlacement({
+      room: barRooms[index] ?? Infinity,
+      // Known once the canvas is measured: the screen px from the box's
+      // right edge to the canvas's.
+      edge:
+        metrics.viewWidth > 0
+          ? metrics.viewWidth - (drawn.x + (box.x + box.width) * drawn.scale)
+          : Infinity,
+      scale: drawn.scale,
+      width: barWidth,
+      height: barHeightOf(pages[index]!),
+      boxHeight: box.height,
+    }),
+  );
   const drawnKey = `${drawn.x}:${drawn.y}:${drawn.scale}`;
   const visibleAt = (scroll: { left: number; top: number } | null) =>
     visibleContent(
@@ -2214,6 +2257,9 @@ export function PlanCanvas({
             onFocusPage={onFocusPage}
             linked={linked !== null && linked === (page.id ?? page.key)}
             labelRoom={rooms[index] ?? Infinity}
+            toolbar={barPlaces[index] ?? "outside"}
+            coarse={touch}
+            onToolbarSize={onToolbarSize}
             onPress={pressPage}
             onWheel={panWheel}
             onGesture={gesture}
@@ -2344,6 +2390,9 @@ function CanvasPage({
   onFocusPage,
   linked = false,
   labelRoom = Infinity,
+  toolbar = "outside",
+  coarse = false,
+  onToolbarSize,
   onPress,
   onWheel,
   onGesture,
@@ -2483,6 +2532,12 @@ function CanvasPage({
   /** #30019: the room above its box for its label, in content px
    *  (`labelRooms`). */
   labelRoom?: number;
+  /** #30590: where its side toolbar goes (`toolbarPlacement`). */
+  toolbar?: ToolbarPlacement;
+  /** #30590: its toolbar's buttons take a finger (36 px), not a pointer. */
+  coarse?: boolean;
+  /** #30590: its toolbar's height, in screen px, as drawn. */
+  onToolbarSize?: (id: string, height: number) => void;
   /** #25494: the page was clicked: its box, its label, or inside its frame. */
   onPress?: (id: string) => void;
   onWheel: (input: {
@@ -3368,7 +3423,28 @@ function CanvasPage({
         onPointerDown={
           movable && onGrab ? (event) => onGrab(index, event) : undefined
         }
+        onFit={() => onFocusPage(pressId)}
       />
+      {page.actions ? (
+        <PageToolbar
+          page={page}
+          placement={toolbar}
+          coarse={coarse}
+          scale={scale}
+          onSize={onToolbarSize}
+          // #23116: on a touch screen the frames are drawn in a layer over
+          // the content; a toolbar in a box's corner is drawn there too, so
+          // its page's frame never covers it.
+          layer={layered ? frameLayer : null}
+          box={{
+            x: lifted?.x ?? position.x,
+            y: lifted?.y ?? position.y,
+            width,
+            height,
+          }}
+          lifted={lifted !== null}
+        />
+      ) : null}
       {pending || (fading && !twinCovered) ? (
         <PendingPage
           page={page}
@@ -3605,16 +3681,18 @@ function PendingPage({
 
 /**
  * A page's label above its box, drawn at the screen's size whatever the
- * zoom: its title, size, meta and actions, and while it can be moved a drag
- * handle. A `copy` (#23116, the label a carried page's frame draws again
+ * zoom: its title, size and meta, and while it can be moved a drag handle.
+ * Its actions are in its side toolbar (`PageToolbar`, #30590), so the title
+ * has the label's whole width. The title is a button that fits the page to
+ * the screen (`onFit`), as the Pages menu does; a press on it never picks
+ * the page up (`grabPage` leaves buttons alone). A `copy` (#23116, the label a carried page's frame draws again
  * above the other frames) only looks the same: it takes no pointer and no
  * focus and is hidden from assistive technology.
  *
  * #30019: it sits `PLAN_LABEL_RING_OUT` screen px off its box (its line where
  * it was), so a linked page's ring never meets its own label. With too little
  * `room` above the box for all of it (rows close together at low zoom) it is
- * compact, its actions held to its line's height, and no taller than the
- * room a linked page's ring above leaves it. A narrow label's Linked chip is
+ * compact, and no taller than the room a linked page's ring above leaves it. A narrow label's Linked chip is
  * its icon, the word kept for screen readers; the chip is never cut.
  */
 function PageLabel({
@@ -3624,6 +3702,7 @@ function PageLabel({
   movable,
   lifted,
   onPointerDown,
+  onFit,
   copy = false,
   linked = false,
   room = Infinity,
@@ -3638,9 +3717,16 @@ function PageLabel({
   /** #30019: the room above its box, in content px. */
   room?: number;
   onPointerDown?: (event: ReactPointerEvent<HTMLElement>) => void;
+  /** #30590: its title was clicked (or pressed with Enter or Space): show
+   *  the page whole. */
+  onFit?: () => void;
   copy?: boolean;
 }) {
   const viewport = page.viewport ?? null;
+  const sized =
+    viewport && !page.hideSize
+      ? `${page.title} · ${viewportLabel(viewport)}`
+      : page.title;
   // A copy carries no test ids: what is found is the page's own label.
   const testId = (id: string) => (copy ? undefined : id);
   const fit = labelFit(room, scale);
@@ -3688,17 +3774,19 @@ function PageLabel({
         {/* The title and its Linked chip on one line: the title is cut,
             the chip always shows whole. */}
         <span className="cpc-label-heading">
-          <span
+          {/* #30590: a click (the page's own press too, #25494, which
+              bubbles on to its box) shows the page whole. */}
+          <button
+            type="button"
             data-testid={testId("plan-canvas-title")}
-            title={
-              viewport && !page.hideSize
-                ? `${page.title} · ${viewportLabel(viewport)}`
-                : page.title
-            }
+            aria-label={`${page.title}, fit to screen`}
+            title={`${sized}\nClick to fit to screen`}
+            tabIndex={copy ? -1 : undefined}
+            onClick={copy ? undefined : onFit}
             className="cpc-label-title"
           >
             {page.title}
-          </span>
+          </button>
           {linked ? (
             <span
               data-testid={testId("plan-canvas-linked")}
@@ -3723,18 +3811,196 @@ function PageLabel({
           <span className="cpc-label-part">· {page.meta}</span>
         ) : null}
       </span>
-      {page.actions ? (
-        <span
-          // #25494: an action (Open, Copy link) acts for itself; it is not a
-          // click on the page, so it neither ends a linked mark nor moves the
-          // address under the action's own navigation.
-          onClick={(event) => event.stopPropagation()}
-          className="cpc-label-actions"
+    </div>
+  );
+}
+
+/**
+ * A page's side toolbar (#30590): its actions (`page.actions`, icon buttons)
+ * stacked in a box of their own, drawn at the screen's size whatever the
+ * zoom, as the label is. `outside`, it is beside the box's right edge,
+ * top-aligned, `PLAN_TOOLBAR_GAP` screen px off it; `inside`, in the box's
+ * top-right corner, over the page, where its row's gap or the canvas's edge
+ * is too narrow for it; `collapsed`, there as one ⋯ button whose menu holds
+ * the same actions, where the box is shorter than the toolbar. Outside the
+ * page's frame, it is the same over a live frame and its Static Twin.
+ *
+ * Its actions act for themselves (#25494): a click on one is not a click on
+ * the page, so it neither ends a linked mark nor moves the address.
+ */
+function PageToolbar({
+  page,
+  placement,
+  coarse,
+  scale,
+  onSize,
+  layer,
+  box,
+  lifted,
+}: {
+  page: PlanCanvasPage;
+  placement: ToolbarPlacement;
+  coarse: boolean;
+  scale: number;
+  /** Its height as drawn, in screen px, whenever that changes. */
+  onSize?: (id: string, height: number) => void;
+  /** #23116: the frames' layer it is drawn in, over the page's frame; null,
+   *  in the page's box. */
+  layer: HTMLElement | null;
+  /** The page's box, in content px: where it is drawn in `layer`. */
+  box: CanvasRect;
+  lifted: boolean;
+}) {
+  const id = page.id ?? page.key;
+  const collapsed = placement === "collapsed";
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const stackRef = useRef<HTMLDivElement>(null);
+  const stackId = useId();
+  const onSizeRef = useRef(onSize);
+  onSizeRef.current = onSize;
+  useEffect(() => {
+    if (!collapsed) setOpen(false);
+  }, [collapsed]);
+  // The stack is the same box whether beside the page or in its menu, so
+  // its height is the toolbar's either way.
+  useLayoutEffect(() => {
+    const stack = stackRef.current;
+    if (!stack) return;
+    const say = () => {
+      const height = stack.offsetHeight;
+      if (height > 0) onSizeRef.current?.(id, height);
+    };
+    say();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(say);
+    observer.observe(stack);
+    return () => observer.disconnect();
+  }, [id]);
+  // Its menu closes on a press elsewhere, or Escape (back to ⋯).
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [open]);
+  const gap = PLAN_TOOLBAR_GAP / scale;
+  // Folded in a box barely taller than its ⋯, it is centred in the box's
+  // height, and in a box shorter than the ⋯ it is no taller than the box,
+  // so it stays inside it.
+  const boxScreen = box.height * scale;
+  const moreSide = toolbarWidth(coarse);
+  const moreHeight = Math.max(16, Math.min(moreSide, boxScreen));
+  const top = collapsed
+    ? Math.max(0, Math.min(PLAN_TOOLBAR_GAP, (boxScreen - moreHeight) / 2)) /
+      scale
+    : gap;
+  const name = `${page.title} actions`;
+  const toolbar = (
+    <div
+      className={cx(
+        "cpc-toolbar-anchor",
+        (lifted || open) && "cpc-toolbar-anchor--raised",
+      )}
+      style={
+        layer
+          ? { left: box.x, top: box.y, width: box.width, height: box.height }
+          : undefined
+      }
+    >
+      <div
+        ref={rootRef}
+        data-testid="plan-canvas-toolbar"
+        data-placement={placement}
+        role="toolbar"
+        aria-orientation="vertical"
+        aria-label={name}
+        className={cx("cpc-toolbar", coarse && "cpc-toolbar--coarse")}
+        style={{
+          ...(placement === "outside"
+            ? { left: `calc(100% + ${gap}px)`, top: 0, transformOrigin: "0 0" }
+            : { right: gap, top, transformOrigin: "100% 0" }),
+          transform: `scale(${1 / scale})`,
+        }}
+        // A press on it is its own: never the page's, the canvas's pan or a
+        // page pick-up.
+        onPointerDown={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
+        onClick={(event) => event.stopPropagation()}
+      >
+        {collapsed ? (
+          <button
+            ref={triggerRef}
+            type="button"
+            data-testid="plan-canvas-toolbar-more"
+            aria-label={name}
+            title={name}
+            // A disclosure: what it shows are the toolbar's own buttons,
+            // not a menu's items.
+            aria-expanded={open}
+            aria-controls={stackId}
+            onClick={() => setOpen((was) => !was)}
+            className="cpc-toolbar-box cpc-toolbar-more"
+            style={
+              moreHeight < moreSide
+                ? {
+                    boxSizing: "border-box",
+                    height: moreHeight,
+                    paddingBlock: 0,
+                  }
+                : undefined
+            }
+          >
+            <MoreIcon />
+          </button>
+        ) : null}
+        <div
+          ref={stackRef}
+          id={stackId}
+          data-testid="plan-canvas-toolbar-actions"
+          data-open={collapsed ? open : undefined}
+          className={cx(
+            "cpc-toolbar-box cpc-toolbar-stack",
+            collapsed && "cpc-toolbar-stack--menu",
+            collapsed && !open && "cpc-toolbar-stack--closed",
+          )}
+          // An action taken from the menu closes it.
+          onClick={collapsed ? () => setOpen(false) : undefined}
         >
           {page.actions}
-        </span>
-      ) : null}
+        </div>
+      </div>
     </div>
+  );
+  return layer ? createPortal(toolbar, layer) : toolbar;
+}
+
+/** The ⋯ of a page's toolbar folded to one button (#30590). */
+function MoreIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      className="cpc-toolbar-more-icon"
+    >
+      <circle cx="5" cy="12" r="1.75" />
+      <circle cx="12" cy="12" r="1.75" />
+      <circle cx="19" cy="12" r="1.75" />
+    </svg>
   );
 }
 

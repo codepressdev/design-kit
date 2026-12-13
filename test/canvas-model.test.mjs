@@ -38,6 +38,11 @@ const {
   PLAN_LABEL_RING_OUT,
   labelFit,
   labelRooms,
+  PLAN_TOOLBAR_GAP,
+  toolbarHeight,
+  toolbarPlacement,
+  toolbarRooms,
+  toolbarWidth,
 } = await loadCanvas();
 
 /** #22281: a page dropped on the canvas, against the layout it was drawn in. */
@@ -986,5 +991,133 @@ describe("labelRooms and labelFit", () => {
       compact: true,
       maxHeight: PLAN_LABEL_LINE,
     });
+  });
+});
+
+/** #30590: a page's side toolbar beside its box, or in its corner. */
+describe("toolbarRooms and toolbarPlacement", () => {
+  // A row at CANVAS_GAP (48 content px) apart: a desktop page, two phone
+  // pages and another desktop page, and a page alone in the next row.
+  const row = [
+    { x: 0, y: 0, width: 1280, height: 800 },
+    { x: 1328, y: 0, width: 390, height: 844 },
+    { x: 1766, y: 0, width: 390, height: 844 },
+    { x: 2204, y: 0, width: 1280, height: 800 },
+    { x: 0, y: 1000, width: 1280, height: 800 },
+  ];
+  const span = (scale) => row.map(() => toolbarHeight(3, false) / scale);
+  /** A toolbar's screen box, as `PageToolbar` draws it, in content px. */
+  const drawnBox = (box, place, scale) => {
+    const width = toolbarWidth(false) / scale;
+    const height = toolbarHeight(3, false) / scale;
+    const gap = PLAN_TOOLBAR_GAP / scale;
+    return place === "outside"
+      ? { x: box.x + box.width + gap, y: box.y, width, height }
+      : { x: box.x + box.width - gap - width, y: box.y + gap, width, height };
+  };
+  const meets = (a, b) =>
+    a.x < b.x + b.width &&
+    b.x < a.x + a.width &&
+    a.y < b.y + b.height &&
+    b.y < a.y + a.height;
+
+  it("the room to each page's right is to the nearest page in its toolbar's band; Infinity for the row's last", () => {
+    expect(toolbarRooms(row, span(1))).toEqual([
+      48,
+      48,
+      48,
+      Infinity,
+      Infinity,
+    ]);
+  });
+
+  it("a page above or below the band, or left of the box, takes no room; one reaching back over the edge leaves none", () => {
+    const boxes = [
+      { x: 0, y: 200, width: 100, height: 100 },
+      // Right of it, but wholly above the band (a 50 px span).
+      { x: 150, y: 0, width: 100, height: 100 },
+      // Right of it, below the band.
+      { x: 150, y: 300, width: 100, height: 100 },
+      // Left of it.
+      { x: -200, y: 200, width: 100, height: 100 },
+    ];
+    expect(toolbarRooms(boxes, [50, 50, 50, 50])[0]).toBe(Infinity);
+    // Its label above it counts: a page whose label reaches into the band.
+    expect(toolbarRooms(boxes, [50, 50, 50, 50], 60)[0]).toBe(50);
+    // A wide page whose box reaches back over the page's right edge.
+    expect(
+      toolbarRooms(
+        [
+          { x: 0, y: 0, width: 100, height: 40 },
+          { x: 50, y: 30, width: 300, height: 100 },
+        ],
+        [50, 50],
+      )[0],
+    ).toBe(0);
+  });
+
+  it("negative: at 25% (12 screen px gaps) every toolbar with a close right neighbour goes in its corner and none meets another page; the row's last stays outside", () => {
+    const scale = 0.25;
+    const rooms = toolbarRooms(row, span(scale));
+    const places = row.map((box, index) =>
+      toolbarPlacement({
+        room: rooms[index],
+        scale,
+        width: toolbarWidth(false),
+        height: toolbarHeight(3, false),
+        boxHeight: box.height,
+      }),
+    );
+    expect(places).toEqual([
+      "inside",
+      "inside",
+      "inside",
+      "outside",
+      "outside",
+    ]);
+    row.forEach((box, index) => {
+      const bar = drawnBox(box, places[index], scale);
+      row.forEach((other, at) => {
+        if (at !== index) expect(meets(bar, other)).toBe(false);
+      });
+    });
+  });
+
+  it("outside at 100%, where the gap holds it; inside where the canvas's visible edge would cut it", () => {
+    const at = (edge) =>
+      toolbarPlacement({
+        room: 48,
+        edge,
+        scale: 1,
+        width: toolbarWidth(false),
+        height: toolbarHeight(3, false),
+        boxHeight: 800,
+      });
+    expect(at(Infinity)).toBe("outside");
+    expect(at(toolbarWidth(false) + PLAN_TOOLBAR_GAP)).toBe("outside");
+    expect(at(20)).toBe("inside");
+  });
+
+  it("negative: a box shorter than the toolbar and its inset folds it to one ⋯ button", () => {
+    const place = (boxHeight, coarse = false) =>
+      toolbarPlacement({
+        room: 0,
+        scale: 0.25,
+        width: toolbarWidth(coarse),
+        height: toolbarHeight(3, coarse),
+        boxHeight,
+      });
+    // 3 buttons: 96 screen px, and 6 px inset above and below.
+    expect(toolbarHeight(3, false)).toBe(96);
+    expect(place(4 * 108)).toBe("inside");
+    expect(place(4 * 107)).toBe("collapsed");
+    // A finger's buttons are taller: the same box folds.
+    expect(toolbarHeight(3, true)).toBe(144);
+    expect(place(4 * 108, true)).toBe("collapsed");
+  });
+
+  it("button and toolbar sizes: 28 px buttons with a pointer, 44 px on touch", () => {
+    expect(toolbarWidth(false)).toBe(36);
+    expect(toolbarWidth(true)).toBe(52);
   });
 });
