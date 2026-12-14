@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.26.15
+
+### Patch Changes
+
+- 7167363: Clicking a link inside a live plan page, or tapping a page's preview over one, no longer takes the page away from the plan. Captured app pages keep their real links (such as "/dashboard/…" in a sidebar); following one used to replace the page with Terminal's "Browser origin is not allowed for local control" error, or with an unrelated screen on a shared plan. Links to other plan pages still move the canvas to that page, links to a spot on the same page still scroll to it, and buttons and links that switch a mockup's state still switch it. Forms in a plan page no longer navigate it either.
+
 ## 0.26.14
 
 ### Patch Changes
