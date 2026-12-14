@@ -528,15 +528,17 @@ export function App({ config }: { config: ViewerConfig }) {
         const framed = frameable(page, window.location.origin);
         const linkState = framed ? "framed" : (page.frame ?? "card");
         return {
-          key: `${page.key}|${page.kind === "link" ? `link-${linkState}` : ready ? `v${ready.version}` : (doc?.status ?? "loading")}`,
+          key: `${page.key}|${page.kind === "link" ? `link-${linkState}` : "doc"}`,
           id: page.key,
           title: page.title,
           meta: meta || null,
           placement: moved[page.key] ?? page.placement,
           viewport: page.viewport,
-          // #30016: a page read is drawn as its Static Twin whenever it is
-          // not in the live pool, so a folder of 50 pages holds a few frames.
-          // A link page, or one still loading or failed, has no frame of
+          loading: page.kind !== "link" && (!doc || doc.status === "loading"),
+          // #30016, #30712: a page read is drawn as its Static Twin whenever
+          // it is not in the live pool, so a folder of 50 pages holds a few
+          // frames. A page still loading stays in the twin engine
+          // (`loading: true`), while a link or failed page has no frame of
           // ours: drawn as before, so its card takes the pointer.
           // Its twin is drawn on its frame's paper (#30289).
           ...(page.kind !== "link" && ready
@@ -600,6 +602,7 @@ export function App({ config }: { config: ViewerConfig }) {
             if (ready)
               return (
                 <iframe
+                  key={ready.version}
                   ref={frame.ref}
                   style={{
                     ...frame.style,
