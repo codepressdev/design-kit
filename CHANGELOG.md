@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.27.0
+
+### Minor Changes
+
+- 61431f6: Clickable mockups do much more with no script of your own. `data-kit-set` takes several space-separated pairs and switches several groups in one click. `data-kit-open` and `data-kit-close` only show or only hide a dialog, drawer or toast (Esc, an outside click or a click on its backdrop closes what was opened). `data-kit-reset` puts the page back as it loaded, or only the groups it names. A `<form>` with `data-kit-submit` never reloads: valid, it switches to those states; with an empty required field, to its `data-kit-invalid` state. `data-kit-bind` mirrors a field into `[data-kit-text]` and shows `[data-kit-when]` / `[data-kit-when-empty]`, and `data-kit-filter` filters a list's `[data-kit-item]` rows as you type, showing `[data-kit-empty]` when none match. Nothing changes at load, so `figure --page` and Static Twins draw the page as written. On the plan canvas, a page's `data-kit-state` groups show as state pills and Reset at the end of its label, switching its live frame and its Static Twin; the page's bridge says its groups (`cp-plan-kit-states`) and takes `cp-plan-set-kit-state` and `cp-plan-reset-kit-state`, and the page has `window.__designKitRuntime`. The generated `design-kit` skill teaches all of it.
+
 ## 0.26.15
 
 ### Patch Changes
