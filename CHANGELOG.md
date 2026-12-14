@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.29.1
+
+### Patch Changes
+
+- d42c3fa: Make plan canvas zoom smooth again (#30796): off a touch screen, a ⌘/Ctrl-wheel or trackpad pinch zoom is drawn on the canvas's transform once per animation frame and committed to React once it settles (150 ms with no more zoom, or at once on any other input), instead of re-rendering every page and toolbar on each wheel event. `usePanZoomInput` takes optional `view`, `heldZoom`, `onZoomDraw` and `zoomOutgrows` and returns `zooming` and `commitZoom`; `usePanZoomView`'s controller gains `heldZoom`, and its `update` commits a held zoom before it runs; `ZOOM_SETTLE_MS` is exported.
+
 ## 0.29.0
 
 ### Minor Changes
