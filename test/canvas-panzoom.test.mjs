@@ -61,6 +61,33 @@ test("Fit fits width and height, centred, and never above 100%", () => {
   assert.equal(image.fitScale(metrics(0, 0)), 1);
 });
 
+test("Fit centres inside asymmetric horizontal and vertical room when fitCentresHeight is true", () => {
+  const asymmetric = bindPanZoom({
+    minScale: 0.05,
+    maxScale: 8,
+    room: () => ({ left: 20, right: 80, top: 10, bottom: 90 }),
+    fitScale: (m) =>
+      m.contentWidth <= 0 || m.contentHeight <= 0
+        ? 1
+        : Math.min(
+            1,
+            (m.viewWidth - 100) / m.contentWidth,
+            (m.viewHeight - 100) / m.contentHeight,
+          ),
+    fitCentresHeight: true,
+    stops: STOPS,
+    stopTolerance: 1e-6,
+  });
+  // Usable box is [20..720] (700 wide) x [10..510] (500 tall); a 200x100
+  // subject centres at x = 20 + (700 - 200) / 2 = 270 and
+  // y = 10 + (500 - 100) / 2 = 210, preserving the larger end rooms.
+  assert.deepEqual(asymmetric.resolveView(FIT, metrics(200, 100)), {
+    scale: 1,
+    x: 270,
+    y: 210,
+  });
+});
+
 test("a zoom keeps the content under the pointer there, within 1px", () => {
   const m = metrics(1600, 800);
   const pointer = { x: 520, y: 260 };

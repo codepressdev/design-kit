@@ -2,16 +2,19 @@ import { describe, expect, it } from "./helpers/expect.mjs";
 import { loadCanvas } from "./helpers/canvas.mjs";
 
 const {
+  CANVAS_GAP,
   CANVAS_MIN_SCALE,
   CANVAS_PAD,
   CANVAS_PAGE_CLEARANCE,
   CANVAS_PLACEMENT_MAX,
+  CANVAS_TOOLBAR_GUTTER,
   EMPTY_CANVAS_METRICS,
   PLAN_TOUCH_LIVE_BUDGET,
   PLAN_TOUCH_LOW_ZOOM_BELOW,
   PLAN_TOUCH_LOW_ZOOM_BUDGET,
   PLAN_TOUCH_LOW_ZOOM_SHARES,
   PLAN_TOUCH_MIN_CLIP_HEIGHT,
+  fitScale,
   fitView,
   focusView,
   framePriority,
@@ -20,10 +23,13 @@ const {
   liveFrames,
   mountWindow,
   movePage,
+  pageBaseWidth,
   pageInView,
   pinchTo,
   rasterCost,
   resolveView,
+  scrollForView,
+  scrollLayout,
   shownPart,
   keepWindow,
   touchFrameHeight,
@@ -38,10 +44,14 @@ const {
   PLAN_LABEL_RING_OUT,
   labelFit,
   labelRooms,
+  PLAN_TOOLBAR_BUTTON,
+  PLAN_TOOLBAR_BUTTON_COARSE,
   PLAN_TOOLBAR_GAP,
   toolbarHeight,
   toolbarPlacement,
+  toolbarRightReserve,
   toolbarRooms,
+  toolbarScale,
   toolbarWidth,
 } = await loadCanvas();
 
@@ -994,26 +1004,193 @@ describe("labelRooms and labelFit", () => {
   });
 });
 
-/** #30590: a page's side toolbar beside its box, or in its corner. */
-describe("toolbarRooms and toolbarPlacement", () => {
-  // A row at CANVAS_GAP (48 content px) apart: a desktop page, two phone
-  // pages and another desktop page, and a page alone in the next row.
+/** #30590, #30718: toolbar spacing, zoom-proportional sizing, and zero-overlap placement. */
+describe("toolbar layout spacing, zoom scaling, and placement", () => {
+  const GUTTER = CANVAS_GAP + CANVAS_TOOLBAR_GUTTER;
+
+  it("layoutPages reserves CANVAS_GAP + CANVAS_TOOLBAR_GUTTER between auto-placed pages with toolbars, while preserving CANVAS_GAP = 48 without toolbars", () => {
+    expect(CANVAS_GAP).toBe(48);
+    expect(CANVAS_TOOLBAR_GUTTER).toBe(96);
+    expect(GUTTER).toBe(144);
+
+    // Negative: without hasToolbar (absent or false), exact legacy 48 px spacing is kept.
+    const plain = layoutPages([
+      { width: 1280, height: 800 },
+      { width: 390, height: 844, hasToolbar: false },
+      { width: 390, height: 844 },
+    ]);
+    expect(plain.positions).toEqual([
+      { x: 0, y: 0 },
+      { x: 1280 + 48, y: 0 },
+      { x: 1280 + 48 + 390 + 48, y: 0 },
+    ]);
+
+    // With hasToolbar: true, horizontal clearance is CANVAS_GAP + CANVAS_TOOLBAR_GUTTER (144 px).
+    const withBars = layoutPages([
+      { width: 1280, height: 800, hasToolbar: true },
+      { width: 390, height: 844, hasToolbar: true },
+      { width: 390, height: 844, hasToolbar: true },
+    ]);
+    expect(withBars.positions).toEqual([
+      { x: 0, y: 0 },
+      { x: 1280 + GUTTER, y: 0 },
+      { x: 1280 + GUTTER + 390 + GUTTER, y: 0 },
+    ]);
+  });
+
+  it("layoutPages shifts tight explicitly placed rows right in-row (never dropping to a new row) for saved legacy layouts", () => {
+    // Reproduces the 5-page mixed layout (Plan + 2 desktop on row 1, 2 phone on row 2)
+    // saved with tight 80 px or 48 px horizontal gaps.
+    const fivePage = layoutPages([
+      { width: 1280, height: 800, placement: { x: 0, y: 0 }, hasToolbar: true },
+      {
+        width: 1280,
+        height: 800,
+        placement: { x: 1328, y: 0 },
+        hasToolbar: true,
+      },
+      {
+        width: 1280,
+        height: 800,
+        placement: { x: 2656, y: 0 },
+        hasToolbar: true,
+      },
+      {
+        width: 390,
+        height: 844,
+        placement: { x: 0, y: 960 },
+        hasToolbar: true,
+      },
+      {
+        width: 390,
+        height: 844,
+        placement: { x: 470, y: 960 },
+        hasToolbar: true,
+      },
+    ]);
+    // Row 1 stays on y = 0 with 144 px clearance between each pair.
+    expect(fivePage.positions[0]).toEqual({ x: 0, y: 0 });
+    expect(fivePage.positions[1]).toEqual({ x: 1280 + GUTTER, y: 0 });
+    expect(fivePage.positions[2]).toEqual({ x: 2 * (1280 + GUTTER), y: 0 });
+    // Row 2 stays on y = 960 with 144 px clearance between the two phone cards.
+    expect(fivePage.positions[3]).toEqual({ x: 0, y: 960 });
+    expect(fivePage.positions[4]).toEqual({ x: 390 + GUTTER, y: 960 });
+
+    // Negative: truly overlapping explicit placement (at.x < earlier right) still drops below.
+    const overlapDrop = layoutPages([
+      { width: 400, height: 300, placement: { x: 0, y: 0 }, hasToolbar: true },
+      {
+        width: 400,
+        height: 300,
+        placement: { x: 200, y: 0 },
+        hasToolbar: true,
+      },
+    ]);
+    expect(overlapDrop.positions[1]).toEqual({
+      x: 200,
+      y: 300 + CANVAS_PAGE_CLEARANCE,
+    });
+  });
+
+  it("movePage respects horizontal toolbar clearance and preserves round-trip placement", () => {
+    const pages = [
+      { width: 400, height: 300, placement: { x: 0, y: 0 }, hasToolbar: true },
+      {
+        width: 400,
+        height: 300,
+        placement: { x: 800, y: 0 },
+        hasToolbar: true,
+      },
+    ];
+    const laid = layoutPages(pages);
+    // Dropping page 0 only 80 px to the left of page 1 (x = 320, right = 720, gap = 80 < 144)
+    // settles below page 1 so page 0's toolbar never crowds page 1.
+    const tight = movePage(pages, laid, 0, { x: 320, y: 0 });
+    expect(tight?.placement).toEqual({
+      x: 320,
+      y: 300 + CANVAS_PAGE_CLEARANCE,
+    });
+    // Dropping page 0 with full 144 px clearance (x = 256, right = 656, gap = 144) lands in-row.
+    const clear = movePage(pages, laid, 0, { x: 256, y: 0 });
+    expect(clear?.placement).toEqual({ x: 256, y: 0 });
+    // Re-laying out after the move keeps page 1 in place.
+    const after = layoutPages([
+      { ...pages[0], placement: clear.placement },
+      pages[1],
+    ]);
+    expect(after.positions[1].x - after.positions[0].x).toBe(800 - 256);
+    expect(after.positions[1].y).toBe(0);
+  });
+
+  it("button, toolbar, and zoom-proportional scale sizing", () => {
+    expect(PLAN_TOOLBAR_BUTTON).toBe(24);
+    expect(PLAN_TOOLBAR_BUTTON_COARSE).toBe(44);
+
+    // Desktop at 100%: 30 × 78 px for 3 buttons (down from 36 × 96).
+    expect(toolbarScale(1, false)).toBe(1);
+    expect(toolbarScale(0.77, false)).toBe(1);
+    expect(toolbarWidth(false, 1)).toBe(30);
+    expect(toolbarHeight(3, false, 1)).toBe(78);
+
+    // Desktop at 50%: ~0.825 scale → ~24.75 × 64.35 px.
+    expect(toolbarScale(0.5, false)).toBeCloseTo(0.825, 4);
+    expect(toolbarWidth(false, 0.5)).toBeCloseTo(24.75, 2);
+    expect(toolbarHeight(3, false, 0.5)).toBeCloseTo(64.35, 2);
+
+    // Desktop at 25%: ~0.6625 scale → ~19.88 × 51.68 px (buttons ~15.9 px).
+    expect(toolbarScale(0.25, false)).toBeCloseTo(0.6625, 4);
+    expect(toolbarWidth(false, 0.25)).toBeCloseTo(19.875, 3);
+    expect(toolbarHeight(3, false, 0.25)).toBeCloseTo(51.675, 3);
+    expect(PLAN_TOOLBAR_BUTTON * toolbarScale(0.25, false)).toBeCloseTo(
+      15.9,
+      2,
+    );
+
+    // Touch keeps full 44 px targets (50 × 138 px) at >= 50%, compact outside ⋯ at < 50%.
+    expect(toolbarScale(1, true)).toBe(1);
+    expect(toolbarScale(0.5, true)).toBe(1);
+    expect(toolbarWidth(true, 1)).toBe(50);
+    expect(toolbarHeight(3, true, 1)).toBe(138);
+    expect(toolbarScale(0.25, true)).toBeCloseTo(0.44, 4);
+    expect(toolbarWidth(true, 0.25)).toBeCloseTo(22, 2);
+  });
+
+  // A 5-page row laid out with hasToolbar: true (144 content px gaps).
+  const rowLayout = layoutPages([
+    { width: 1280, height: 800, hasToolbar: true },
+    { width: 390, height: 844, hasToolbar: true },
+    { width: 390, height: 844, hasToolbar: true },
+    { width: 1280, height: 800, hasToolbar: true },
+    {
+      width: 1280,
+      height: 800,
+      placement: { x: 0, y: 1000 },
+      hasToolbar: true,
+    },
+  ]);
   const row = [
-    { x: 0, y: 0, width: 1280, height: 800 },
-    { x: 1328, y: 0, width: 390, height: 844 },
-    { x: 1766, y: 0, width: 390, height: 844 },
-    { x: 2204, y: 0, width: 1280, height: 800 },
-    { x: 0, y: 1000, width: 1280, height: 800 },
+    { ...rowLayout.positions[0], width: 1280, height: 800 },
+    { ...rowLayout.positions[1], width: 390, height: 844 },
+    { ...rowLayout.positions[2], width: 390, height: 844 },
+    { ...rowLayout.positions[3], width: 1280, height: 800 },
+    { ...rowLayout.positions[4], width: 1280, height: 800 },
   ];
-  const span = (scale) => row.map(() => toolbarHeight(3, false) / scale);
-  /** A toolbar's screen box, as `PageToolbar` draws it, in content px. */
-  const drawnBox = (box, place, scale) => {
-    const width = toolbarWidth(false) / scale;
-    const height = toolbarHeight(3, false) / scale;
+  const span = (scale, coarse = false) =>
+    row.map(
+      () =>
+        (coarse && touchLowZoom(scale)
+          ? toolbarWidth(true, scale)
+          : toolbarHeight(3, coarse, scale)) / scale,
+    );
+  /** An outside toolbar's screen box, as `PageToolbar` draws it, in content px. */
+  const drawnOutsideBox = (box, scale, coarse = false) => {
+    const width = toolbarWidth(coarse, scale) / scale;
+    const height =
+      (coarse && touchLowZoom(scale)
+        ? toolbarWidth(true, scale)
+        : toolbarHeight(3, coarse, scale)) / scale;
     const gap = PLAN_TOOLBAR_GAP / scale;
-    return place === "outside"
-      ? { x: box.x + box.width + gap, y: box.y, width, height }
-      : { x: box.x + box.width - gap - width, y: box.y + gap, width, height };
+    return { x: box.x + box.width + gap, y: box.y, width, height };
   };
   const meets = (a, b) =>
     a.x < b.x + b.width &&
@@ -1021,11 +1198,11 @@ describe("toolbarRooms and toolbarPlacement", () => {
     a.y < b.y + b.height &&
     b.y < a.y + a.height;
 
-  it("the room to each page's right is to the nearest page in its toolbar's band; Infinity for the row's last", () => {
+  it("toolbarRooms measures room to the nearest page in the toolbar's band; Infinity for the row's last", () => {
     expect(toolbarRooms(row, span(1))).toEqual([
-      48,
-      48,
-      48,
+      GUTTER,
+      GUTTER,
+      GUTTER,
       Infinity,
       Infinity,
     ]);
@@ -1034,17 +1211,12 @@ describe("toolbarRooms and toolbarPlacement", () => {
   it("a page above or below the band, or left of the box, takes no room; one reaching back over the edge leaves none", () => {
     const boxes = [
       { x: 0, y: 200, width: 100, height: 100 },
-      // Right of it, but wholly above the band (a 50 px span).
       { x: 150, y: 0, width: 100, height: 100 },
-      // Right of it, below the band.
       { x: 150, y: 300, width: 100, height: 100 },
-      // Left of it.
       { x: -200, y: 200, width: 100, height: 100 },
     ];
     expect(toolbarRooms(boxes, [50, 50, 50, 50])[0]).toBe(Infinity);
-    // Its label above it counts: a page whose label reaches into the band.
     expect(toolbarRooms(boxes, [50, 50, 50, 50], 60)[0]).toBe(50);
-    // A wide page whose box reaches back over the page's right edge.
     expect(
       toolbarRooms(
         [
@@ -1056,68 +1228,257 @@ describe("toolbarRooms and toolbarPlacement", () => {
     ).toBe(0);
   });
 
-  it("negative: at 25% (12 screen px gaps) every toolbar with a close right neighbour goes in its corner and none meets another page; the row's last stays outside", () => {
-    const scale = 0.25;
-    const rooms = toolbarRooms(row, span(scale));
-    const places = row.map((box, index) =>
-      toolbarPlacement({
-        room: rooms[index],
-        scale,
-        width: toolbarWidth(false),
-        height: toolbarHeight(3, false),
-        boxHeight: box.height,
-      }),
-    );
-    expect(places).toEqual([
-      "inside",
-      "inside",
-      "inside",
-      "outside",
-      "outside",
-    ]);
-    row.forEach((box, index) => {
-      const bar = drawnBox(box, places[index], scale);
-      row.forEach((other, at) => {
-        if (at !== index) expect(meets(bar, other)).toBe(false);
+  it("with reserved toolbar gutters, every desktop toolbar sits cleanly outside at 25%, 50%, and 100% with zero overlap against own or neighbour pages", () => {
+    for (const scale of [0.25, 0.5, 1]) {
+      const rooms = toolbarRooms(row, span(scale));
+      const places = row.map((box, index) =>
+        toolbarPlacement({
+          room: rooms[index],
+          scale,
+          width: toolbarWidth(false, scale),
+          height: toolbarHeight(3, false, scale),
+          boxHeight: box.height,
+        }),
+      );
+      expect(places).toEqual([
+        "outside",
+        "outside",
+        "outside",
+        "outside",
+        "outside",
+      ]);
+      row.forEach((box, index) => {
+        const bar = drawnOutsideBox(box, scale, false);
+        row.forEach((other) => {
+          expect(meets(bar, other)).toBe(false);
+        });
       });
-    });
+    }
   });
 
-  it("outside at 100%, where the gap holds it; inside where the canvas's visible edge would cut it", () => {
-    const at = (edge) =>
+  it("toolbarPlacement requires two-sided clearance between pages and never returns 'inside'", () => {
+    const width = toolbarWidth(false, 1); // 30 px
+    // Single-sided room (36 px = width + 1 gap) touches neighbour → outside-hover!
+    expect(
       toolbarPlacement({
-        room: 48,
-        edge,
+        room: width + PLAN_TOOLBAR_GAP,
         scale: 1,
-        width: toolbarWidth(false),
-        height: toolbarHeight(3, false),
+        width,
+        height: toolbarHeight(3, false, 1),
         boxHeight: 800,
-      });
-    expect(at(Infinity)).toBe("outside");
-    expect(at(toolbarWidth(false) + PLAN_TOOLBAR_GAP)).toBe("outside");
-    expect(at(20)).toBe("inside");
-  });
-
-  it("negative: a box shorter than the toolbar and its inset folds it to one ⋯ button", () => {
-    const place = (boxHeight, coarse = false) =>
+      }),
+    ).toBe("outside-hover");
+    // Two-sided room (42 px = width + 2 gaps) fits cleanly → outside!
+    expect(
+      toolbarPlacement({
+        room: width + PLAN_TOOLBAR_GAP * 2,
+        scale: 1,
+        width,
+        height: toolbarHeight(3, false, 1),
+        boxHeight: 800,
+      }),
+    ).toBe("outside");
+    // Tight edge (canvas visible right edge cuts it) → outside-hover, never inside.
+    expect(
+      toolbarPlacement({
+        room: Infinity,
+        edge: width + PLAN_TOOLBAR_GAP - 1,
+        scale: 1,
+        width,
+        height: toolbarHeight(3, false, 1),
+        boxHeight: 800,
+      }),
+    ).toBe("outside-hover");
+    expect(
+      toolbarPlacement({
+        room: Infinity,
+        edge: width + PLAN_TOOLBAR_GAP,
+        scale: 1,
+        width,
+        height: toolbarHeight(3, false, 1),
+        boxHeight: 800,
+      }),
+    ).toBe("outside");
+    // Even a very short box at 25% with zero room uses outside-hover (never inside).
+    expect(
       toolbarPlacement({
         room: 0,
         scale: 0.25,
-        width: toolbarWidth(coarse),
-        height: toolbarHeight(3, coarse),
-        boxHeight,
-      });
-    // 3 buttons: 96 screen px, and 6 px inset above and below.
-    expect(toolbarHeight(3, false)).toBe(96);
-    expect(place(4 * 108)).toBe("inside");
-    expect(place(4 * 107)).toBe("collapsed");
-    // A finger's buttons are taller: the same box folds.
-    expect(toolbarHeight(3, true)).toBe(144);
-    expect(place(4 * 108, true)).toBe("collapsed");
+        width: toolbarWidth(false, 0.25),
+        height: toolbarHeight(3, false, 0.25),
+        boxHeight: 40,
+      }),
+    ).toBe("outside-hover");
   });
 
-  it("button and toolbar sizes: 28 px buttons with a pointer, 44 px on touch", () => {
-    expect(toolbarWidth(false)).toBe(36);
-    expect(toolbarWidth(true)).toBe(52);
+  it("touch folds to a single compact outside ⋯ button below 50%, full 44 px outside at >= 50%, and outside-hover if tight", () => {
+    // At 25% with 144 px gutter (36 screen px), compact 22 px ⋯ fits with 6 px on both sides (34 <= 36).
+    expect(
+      toolbarPlacement({
+        room: GUTTER,
+        edge: 64,
+        scale: 0.25,
+        width: toolbarWidth(true, 0.25),
+        coarse: true,
+      }),
+    ).toBe("collapsed-outside");
+    // At 50% with 144 px gutter (72 screen px), full 50 px touch toolbar fits with 6 px on both sides (62 <= 72).
+    expect(
+      toolbarPlacement({
+        room: GUTTER,
+        edge: 64,
+        scale: 0.5,
+        width: toolbarWidth(true, 0.5),
+        coarse: true,
+      }),
+    ).toBe("outside");
+    // At 25% if a neighbour is too close (only 48 content px = 12 screen px), falls back to outside-hover.
+    expect(
+      toolbarPlacement({
+        room: 48,
+        edge: 64,
+        scale: 0.25,
+        width: toolbarWidth(true, 0.25),
+        coarse: true,
+      }),
+    ).toBe("outside-hover");
+  });
+
+  it("Fit and focusView reserve right room via insetRight so the rightmost or focused page keeps its toolbar outside", () => {
+    const reserve = toolbarRightReserve(false);
+    const metrics = {
+      ...EMPTY_CANVAS_METRICS,
+      viewWidth: 1280,
+      viewHeight: 800,
+      contentWidth: rowLayout.width,
+      contentHeight: rowLayout.height,
+      insetRight: reserve,
+    };
+    // At Fit on a 3-card wide desktop row (~4128 px), rightmost page still leaves >= needAtEdge.
+    const fitted = resolveView(
+      { fit: true, scale: 1, x: CANVAS_PAD, y: 48 },
+      metrics,
+    );
+    const threeWide = layoutPages([
+      { width: 1280, height: 800, hasToolbar: true },
+      { width: 1280, height: 800, hasToolbar: true },
+      { width: 1280, height: 800, hasToolbar: true },
+    ]);
+    const threeMetrics = {
+      ...metrics,
+      contentWidth: threeWide.width,
+      contentHeight: threeWide.height,
+    };
+    const threeFit = resolveView(
+      { fit: true, scale: 1, x: CANVAS_PAD, y: 48 },
+      threeMetrics,
+    );
+    const lastBox = { ...threeWide.positions[2], width: 1280, height: 800 };
+    const fitEdge =
+      threeMetrics.viewWidth -
+      (threeFit.x + (lastBox.x + lastBox.width) * threeFit.scale);
+    expect(fitEdge).toBeGreaterThanOrEqual(
+      toolbarWidth(false, threeFit.scale) + PLAN_TOOLBAR_GAP,
+    );
+    expect(
+      toolbarPlacement({
+        room: Infinity,
+        edge: fitEdge,
+        scale: threeFit.scale,
+        width: toolbarWidth(false, threeFit.scale),
+      }),
+    ).toBe("outside");
+
+    // Clicking the rightmost page's title (focusView) also keeps its toolbar outside.
+    const focused = focusView(lastBox, threeMetrics);
+    const focusEdge =
+      threeMetrics.viewWidth -
+      (focused.x + (lastBox.x + lastBox.width) * focused.scale);
+    expect(focusEdge).toBeGreaterThanOrEqual(
+      toolbarWidth(false, focused.scale) + PLAN_TOOLBAR_GAP,
+    );
+    expect(
+      toolbarPlacement({
+        room: Infinity,
+        edge: focusEdge,
+        scale: focused.scale,
+        width: toolbarWidth(false, focused.scale),
+      }),
+    ).toBe("outside");
+    expect(fitScale(threeMetrics)).toBe(threeFit.scale);
+    expect(fitted.scale).toBeGreaterThanOrEqual(CANVAS_MIN_SCALE);
+  });
+
+  it("narrow phone keeps single-column Fit at 100% while scrollable touch views and rightmost focus reserve full right room", () => {
+    const reserve = toolbarRightReserve(true);
+    // Single-column viewport-less phone page stays 342 px at 100% Fit (never squeezed to 94%).
+    const singleMetrics = {
+      ...EMPTY_CANVAS_METRICS,
+      viewWidth: 390,
+      viewHeight: 844,
+      contentWidth: 342,
+      contentHeight: 2400,
+      insetRight: reserve,
+    };
+    expect(pageBaseWidth(singleMetrics)).toBe(342);
+    expect(fitScale(singleMetrics)).toBe(1);
+
+    // 2-column 390×844 phone grid: focusing the rightmost column scrolls all
+    // the way past its 50 px touch toolbar with zero right clipping.
+    const twoPhone = layoutPages([
+      { width: 390, height: 844, hasToolbar: true },
+      { width: 390, height: 844, hasToolbar: true },
+    ]);
+    const phoneMetrics = {
+      ...EMPTY_CANVAS_METRICS,
+      viewWidth: 390,
+      viewHeight: 844,
+      contentWidth: twoPhone.width,
+      contentHeight: twoPhone.height,
+      insetRight: reserve,
+    };
+    const rightmost = { ...twoPhone.positions[1], width: 390, height: 844 };
+    const focused = focusView(rightmost, phoneMetrics, true);
+    const extents = scrollLayout(phoneMetrics, focused.scale);
+    const scrolled = scrollForView(focused, phoneMetrics);
+    const rightmostRight =
+      extents.left -
+      scrolled.left +
+      (rightmost.x + rightmost.width) * focused.scale;
+    const focusEdge = phoneMetrics.viewWidth - rightmostRight;
+    expect(focusEdge).toBeGreaterThanOrEqual(
+      toolbarWidth(true, focused.scale) + PLAN_TOOLBAR_GAP,
+    );
+    expect(
+      toolbarPlacement({
+        room: Infinity,
+        edge: focusEdge,
+        scale: focused.scale,
+        width: toolbarWidth(true, focused.scale),
+        coarse: true,
+      }),
+    ).toBe("outside");
+
+    // Scrolling all the way right at 50% zoom also exposes the rightmost 50 px touch toolbar cleanly.
+    const halfExtents = scrollLayout(phoneMetrics, 0.5);
+    const maxScrollLeft = Math.max(
+      0,
+      halfExtents.width - phoneMetrics.viewWidth,
+    );
+    const halfRight =
+      halfExtents.left - maxScrollLeft + (rightmost.x + rightmost.width) * 0.5;
+    const halfEdge = phoneMetrics.viewWidth - halfRight;
+    expect(halfEdge).toBeGreaterThanOrEqual(
+      toolbarWidth(true, 0.5) + PLAN_TOOLBAR_GAP,
+    );
+    expect(
+      toolbarPlacement({
+        room: Infinity,
+        edge: halfEdge,
+        scale: 0.5,
+        width: toolbarWidth(true, 0.5),
+        coarse: true,
+      }),
+    ).toBe("outside");
   });
 });

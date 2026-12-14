@@ -69,7 +69,9 @@ import {
   PLAN_TOOLBAR_LABEL_REACH,
   toolbarHeight,
   toolbarPlacement,
+  toolbarRightReserve,
   toolbarRooms,
+  toolbarScale,
   toolbarWidth,
   type ToolbarPlacement,
   rasterCost,
@@ -801,10 +803,15 @@ export function PlanCanvas({
           ),
     );
   }, []);
+  // #30718: the last page pressed on a touch screen, so a tight-gap outside
+  // toolbar on touch reveals only for the active/tapped page (never carpeting
+  // miniature cards).
+  const [activePageId, setActivePageId] = useState<string | null>(null);
   const pressPage = useCallback(
     (id: string | null) => {
       if (linkedRef.current !== null && id !== linkedRef.current)
         setLinkedRef.current?.(null);
+      setActivePageId(id);
       if (id !== null) noteUse(id);
       onPressPageRef.current?.(id);
     },
@@ -897,6 +904,15 @@ export function PlanCanvas({
   const drawn = resolveView(controller.view, metrics);
   const coarse = useCoarsePointer();
   const touch = coarsePointer ?? coarse;
+  // #30718: reserve right room in canvas metrics whenever any page has a side
+  // toolbar so desktop Fit, scrollable touch canvases, and title-click focus
+  // all leave room for the rightmost/focused page's outside toolbar (`fitScale`
+  // and `pageBaseWidth` omit the reserve on narrow 390 px phones so single-
+  // column overview Fit stays at 100%).
+  const anyToolbar = pages.some((page) => Boolean(page.actions));
+  const insetRight = anyToolbar ? toolbarRightReserve(touch) : 0;
+  const insetRightRef = useRef(insetRight);
+  insetRightRef.current = insetRight;
   // #30586: a twin fades in over its "Drawing…" placeholder, unless the
   // person asked for less motion.
   const reducedMotion = useReducedMotion();
@@ -940,6 +956,7 @@ export function PlanCanvas({
         contentWidth: content.offsetWidth,
         contentHeight: content.offsetHeight,
         insetBottom: insetRef.current?.offsetHeight ?? 0,
+        insetRight: insetRightRef.current,
       };
       // #30320: a size that only flips back to the one before the last, in
       // the same frame, is the canvas measuring its own layout (a scrollbar
@@ -1182,6 +1199,7 @@ export function PlanCanvas({
   const layoutInput = pages.map((page) => ({
     ...sizeOf(page),
     placement: placementOf(page),
+    hasToolbar: Boolean(page.actions),
   }));
   const layout = layoutPages(layoutInput);
   // A move the host has since placed otherwise is dropped (drawn from the
@@ -1200,7 +1218,7 @@ export function PlanCanvas({
   // content's real extents on a touch screen.
   useLayoutEffect(() => {
     measureRef.current();
-  }, [layout.width, layout.height]);
+  }, [layout.width, layout.height, insetRight]);
   const dots = Math.max(8, 16 * drawn.scale);
 
   // A touch screen's canvas (#10356): the pan is the viewport's scroll. A
@@ -1220,8 +1238,10 @@ export function PlanCanvas({
   }));
   // #30019: the room above each page for its label, in a tight grid.
   const rooms = labelRooms(boxes);
-  // #30590: where each page's side toolbar goes: beside its box while its
-  // row's gap and the canvas's visible edge hold it, else in its corner.
+  // #30590, #30718: where each page's side toolbar goes: outside its right
+  // edge (zoom-scaled on desktop, compact ⋯ on touch below 50%) when its gap
+  // has clearance on both sides and the viewport edge holds it; else
+  // `"outside-hover"` (never overlapping onto the design).
   const [toolbarHeights, setToolbarHeights] = useState<Record<string, number>>(
     {},
   );
@@ -1230,30 +1250,52 @@ export function PlanCanvas({
       was[id] === height ? was : { ...was, [id]: height },
     );
   }, []);
-  const barWidth = toolbarWidth(touch);
-  const barHeightOf = (page: PlanCanvasPage) =>
-    toolbarHeights[page.id ?? page.key] ?? toolbarHeight(3, touch);
+  const drawnKey = `${drawn.x}:${drawn.y}:${drawn.scale}`;
+  const [touchScroll, setTouchScroll] = useState<{
+    at: { left: number; top: number };
+    view: string;
+  } | null>(null);
+  const liveScroll =
+    touchScroll && touchScroll.view === drawnKey ? touchScroll.at : null;
+  const barScale = toolbarScale(drawn.scale, touch);
+  const barWidth = toolbarWidth(touch, drawn.scale);
+  const barHeightOf = (page: PlanCanvasPage) => {
+    const measuredHeight = toolbarHeights[page.id ?? page.key];
+    return measuredHeight !== undefined
+      ? measuredHeight * barScale
+      : toolbarHeight(3, touch, drawn.scale);
+  };
+  const barSpanOf = (page: PlanCanvasPage) =>
+    touch && touchLowZoom(drawn.scale) ? barWidth : barHeightOf(page);
   const barRooms = toolbarRooms(
     boxes,
-    pages.map((page) => barHeightOf(page) / drawn.scale),
+    pages.map((page) => barSpanOf(page) / drawn.scale),
     PLAN_TOOLBAR_LABEL_REACH / drawn.scale,
   );
-  const barPlaces: ToolbarPlacement[] = boxes.map((box, index) =>
-    toolbarPlacement({
+  const contentOriginX = touch
+    ? extents.left - (liveScroll ?? scrollForView(drawn, metrics)).left
+    : drawn.x;
+  const barPlaces: ToolbarPlacement[] = boxes.map((box, index) => {
+    const pageRight = contentOriginX + (box.x + box.width) * drawn.scale;
+    return toolbarPlacement({
       room: barRooms[index] ?? Infinity,
-      // Known once the canvas is measured: the screen px from the box's
-      // right edge to the canvas's.
+      // Known once the canvas is measured: the screen px from the box's right
+      // edge to the canvas's right edge; when a page sits wholly off the left
+      // edge (`pageRight <= 0`), degrade to `outside-hover` so its toolbar
+      // never floats orphaned or clipped at the left viewport edge (#30718).
       edge:
         metrics.viewWidth > 0
-          ? metrics.viewWidth - (drawn.x + (box.x + box.width) * drawn.scale)
+          ? pageRight <= 0
+            ? -1
+            : metrics.viewWidth - pageRight
           : Infinity,
       scale: drawn.scale,
       width: barWidth,
       height: barHeightOf(pages[index]!),
       boxHeight: box.height,
-    }),
-  );
-  const drawnKey = `${drawn.x}:${drawn.y}:${drawn.scale}`;
+      coarse: touch,
+    });
+  });
   const visibleAt = (scroll: { left: number; top: number } | null) =>
     visibleContent(
       touch && scroll
@@ -1262,12 +1304,6 @@ export function PlanCanvas({
       drawn.scale,
       metrics,
     );
-  const [touchScroll, setTouchScroll] = useState<{
-    at: { left: number; top: number };
-    view: string;
-  } | null>(null);
-  const liveScroll =
-    touchScroll && touchScroll.view === drawnKey ? touchScroll.at : null;
   const visible = visibleAt(liveScroll);
   // A canvas with no size (not laid out) cannot tell; every page mounts.
   const laidOut = metrics.viewWidth > 0 && metrics.viewHeight > 0;
@@ -1945,6 +1981,7 @@ export function PlanCanvas({
               ...metrics,
               contentWidth: layout.width,
               contentHeight: layout.height,
+              insetRight,
             },
             touch,
           ),
@@ -2505,6 +2542,10 @@ export function PlanCanvas({
             linked={linked !== null && linked === (page.id ?? page.key)}
             labelRoom={rooms[index] ?? Infinity}
             toolbar={barPlaces[index] ?? "outside"}
+            toolbarRevealed={
+              page.pinnedLive === true ||
+              (touch && activePageId === (page.id ?? page.key))
+            }
             coarse={touch}
             onToolbarSize={onToolbarSize}
             onPress={pressPage}
@@ -2638,6 +2679,7 @@ function CanvasPage({
   linked = false,
   labelRoom = Infinity,
   toolbar = "outside",
+  toolbarRevealed = false,
   coarse = false,
   onToolbarSize,
   onPress,
@@ -2789,7 +2831,9 @@ function CanvasPage({
   labelRoom?: number;
   /** #30590: where its side toolbar goes (`toolbarPlacement`). */
   toolbar?: ToolbarPlacement;
-  /** #30590: its toolbar's buttons take a finger (36 px), not a pointer. */
+  /** #30718: reveals an `"outside-hover"` toolbar while editing or active on touch. */
+  toolbarRevealed?: boolean;
+  /** #30590: its toolbar's buttons take a finger (44 px), not a pointer. */
   coarse?: boolean;
   /** #30590: its toolbar's height, in screen px, as drawn. */
   onToolbarSize?: (id: string, height: number) => void;
@@ -3835,12 +3879,14 @@ function CanvasPage({
         <PageToolbar
           page={page}
           placement={toolbar}
+          revealed={toolbarRevealed}
+          linked={linked}
           coarse={coarse}
           scale={scale}
           onSize={onToolbarSize}
           // #23116: on a touch screen the frames are drawn in a layer over
-          // the content; a toolbar in a box's corner is drawn there too, so
-          // its page's frame never covers it.
+          // the content; the toolbar is drawn there too, so its page's frame
+          // never covers it.
           layer={layered ? frameLayer : null}
           box={{
             x: lifted?.x ?? position.x,
@@ -4399,14 +4445,16 @@ function kitStripTakesWheel(event: WheelEvent, zoom: boolean): number | null {
 }
 
 /**
- * A page's side toolbar (#30590): its actions (`page.actions`, icon buttons)
- * stacked in a box of their own, drawn at the screen's size whatever the
- * zoom, as the label is. `outside`, it is beside the box's right edge,
- * top-aligned, `PLAN_TOOLBAR_GAP` screen px off it; `inside`, in the box's
- * top-right corner, over the page, where its row's gap or the canvas's edge
- * is too narrow for it; `collapsed`, there as one ⋯ button whose menu holds
- * the same actions, where the box is shorter than the toolbar. Outside the
- * page's frame, it is the same over a live frame and its Static Twin.
+ * A page's side toolbar (#30590, #30718): its actions (`page.actions`, icon
+ * buttons) stacked in a box of their own, positioned outside the page's right
+ * edge (`PLAN_TOOLBAR_GAP` screen px off it, top-aligned), scaled
+ * proportionally with zoom (`toolbarScale`). `outside` is always visible;
+ * `collapsed-outside` (touch below 50%) folds to one compact outside `⋯`
+ * button whose menu holds the same actions; `outside-hover` stays outside the
+ * right edge, hidden at rest when room is insufficient, and reveals on page
+ * hover, keyboard `:focus-within`, editing, or active touch tap — never
+ * overlapping onto the design. Outside the page's frame, it is the same over
+ * a live frame and its Static Twin.
  *
  * Its actions act for themselves (#25494): a click on one is not a click on
  * the page, so it neither ends a linked mark nor moves the address.
@@ -4414,6 +4462,8 @@ function kitStripTakesWheel(event: WheelEvent, zoom: boolean): number | null {
 function PageToolbar({
   page,
   placement,
+  revealed = false,
+  linked = false,
   coarse,
   scale,
   onSize,
@@ -4423,9 +4473,13 @@ function PageToolbar({
 }: {
   page: PlanCanvasPage;
   placement: ToolbarPlacement;
+  /** True while editing this page or when it is the active/tapped page on touch. */
+  revealed?: boolean;
+  /** True when the page wears the `?node=` linked ring and outer glow. */
+  linked?: boolean;
   coarse: boolean;
   scale: number;
-  /** Its height as drawn, in screen px, whenever that changes. */
+  /** Its unscaled layout height, in CSS px, whenever that changes. */
   onSize?: (id: string, height: number) => void;
   /** #23116: the frames' layer it is drawn in, over the page's frame; null,
    *  in the page's box. */
@@ -4435,7 +4489,9 @@ function PageToolbar({
   lifted: boolean;
 }) {
   const id = page.id ?? page.key;
-  const collapsed = placement === "collapsed";
+  const hoverReveal = placement === "outside-hover";
+  const collapsed =
+    placement === "collapsed-outside" || (coarse && touchLowZoom(scale));
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -4447,7 +4503,7 @@ function PageToolbar({
     if (!collapsed) setOpen(false);
   }, [collapsed]);
   // The stack is the same box whether beside the page or in its menu, so
-  // its height is the toolbar's either way.
+  // its unscaled offsetHeight is the toolbar's height either way.
   useLayoutEffect(() => {
     const stack = stackRef.current;
     if (!stack) return;
@@ -4480,23 +4536,19 @@ function PageToolbar({
       document.removeEventListener("keydown", onKey, true);
     };
   }, [open]);
-  const gap = PLAN_TOOLBAR_GAP / scale;
-  // Folded in a box barely taller than its ⋯, it is centred in the box's
-  // height, and in a box shorter than the ⋯ it is no taller than the box,
-  // so it stays inside it.
-  const boxScreen = box.height * scale;
-  const moreSide = toolbarWidth(coarse);
-  const moreHeight = Math.max(16, Math.min(moreSide, boxScreen));
-  const top = collapsed
-    ? Math.max(0, Math.min(PLAN_TOOLBAR_GAP, (boxScreen - moreHeight) / 2)) /
-      scale
-    : gap;
+  const barScale = toolbarScale(scale, coarse);
+  // Linked pages draw a 3 px ring + 5 px outer glow (8 px total); add 2 px on
+  // top of `PLAN_TOOLBAR_GAP` (6 px) so the glow clears the toolbar cleanly.
+  const screenGap = PLAN_TOOLBAR_GAP + (linked ? 2 : 0);
+  const gap = screenGap / scale;
+  const isRevealed = Boolean(revealed || lifted || open);
   const name = `${page.title} actions`;
   const toolbar = (
     <div
       className={cx(
         "cpc-toolbar-anchor",
-        (lifted || open) && "cpc-toolbar-anchor--raised",
+        (lifted || open || (hoverReveal && isRevealed)) &&
+          "cpc-toolbar-anchor--raised",
       )}
       style={
         layer
@@ -4508,16 +4560,27 @@ function PageToolbar({
         ref={rootRef}
         data-testid="plan-canvas-toolbar"
         data-placement={placement}
+        data-revealed={hoverReveal && isRevealed ? "true" : undefined}
         role="toolbar"
         aria-orientation="vertical"
         aria-label={name}
-        className={cx("cpc-toolbar", coarse && "cpc-toolbar--coarse")}
-        style={{
-          ...(placement === "outside"
-            ? { left: `calc(100% + ${gap}px)`, top: 0, transformOrigin: "0 0" }
-            : { right: gap, top, transformOrigin: "100% 0" }),
-          transform: `scale(${1 / scale})`,
-        }}
+        className={cx(
+          "cpc-toolbar",
+          coarse && "cpc-toolbar--coarse",
+          hoverReveal && "cpc-toolbar--hover",
+          hoverReveal && isRevealed && "cpc-toolbar--revealed",
+          coarse && hoverReveal && !isRevealed && "cpc-toolbar--touch-hidden",
+        )}
+        style={
+          {
+            left: `calc(100% + ${gap}px)`,
+            top: 0,
+            transformOrigin: "0 0",
+            transform: `scale(${barScale / scale})`,
+            "--cpc-toolbar-scale": String(barScale),
+            "--cpc-toolbar-bridge": `${screenGap / barScale + 2}px`,
+          } as CSSProperties
+        }
         // A press on it is its own: never the page's, the canvas's pan or a
         // page pick-up.
         onPointerDown={(event) => event.stopPropagation()}
@@ -4537,15 +4600,6 @@ function PageToolbar({
             aria-controls={stackId}
             onClick={() => setOpen((was) => !was)}
             className="cpc-toolbar-box cpc-toolbar-more"
-            style={
-              moreHeight < moreSide
-                ? {
-                    boxSizing: "border-box",
-                    height: moreHeight,
-                    paddingBlock: 0,
-                  }
-                : undefined
-            }
           >
             <MoreIcon />
           </button>

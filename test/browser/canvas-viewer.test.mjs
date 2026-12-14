@@ -244,10 +244,14 @@ test(
       await page.waitForFunction(
         () => document.querySelectorAll("[data-page-key]").length === 6,
       );
-      // Five framed pages and the link card.
+      // Five rendered pages (live frame or Static Twin) and the link card.
       await page.waitForFunction(
         () =>
-          document.querySelectorAll("[data-testid=canvas-frame]").length === 5,
+          [...document.querySelectorAll("[data-page-key]")].filter((el) =>
+            el.querySelector(
+              "[data-testid=canvas-frame], [data-testid=plan-canvas-twin]",
+            ),
+          ).length === 5,
       );
       assert.equal(
         await page.locator("[data-testid=canvas-link-card]").count(),
@@ -429,11 +433,14 @@ for (const [width, height] of [
             return state.pages.find((each) => each.key === key)?.placement;
           }, key);
         const drag = async (key, from) => {
-          const label = page
-            .locator(`[data-page-key^="${key}|"] .cpc-label`)
+          const handle = page
+            .locator(`[data-page-key^="${key}|"] .cpc-label-handle`)
             .first();
-          const box = await label.boundingBox();
-          const start = from ?? { x: box.x + 10, y: box.y + box.height / 2 };
+          const box = await handle.boundingBox();
+          const start = from ?? {
+            x: box.x + box.width / 2,
+            y: box.y + box.height / 2,
+          };
           const moved = moveAnswered(page, key);
           await page.mouse.move(start.x, start.y);
           await page.mouse.down();
@@ -448,8 +455,8 @@ for (const [width, height] of [
         };
 
         // The first page's label, where the warning used to float.
-        await drag("plan.html");
-        assert.ok(await placement("plan.html"));
+        await drag("diagram.svg");
+        assert.ok(await placement("diagram.svg"));
         const notice = page
           .locator("[data-testid=canvas-notice]")
           .filter({ hasText: "kept only until" });
@@ -487,7 +494,7 @@ for (const [width, height] of [
             const key = label
               .closest("[data-page-key]")
               .dataset.pageKey.split("|")[0];
-            if (key === "plan.html") continue;
+            if (key === "diagram.svg") continue;
             const left = Math.max(box.left, notice.left);
             const right = Math.min(box.right, notice.right);
             const top = Math.max(box.top, notice.top);
@@ -546,7 +553,11 @@ test(
       await page.goto(pathToFileURL(out).href);
       await page.waitForFunction(
         () =>
-          document.querySelectorAll("[data-testid=canvas-frame]").length === 5,
+          [...document.querySelectorAll("[data-page-key]")].filter((el) =>
+            el.querySelector(
+              "[data-testid=canvas-frame], [data-testid=plan-canvas-twin]",
+            ),
+          ).length === 5,
       );
       assert.equal(
         await page.locator("[data-testid=canvas-link-card]").count(),

@@ -459,10 +459,9 @@ button.cpc-label-title:focus-visible {
   }
 }
 
-/* #30590: a page's side toolbar. Its anchor is the page's box (in the box,
-   or at its place in the frames' layer on a touch screen); the toolbar is
-   beside its right edge or in its top-right corner (inline), at the
-   screen's size whatever the zoom. */
+/* #30590, #30718: a page's side toolbar. Its anchor is the page's box (in the
+   box, or at its place in the frames' layer on a touch screen); the toolbar
+   always sits outside its right edge, scaled proportionally with zoom. */
 .cpc-toolbar-anchor {
   pointer-events: none;
   position: absolute;
@@ -470,7 +469,10 @@ button.cpc-label-title:focus-visible {
   z-index: 2;
 }
 
-.cpc-toolbar-anchor--raised {
+.cpc-toolbar-anchor--raised,
+.cpc-page:hover > .cpc-toolbar-anchor,
+.cpc-page:focus-within > .cpc-toolbar-anchor,
+.cpc-toolbar-anchor:has(.cpc-toolbar--hover [aria-pressed="true"]) {
   z-index: 11;
 }
 
@@ -478,26 +480,67 @@ button.cpc-label-title:focus-visible {
   pointer-events: auto;
   position: absolute;
   font-size: 12px;
-  --cpc-toolbar-button: 28px;
+  --cpc-toolbar-button: 24px;
 }
 
 .cpc-toolbar--coarse {
   --cpc-toolbar-button: 44px;
 }
 
+/* #30718: when an extreme viewport or tight edge cannot hold an always-visible
+   outside toolbar with clearance on both sides, keep it outside the right edge
+   and hidden at rest (never overlapping onto the design), revealing smoothly on
+   page hover, keyboard focus-within, active editing, or touch tap. */
+.cpc-toolbar--hover {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease-out;
+}
+
+/* On touch scroll canvases, an unrevealed outside-hover toolbar past the right
+   edge must stay out of layout so Fit never acquires phantom sideways scroll. */
+.cpc-toolbar--touch-hidden {
+  display: none;
+}
+
+.cpc-toolbar--hover::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(-1 * var(--cpc-toolbar-bridge, 8px));
+  width: var(--cpc-toolbar-bridge, 8px);
+}
+
+.cpc-page:hover > .cpc-toolbar-anchor > .cpc-toolbar--hover,
+.cpc-page:focus-within > .cpc-toolbar-anchor > .cpc-toolbar--hover,
+.cpc-toolbar--hover:hover,
+.cpc-toolbar--hover:focus-within,
+.cpc-toolbar--hover:has([aria-pressed="true"]),
+.cpc-toolbar--hover.cpc-toolbar--revealed {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cpc-toolbar--hover {
+    transition: none;
+  }
+}
+
 .cpc-toolbar-box {
   border: 1px solid var(--cpc-toolbar-border);
-  border-radius: 8px;
+  border-radius: 7px;
   background-color: var(--cpc-popover);
   color: var(--cpc-popover-foreground);
   box-shadow: var(--cpc-shadow-toolbar);
-  padding: 3px;
+  padding: 2px;
 }
 
 .cpc-toolbar-stack {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 0;
 }
 
 /* Its buttons, whatever the host draws them with: square, the icon
@@ -512,11 +555,22 @@ button.cpc-label-title:focus-visible {
   align-items: center;
   justify-content: center;
   padding: 0;
-  border-radius: 6px;
+  border-radius: 5px;
+}
+
+.cpc-toolbar .cpc-toolbar-stack > * svg {
+  width: 13px;
+  height: 13px;
+}
+
+.cpc-toolbar--coarse .cpc-toolbar-stack > * svg {
+  width: 16px;
+  height: 16px;
 }
 
 /* Folded to one ⋯ button: its actions in a menu below it. */
 .cpc-toolbar-more {
+  position: relative;
   display: flex;
   box-sizing: content-box;
   width: var(--cpc-toolbar-button);
@@ -524,6 +578,17 @@ button.cpc-label-title:focus-visible {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+}
+
+/* #30718: expand the low-zoom compact ⋯ pill's touch hit area vertically to
+   ~44 screen px (and slightly into the own-page gap, never past the right edge)
+   without changing its visual pill size or causing sideways scroll on Fit. */
+.cpc-toolbar--coarse .cpc-toolbar-more::after {
+  content: "";
+  position: absolute;
+  inset: calc(-11px / var(--cpc-toolbar-scale, 1)) 0
+    calc(-11px / var(--cpc-toolbar-scale, 1))
+    calc(-4px / var(--cpc-toolbar-scale, 1));
 }
 
 .cpc-toolbar-more:hover {
@@ -540,14 +605,26 @@ button.cpc-label-title:focus-visible {
   height: 14px;
 }
 
+.cpc-toolbar--coarse .cpc-toolbar-more-icon {
+  width: 24px;
+  height: 24px;
+}
+
 .cpc-toolbar-stack--menu {
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
 }
 
+.cpc-toolbar--coarse .cpc-toolbar-stack--menu {
+  top: calc(100% + 8px);
+  transform-origin: 100% 0;
+  transform: scale(calc(1 / var(--cpc-toolbar-scale, 1)));
+}
+
 .cpc-toolbar-stack--closed {
   visibility: hidden;
+  pointer-events: none;
 }
 
 .cpc-linked-chip {

@@ -30,6 +30,12 @@ export const CANVAS_LABEL = 24;
 /** Between pages, in content px. */
 export const CANVAS_GAP = 48;
 /**
+ * Extra horizontal clearance reserved to the right of a page with a side
+ * toolbar (#30718), in content px, added on top of `CANVAS_GAP` (48 + 96 =
+ * 144 content px → 36 screen px at 25%, 72 at 50%, 144 at 100%).
+ */
+export const CANVAS_TOOLBAR_GUTTER = 96;
+/**
  * The room a page's label takes above its frame, in content px: the label is
  * `CANVAS_LABEL` screen px tall whatever the zoom, which is this many content
  * px at the smallest allowed scale, the worst case.
@@ -46,10 +52,15 @@ export const CANVAS_PAGE_CLEARANCE = CANVAS_GAP + CANVAS_LABEL_BAND;
  *  horizontal position follow the canvas's width instead. */
 export type CanvasView = panZoom.PanZoomView;
 
-/** What the canvas measured: its own size, the pages' row (unscaled), and
- *  how much of its end the floating composer covers. */
+/** What the canvas measured: its own size, the pages' row (unscaled), how
+ *  much of its end the floating composer covers, and optional right room for
+ *  outside page toolbars. */
 export interface CanvasMetrics extends panZoom.PanZoomMetrics {
   insetBottom: number;
+  /** Extra right room reserved for pages' outside side toolbars (#30718), in
+   *  screen px, added on top of `CANVAS_PAD`. Absent or 0 when no page has
+   *  actions. */
+  insetRight?: number;
 }
 
 export const INITIAL_CANVAS_VIEW: CanvasView = {
@@ -65,6 +76,7 @@ export const EMPTY_CANVAS_METRICS: CanvasMetrics = {
   contentWidth: 0,
   contentHeight: 0,
   insetBottom: 0,
+  insetRight: 0,
 };
 
 function sameMetrics(a: CanvasMetrics, b: CanvasMetrics): boolean {
@@ -73,7 +85,8 @@ function sameMetrics(a: CanvasMetrics, b: CanvasMetrics): boolean {
     a.viewHeight === b.viewHeight &&
     a.contentWidth === b.contentWidth &&
     a.contentHeight === b.contentHeight &&
-    a.insetBottom === b.insetBottom
+    a.insetBottom === b.insetBottom &&
+    (a.insetRight ?? 0) === (b.insetRight ?? 0)
   );
 }
 
@@ -98,6 +111,18 @@ export function measureFlipsBack(
   );
 }
 
+/** Right toolbar reserve applied to Fit scale and default page width (#30718):
+ *  honoured whenever the viewport still fits a 320 px page alongside its room
+ *  (all desktop/tablet widths), and omitted on narrow phones (e.g. 390 px,
+ *  where `390 - 48 - 40 = 302 < 320`) so single-column Fit stays at 100%.
+ *  `PLAN_RULES.room` keeps the full `insetRight` so scrollable touch canvases
+ *  and title-tap `focusView` reach past the rightmost page's toolbar cleanly. */
+function fitInsetRight(metrics: CanvasMetrics): number {
+  const reserve = metrics.insetRight ?? 0;
+  if (reserve <= 0) return 0;
+  return metrics.viewWidth - 2 * CANVAS_PAD - reserve >= 320 ? reserve : 0;
+}
+
 /** What makes this canvas the plan's: its range, the pages' room (their
  *  labels above, the floating composer below), and a Fit about the width. */
 const PLAN_RULES: panZoom.PanZoomRules<CanvasMetrics> = {
@@ -105,7 +130,7 @@ const PLAN_RULES: panZoom.PanZoomRules<CanvasMetrics> = {
   maxScale: CANVAS_MAX_SCALE,
   room: (metrics) => ({
     left: CANVAS_PAD,
-    right: CANVAS_PAD,
+    right: CANVAS_PAD + (metrics.insetRight ?? 0),
     top: CANVAS_PAD + CANVAS_LABEL,
     bottom: CANVAS_PAD + metrics.insetBottom,
   }),
@@ -114,7 +139,8 @@ const PLAN_RULES: panZoom.PanZoomRules<CanvasMetrics> = {
       ? 1
       : Math.min(
           1,
-          (metrics.viewWidth - 2 * CANVAS_PAD) / metrics.contentWidth,
+          (metrics.viewWidth - 2 * CANVAS_PAD - fitInsetRight(metrics)) /
+            metrics.contentWidth,
         ),
   fitCentresHeight: false,
   stops: [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2],
@@ -126,7 +152,10 @@ export const clampScale = (scale: number) =>
 
 /** A page's width before it reports its own: the canvas's, less its room. */
 export function pageBaseWidth(metrics: CanvasMetrics): number {
-  return Math.max(320, Math.floor(metrics.viewWidth - 2 * CANVAS_PAD));
+  return Math.max(
+    320,
+    Math.floor(metrics.viewWidth - 2 * CANVAS_PAD - fitInsetRight(metrics)),
+  );
 }
 
 /** The size a page was drawn for, in CSS px (#11392). */
@@ -308,6 +337,9 @@ export interface CanvasPageBox {
   width: number;
   height: number;
   placement?: { x: number; y: number } | null;
+  /** Whether this page has a vertical side toolbar beside its right edge
+   *  (#30718), reserving `CANVAS_TOOLBAR_GUTTER` extra horizontal clearance. */
+  hasToolbar?: boolean;
 }
 
 /** Where each page is drawn in the content, and the content's size: the
@@ -325,30 +357,83 @@ export interface CanvasLayout {
  *  CodePress's shared canvas accept it (`PLAN_PAGE_PLACEMENT_MAX`). */
 export const CANVAS_PLACEMENT_MAX = 20_000;
 
-type LaidBox = { x: number; y: number; width: number; height: number };
+type LaidBox = {
+  x: number;
+  y: number;
+  rawX: number;
+  width: number;
+  height: number;
+  hasToolbar?: boolean;
+};
+
+function horizontalGap(hasToolbar?: boolean): number {
+  return hasToolbar ? CANVAS_GAP + CANVAS_TOOLBAR_GUTTER : CANVAS_GAP;
+}
+
+function sameVerticalBand(
+  y: number,
+  height: number,
+  box: Pick<LaidBox, "y" | "height">,
+): boolean {
+  const top = y - CANVAS_LABEL_BAND;
+  const bottom = y + height;
+  return (
+    top < box.y + box.height + CANVAS_GAP &&
+    box.y - CANVAS_LABEL_BAND - CANVAS_GAP < bottom
+  );
+}
 
 /**
- * The no-overlap rule (#15790): `at` moved down, its x unchanged, past every
- * box in `placed` that its box (frame and label band, with `CANVAS_GAP`
- * around) meets, until it meets none.
+ * In-row toolbar clearance (#30718): an explicitly placed page that sits to
+ * the right of an earlier page in the same vertical band (in raw coordinates)
+ * is shifted right in-row when that earlier page has a toolbar (or was itself
+ * shifted right) and the gap is narrower than its required clearance, keeping
+ * existing multi-page rows horizontal instead of dropping pages to a new row.
+ */
+function shiftRightForToolbars(
+  at: { x: number; y: number },
+  height: number,
+  placed: readonly LaidBox[],
+): { x: number; y: number } {
+  const next = { ...at };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const box of placed) {
+      if (!box.hasToolbar && box.x <= box.rawX) continue;
+      if (!sameVerticalBand(next.y, height, box)) continue;
+      if (at.x < box.rawX + box.width) continue;
+      const minX = box.x + box.width + horizontalGap(box.hasToolbar);
+      if (next.x < minX) {
+        next.x = minX;
+        changed = true;
+      }
+    }
+  }
+  return next;
+}
+
+/**
+ * The no-overlap rule (#15790, #30718): `at` moved down, its x unchanged, past
+ * every box in `placed` that its box (frame and label band, with `CANVAS_GAP`
+ * around and `CANVAS_TOOLBAR_GUTTER` on the right of any page with a toolbar)
+ * meets, until it meets none.
  */
 function settleBelow(
   at: { x: number; y: number },
   width: number,
   height: number,
   placed: readonly LaidBox[],
+  hasToolbar = false,
 ): { x: number; y: number } {
   const next = { ...at };
   // Each pass moves `next.y` down past at least one box, so it ends.
   for (;;) {
-    const top = next.y - CANVAS_LABEL_BAND;
-    const bottom = next.y + height;
     const met = placed.filter(
       (box) =>
-        next.x < box.x + box.width + CANVAS_GAP &&
-        box.x - CANVAS_GAP < next.x + width &&
-        top < box.y + box.height + CANVAS_GAP &&
-        box.y - CANVAS_LABEL_BAND - CANVAS_GAP < bottom,
+        next.x < box.x + box.width + horizontalGap(box.hasToolbar) &&
+        box.x - horizontalGap(hasToolbar) < next.x + width &&
+        sameVerticalBand(next.y, height, box),
     );
     if (met.length === 0) return next;
     next.y =
@@ -359,28 +444,43 @@ function settleBelow(
 const finite = (value: number) => (Number.isFinite(value) ? value : 0);
 
 /**
- * The pages laid out (#10110): a placed page at its placement, any other one
- * after the previous page's resolved box in its row, `CANVAS_GAP` apart (the
- * first at the origin). A page is a box: its frame and the label band above
- * it (`CANVAS_LABEL_BAND`). One whose box, with `CANVAS_GAP` around it, meets
- * an earlier page's box moves down, its x unchanged, to
+ * The pages laid out (#10110, #30718): a placed page at its placement, any
+ * other one after the previous page's resolved box in its row, `CANVAS_GAP`
+ * apart (plus `CANVAS_TOOLBAR_GUTTER` when the previous page has a toolbar;
+ * the first at the origin). A page is a box: its frame and the label band
+ * above it (`CANVAS_LABEL_BAND`). An explicitly placed page sitting to the
+ * right of an earlier page with a toolbar in the same vertical band shifts
+ * right in-row so tight legacy rows stay horizontal with full toolbar gutters.
+ * Any remaining collision moves down, its x unchanged, to
  * `CANVAS_PAGE_CLEARANCE` below the lowest frame it meets, and again until it
- * is clear; so no frame or label ever covers another, at any zoom. Earlier
- * pages never move. A pure function of the sizes, so a page that grows moves
- * those after it down. The whole is shifted so its bounding box starts at
- * (0, 0).
+ * is clear; so no frame, label or toolbar ever covers another, at any zoom.
+ * Earlier pages never move. A pure function of the sizes, so a page that grows
+ * moves those after it down. The whole is shifted so its bounding box starts
+ * at (0, 0).
  */
 export function layoutPages(pages: readonly CanvasPageBox[]): CanvasLayout {
-  const placed: { x: number; y: number; width: number; height: number }[] = [];
-  let previous: (typeof placed)[number] | undefined;
+  const placed: LaidBox[] = [];
+  let previous: LaidBox | undefined;
   for (const page of pages) {
-    const at = page.placement
+    const rawAt = page.placement
       ? { x: finite(page.placement.x), y: finite(page.placement.y) }
       : previous
-        ? { x: previous.x + previous.width + CANVAS_GAP, y: previous.y }
+        ? {
+            x: previous.x + previous.width + horizontalGap(previous.hasToolbar),
+            y: previous.y,
+          }
         : { x: 0, y: 0 };
-    const { width, height } = page;
-    previous = { ...settleBelow(at, width, height, placed), width, height };
+    const { width, height, hasToolbar } = page;
+    const at = page.placement
+      ? shiftRightForToolbars(rawAt, height, placed)
+      : rawAt;
+    previous = {
+      ...settleBelow(at, width, height, placed, hasToolbar === true),
+      rawX: rawAt.x,
+      width,
+      height,
+      hasToolbar,
+    };
     placed.push(previous);
   }
   if (placed.length === 0)
@@ -413,12 +513,13 @@ export interface CanvasPageMove {
 /**
  * Page `index` dropped with its top-left at `to` (content px, as `layout`
  * draws it). It lands at the nearest free spot at or below there (the
- * no-overlap rule, against every other page as drawn), within
- * `[0, CANVAS_PLACEMENT_MAX]` and on whole px; the pages after it that would
- * otherwise move with it are pinned where they are (`carried`). Every other
- * page keeps its place, and so no two pages overlap after the move. Null
- * when it cannot land so: the free spot, or a page it would pin, lies past
- * `CANVAS_PLACEMENT_MAX`, where clamping it would overlap or move a page.
+ * no-overlap rule, against every other page as drawn, including horizontal
+ * toolbar clearance), within `[0, CANVAS_PLACEMENT_MAX]` and on whole px; the
+ * pages after it that would otherwise move with it are pinned where they are
+ * (`carried`). Every other page keeps its place, and so no two pages overlap
+ * after the move. Null when it cannot land so: the free spot, or a page it
+ * would pin, lies past `CANVAS_PLACEMENT_MAX`, where clamping it would overlap
+ * or move a page.
  */
 export function movePage(
   pages: readonly CanvasPageBox[],
@@ -436,7 +537,14 @@ export function movePage(
   pages.forEach((page, each) => {
     const at = layout.positions[each];
     if (each === index || !at) return;
-    others.push({ ...raw(at), width: page.width, height: page.height });
+    const where = raw(at);
+    others.push({
+      ...where,
+      rawX: where.x,
+      width: page.width,
+      height: page.height,
+      hasToolbar: page.hasToolbar,
+    });
   });
   const page = pages[index];
   const dropped = raw(to);
@@ -445,6 +553,7 @@ export function movePage(
     page?.width ?? 0,
     page?.height ?? 0,
     others,
+    page?.hasToolbar === true,
   );
   const carried: CanvasPageMove["carried"] = [];
   let outOfRange =
@@ -1293,38 +1402,75 @@ export function labelFit(
   };
 }
 
-// ── A page's side toolbar (#30590) ──────────────────────────────────────────
+// ── A page's side toolbar (#30590, #30718) ──────────────────────────────────
 
-/** How far a page's side toolbar sits off its box, outside it, or in from
- *  its top-right corner inside it, in screen px. */
+/** How far a page's side toolbar sits off its box, in screen px. */
 export const PLAN_TOOLBAR_GAP = 6;
 
-/** A toolbar button's side, in screen px: with a fine pointer, and on a
- *  touch screen, where it is a finger's 44 px target, as large as the
- *  header's buttons beside it. */
-export const PLAN_TOOLBAR_BUTTON = 28;
+/** A toolbar button's side, in screen px: with a fine pointer (`24 px`), and
+ *  on a touch screen (`44 px` when zoomed in, as large as the header's buttons
+ *  beside it). */
+export const PLAN_TOOLBAR_BUTTON = 24;
 export const PLAN_TOOLBAR_BUTTON_COARSE = 44;
 
-/** The toolbar's padding and border around its buttons, in screen px. */
-const PLAN_TOOLBAR_FRAME = 3 * 2 + 1 * 2;
+/** The toolbar's padding (`2 px` each side) and border (`1 px` each side)
+ *  around its buttons, in screen px. */
+const PLAN_TOOLBAR_FRAME = 2 * 2 + 1 * 2;
 
 /** The screen px a page's label reaches above its box (its line, padding
  *  and lift): a neighbour's label is as much in the way as its box. */
 export const PLAN_TOOLBAR_LABEL_REACH = 16 + 3 + PLAN_LABEL_RING_OUT;
 
-/** A page's side toolbar's width, in screen px. */
-export function toolbarWidth(coarse: boolean): number {
-  return (
-    (coarse ? PLAN_TOOLBAR_BUTTON_COARSE : PLAN_TOOLBAR_BUTTON) +
-    PLAN_TOOLBAR_FRAME
-  );
+/**
+ * How much a page's side toolbar scales on screen at canvas zoom `scale`
+ * (#30718):
+ * - Desktop (`!coarse`): `1.0` at ≥ ~77% (`30 × 78 px` for 3 buttons),
+ *   smoothly scaling down to `~0.83` at 50% (`~25 × 64 px`) and `~0.66` at
+ *   25% (`~20 × 52 px`, buttons ~16 px) so toolbars stay proportional beside
+ *   zoomed-out cards.
+ * - Touch (`coarse`): `1.0` (44 px targets) at ≥ 50%; below 50%
+ *   (`touchLowZoom`), scales down to a compact outside `⋯` button (`0.44` at
+ *   25% → `22 × 22 px`) so it fits cleanly in the horizontal gutter.
+ */
+export function toolbarScale(scale: number, coarse: boolean): number {
+  const at = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  if (coarse) {
+    return touchLowZoom(at)
+      ? Math.max(0.44, Math.min(0.64, 0.24 + 0.8 * at))
+      : 1;
+  }
+  return Math.max(0.65, Math.min(1, 0.5 + 0.65 * at));
 }
 
-/** A side toolbar of `count` buttons, its height in screen px, before it is
- *  drawn and measured. */
-export function toolbarHeight(count: number, coarse: boolean): number {
+/** A page's side toolbar's width, in screen px, at canvas zoom `scale`. */
+export function toolbarWidth(coarse: boolean, scale = 1): number {
+  const base =
+    (coarse ? PLAN_TOOLBAR_BUTTON_COARSE : PLAN_TOOLBAR_BUTTON) +
+    PLAN_TOOLBAR_FRAME;
+  return base * toolbarScale(scale, coarse);
+}
+
+/** A side toolbar of `count` buttons, its height in screen px at canvas zoom
+ *  `scale`, before it is drawn and measured. */
+export function toolbarHeight(
+  count: number,
+  coarse: boolean,
+  scale = 1,
+): number {
   const button = coarse ? PLAN_TOOLBAR_BUTTON_COARSE : PLAN_TOOLBAR_BUTTON;
-  return count * button + Math.max(0, count - 1) * 2 + PLAN_TOOLBAR_FRAME;
+  const base = count * button + PLAN_TOOLBAR_FRAME;
+  return base * toolbarScale(scale, coarse);
+}
+
+/**
+ * Extra right room reserved in `CanvasMetrics.insetRight` when any page has a
+ * side toolbar (#30718), in screen px, added on top of `CANVAS_PAD` so Fit and
+ * title-click `focusView` leave room for the rightmost/focused page's outside
+ * toolbar without clipping or forcing it onto the design.
+ */
+export function toolbarRightReserve(coarse: boolean): number {
+  const reach = toolbarWidth(coarse, 1) + PLAN_TOOLBAR_GAP;
+  return coarse ? Math.max(0, reach + 8 - CANVAS_PAD) : reach;
 }
 
 /**
@@ -1333,9 +1479,7 @@ export function toolbarHeight(count: number, coarse: boolean): number {
  * reaches into the band the toolbar takes (from the box's top down
  * `spans[index]` content px), its label above it counted (`labelReach`,
  * content px); Infinity when none does. A page that reaches back over the
- * box's right edge leaves no room. Pages keep `CANVAS_GAP` apart, but the
- * toolbar keeps its screen size at every zoom, so at low zoom a row's gaps
- * are narrower than it.
+ * box's right edge leaves no room.
  */
 export function toolbarRooms(
   boxes: readonly CanvasRect[],
@@ -1358,37 +1502,50 @@ export function toolbarRooms(
   });
 }
 
-/** Where a page's side toolbar is drawn: beside its box's right edge, in
- *  its top-right corner, or there as one ⋯ button whose menu holds them. */
-export type ToolbarPlacement = "outside" | "inside" | "collapsed";
+/**
+ * Where a page's side toolbar is drawn (#30718):
+ * - `"outside"`: always visible beside its box's right edge, with clearance on
+ *   both sides (own page and neighbour / viewport edge).
+ * - `"collapsed-outside"`: on touch below 50%, folded to a single compact
+ *   outside `⋯` button whose menu holds the actions.
+ * - `"outside-hover"`: still positioned outside the right edge (never inside
+ *   over the design!), hidden at rest when room is insufficient, and revealed
+ *   on hover, keyboard focus-within, editing, or active touch tap.
+ */
+export type ToolbarPlacement =
+  | "outside"
+  | "outside-hover"
+  | "collapsed-outside";
 
 /**
- * Where a page's side toolbar goes (#30590): outside its box's right edge,
- * top-aligned, when the `room` to its right (content px, `toolbarRooms`) at
- * `scale` and the canvas's own visible edge (`edge`, screen px from the
- * box's right edge; Infinity when not known) both hold it and its gap.
- * Else inside the box's top-right corner, over the page; and where the box
- * (`boxHeight`, content px) is shorter than the toolbar (`height`, screen
- * px) and its inset, one ⋯ button there.
+ * Where a page's side toolbar goes (#30590, #30718): outside its box's right
+ * edge, top-aligned, when the `room` to its right (content px, `toolbarRooms`)
+ * at `scale` holds the scaled `width` plus `PLAN_TOOLBAR_GAP` on BOTH sides
+ * (clearance from its own page and from any neighbour page) AND the canvas's
+ * visible right edge (`edge`, screen px from the box's right edge; Infinity
+ * when not known) holds `width + PLAN_TOOLBAR_GAP`. On touch below 50%, folds
+ * to a compact outside `⋯` button (`"collapsed-outside"`). When clearance is
+ * still insufficient (e.g. extreme viewport/edge state), returns
+ * `"outside-hover"` instead of ever overlapping onto the design.
  */
 export function toolbarPlacement({
   room,
   edge = Infinity,
   scale,
   width,
-  height,
-  boxHeight,
+  coarse = false,
 }: {
   room: number;
   edge?: number;
   scale: number;
   width: number;
-  height: number;
-  boxHeight: number;
+  height?: number;
+  boxHeight?: number;
+  coarse?: boolean;
 }): ToolbarPlacement {
-  const need = width + PLAN_TOOLBAR_GAP;
-  if (room * scale >= need && edge >= need) return "outside";
-  return boxHeight * scale >= height + PLAN_TOOLBAR_GAP * 2
-    ? "inside"
-    : "collapsed";
+  const needBetweenPages = width + PLAN_TOOLBAR_GAP * 2;
+  const needAtEdge = width + PLAN_TOOLBAR_GAP;
+  const fits = room * scale >= needBetweenPages && edge >= needAtEdge;
+  if (!fits) return "outside-hover";
+  return coarse && touchLowZoom(scale) ? "collapsed-outside" : "outside";
 }

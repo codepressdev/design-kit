@@ -113,8 +113,8 @@ function vertical<M extends PanZoomMetrics>(
   );
 }
 
-/** A fitted axis: centred, or, when even the fitted scale cannot fit it,
- *  where it was panned to, within its room. */
+/** A fitted axis: centred inside its room, or, when even the fitted scale
+ *  cannot fit it, where it was panned to, within its room. */
 function fittedAxis(
   view: number,
   size: number,
@@ -124,7 +124,7 @@ function fittedAxis(
 ): number {
   return size > view - start - end
     ? clamp(panned, ...axisRange(view, size, start, end))
-    : Math.max(start, (view - size) / 2);
+    : start + (view - start - end - size) / 2;
 }
 
 /**
@@ -307,6 +307,11 @@ export function scrollLayout<M extends PanZoomMetrics>(
   const fitsWidth = width <= metrics.viewWidth + 0.5;
   const centresHeight =
     rules.fitCentresHeight && height <= metrics.viewHeight + 0.5;
+  const left = fitsWidth
+    ? width <= metrics.viewWidth - room.left - room.right
+      ? room.left + (metrics.viewWidth - room.left - room.right - width) / 2
+      : Math.max(0, (metrics.viewWidth - width) / 2)
+    : room.left;
   return {
     width: fitsWidth
       ? metrics.viewWidth
@@ -314,7 +319,7 @@ export function scrollLayout<M extends PanZoomMetrics>(
     height: centresHeight
       ? metrics.viewHeight
       : Math.ceil(height + room.top + room.bottom),
-    left: fitsWidth ? Math.max(0, (metrics.viewWidth - width) / 2) : room.left,
+    left,
     top: centresHeight
       ? Math.max(0, (metrics.viewHeight - height) / 2)
       : room.top,
