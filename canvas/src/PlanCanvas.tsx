@@ -1076,6 +1076,16 @@ export function PlanCanvas({
     },
     [],
   );
+  // #22281: a page dragged by its label (see below). Here so a wheel zoom
+  // while one is carried commits each step (#30796): the drag reads the view.
+  const [pageDrag, setPageDrag] = useState<{
+    index: number;
+    from: { x: number; y: number };
+    at: { x: number; y: number };
+  } | null>(null);
+  // #30796: what the view committed now shows (content px), for a zoom drawn
+  // ahead of it to tell when it shows more than the canvas rendered for.
+  const committedVisible = useRef<CanvasRect | null>(null);
   const sizerRef = useRef<HTMLDivElement>(null);
   // What the sizer's ground was last rendered with: a pinch draws it by hand
   // and puts this back when it ends.
@@ -1085,6 +1095,7 @@ export function PlanCanvas({
     gesture,
     pinch,
     pinching,
+    zooming,
     viewportPoint,
     spaceHeld,
     dragging,
@@ -1127,6 +1138,35 @@ export function PlanCanvas({
       sizer.style.backgroundPosition = view
         ? `${view.x + scroll.left}px ${view.y + scroll.top}px`
         : groundRef.current.position;
+    },
+    // #30796: off a touch screen a wheel or gesture zoom is drawn by the
+    // content's transform once a frame and committed when it settles, so a
+    // zoom step never renders every page and toolbar. A carried page reads
+    // the view, so each step commits while one is. The controller's own
+    // updates (a page's refocus, a moved origin) commit it first.
+    view: pageDrag ? undefined : controller.view,
+    heldZoom: controller.heldZoom,
+    // The dotted ground follows it.
+    onZoomDraw: (drawn) => {
+      const viewport = viewportRef.current;
+      if (!viewport || !drawn) return;
+      const size = Math.max(8, 16 * drawn.scale);
+      viewport.style.backgroundSize = `${size}px ${size}px`;
+      viewport.style.backgroundPosition = `${drawn.x}px ${drawn.y}px`;
+    },
+    // The pages near the view mount (`twinWindow`, `mountWindow`): one
+    // viewport past it on every side. A zoom that shows past that is
+    // committed, so no page on screen is left unmounted.
+    zoomOutgrows: (drawn) => {
+      const was = committedVisible.current;
+      if (!was) return false;
+      const now = visibleContent(drawn, drawn.scale, metrics);
+      return (
+        now.x < was.x - was.width ||
+        now.y < was.y - was.height ||
+        now.x + now.width > was.x + 2 * was.width ||
+        now.y + now.height > was.y + 2 * was.height
+      );
     },
   });
   // #30096, #30711: a pinch or a drag moving the canvas ends a proxy field
@@ -1314,6 +1354,7 @@ export function PlanCanvas({
       metrics,
     );
   const visible = visibleAt(liveScroll);
+  committedVisible.current = visible;
   // A canvas with no size (not laid out) cannot tell; every page mounts.
   const laidOut = metrics.viewWidth > 0 && metrics.viewHeight > 0;
   // #23116: below 50% a touch screen spends the low-zoom budget, and each
@@ -2034,11 +2075,6 @@ export function PlanCanvas({
   // A move can move the content's origin (below).
   const followOrigin = useRef(false);
   const originRef = useRef(layout.origin);
-  const [pageDrag, setPageDrag] = useState<{
-    index: number;
-    from: { x: number; y: number };
-    at: { x: number; y: number };
-  } | null>(null);
   const carrying = pageDrag !== null;
   useEffect(() => {
     if (carrying) {
@@ -2296,16 +2332,22 @@ export function PlanCanvas({
     const following = followOrigin.current;
     followOrigin.current = false;
     if (!following) return;
-    const dx = (layout.origin.x - before.x) * drawn.scale;
-    const dy = (layout.origin.y - before.y) * drawn.scale;
-    if (dx === 0 && dy === 0) return;
-    if (touch) viewportRef.current?.scrollBy(-dx, -dy);
+    const ox = layout.origin.x - before.x;
+    const oy = layout.origin.y - before.y;
+    if (ox === 0 && oy === 0) return;
+    if (touch)
+      viewportRef.current?.scrollBy(-ox * drawn.scale, -oy * drawn.scale);
     else
-      update((current) => ({
-        ...current,
-        x: current.x + dx,
-        y: current.y + dy,
-      }));
+      // At the scale of the view it starts from: a wheel zoom still drawn
+      // is committed first (#30796), at a scale this render has not seen.
+      update((current, m) => {
+        const scale = resolveView(current, m).scale;
+        return {
+          ...current,
+          x: current.x + ox * scale,
+          y: current.y + oy * scale,
+        };
+      });
     // Only what a move changes; `drawn.scale` and `update` are read as they are.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layout.origin.x, layout.origin.y, moves]);
@@ -2329,7 +2371,7 @@ export function PlanCanvas({
     nudge,
     settled,
     request: onLoaded,
-  } = useTransformNudge(viewKey, pinching);
+  } = useTransformNudge(viewKey, pinching || zooming);
 
   const dotsImage = "radial-gradient(currentColor 1px, transparent 1.5px)";
   const drawnScale = drawn.scale * (nudge && chromium ? 1.0001 : 1);
@@ -2421,8 +2463,13 @@ export function PlanCanvas({
           ? { touchAction: pinching ? "none" : "pan-x pan-y" }
           : {
               backgroundImage: dotsImage,
-              backgroundSize: `${dots}px ${dots}px`,
-              backgroundPosition: `${drawn.x}px ${drawn.y}px`,
+              // #30796: a zoom drawn ahead of the view draws these itself.
+              ...(zooming
+                ? {}
+                : {
+                    backgroundSize: `${dots}px ${dots}px`,
+                    backgroundPosition: `${drawn.x}px ${drawn.y}px`,
+                  }),
             }
       }
     >
@@ -2436,7 +2483,13 @@ export function PlanCanvas({
             : {
                 width: layout.width,
                 height: layout.height,
-                transform: `translate(${drawn.x}px, ${drawn.y}px) scale(${drawnScale})`,
+                // #30796: a wheel or gesture zoom draws the transform itself
+                // until it settles (`usePanZoomInput`).
+                ...(zooming
+                  ? {}
+                  : {
+                      transform: `translate(${drawn.x}px, ${drawn.y}px) scale(${drawnScale})`,
+                    }),
                 transformOrigin: "0 0",
               }
         }
