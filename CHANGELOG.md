@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.27.4
+
+### Patch Changes
+
+- bbd5246: Reserve horizontal side-toolbar gutters (`CANVAS_TOOLBAR_GUTTER = 96` on top of `CANVAS_GAP = 48`) and Fit/focus right room (`insetRight` / `toolbarRightReserve`) for plan canvas pages with actions, slim desktop toolbar buttons to 24 px (`30 × 78 px` at 100%) with smooth zoom-proportional scaling (`toolbarScale`, down to `~20 × 52 px` at 25%), fold touch toolbars below 50% to a single compact outside `⋯` button, and eliminate `"inside"` design overlap in favor of two-sided clearance checks and `"outside-hover"` reveal on hover, keyboard focus, editing, or active touch tap.
+
 ## 0.27.3
 
 ### Patch Changes
