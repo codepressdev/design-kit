@@ -31,6 +31,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { chromium, webkit } from "@playwright/test";
 
+import { compose as composeKit, loadKit } from "../../src/kit.mjs";
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const scratch = mkdtempSync(
   join(process.env.TMPDIR || tmpdir(), "design-kit-canvas-twin-"),
@@ -3134,5 +3136,574 @@ test("WebKit touch at 40%: a style the page itself writes on the field while the
     assert.deepEqual(outline, { style: "solid", color: "red" });
   } finally {
     await scene.browser.close();
+  }
+});
+
+// ── #30658: a page's state strip ────────────────────────────────────────────
+
+const STATES_PAGE = composeKit(loadKit(join(root, "test/fixtures/kit")), {
+  frame: "route:orchestrator@1280",
+  slots: [
+    {
+      name: "main",
+      content: `<h1>Spend guardrails</h1>
+<button data-kit-set="page:loading">Load</button>
+<div data-kit-state="page:default" id="s-default">Two rules</div>
+<div data-kit-state="page:loading" id="s-loading" hidden>Loading rules…</div>
+<div data-kit-state="page:empty" id="s-empty" hidden>No rules yet</div>
+<div data-kit-state="page:error" id="s-error" hidden>Could not load rules</div>`,
+    },
+  ],
+});
+const LONG_TITLE =
+  "Plan Canvas · Billing Rules · Spend guardrails for every production deploy";
+
+/** In page: which state of `page` the page's twin shows. */
+const twinShows = (page, key) =>
+  page.evaluate((k) => {
+    const root = document.querySelector(
+      `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+    )?.shadowRoot;
+    if (!root) return null;
+    return [...root.querySelectorAll("[data-kit-state]")]
+      .filter((el) => !el.hasAttribute("hidden"))
+      .map((el) => el.getAttribute("data-kit-state"));
+  }, key);
+
+/** Until the page's twin shows `state` of `page` alone. */
+const waitTwin = (page, key, state) =>
+  page.waitForFunction(
+    ([k, want]) => {
+      const root = document.querySelector(
+        `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+      )?.shadowRoot;
+      if (!root) return false;
+      const shown = [...root.querySelectorAll("[data-kit-state]")]
+        .filter((el) => !el.hasAttribute("hidden"))
+        .map((el) => el.getAttribute("data-kit-state"));
+      return shown.length === 1 && shown[0] === want;
+    },
+    [key, state],
+  );
+
+/** What the strip's pills say, and which is pressed. */
+const stripState = (page) =>
+  page.evaluate(() =>
+    [...document.querySelectorAll('[data-testid="plan-canvas-state"]')].map(
+      (b) =>
+        `${b.textContent}${b.getAttribute("aria-pressed") === "true" ? "*" : ""}`,
+    ),
+  );
+
+/** The label, its title, its line and its strip, in screen px, and whether
+ *  the window scrolls sideways. */
+const labelBoxes = (page) =>
+  page.evaluate(() => {
+    const box = (el) => {
+      const r = el?.getBoundingClientRect();
+      return r
+        ? {
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            width: r.width,
+          }
+        : null;
+    };
+    const label = document.querySelector('[data-testid="plan-canvas-label"]');
+    const strip = label?.querySelector('[data-testid="plan-canvas-states"]');
+    // What a person sees of each pill: the pills' scroll area clips them.
+    const scroller = strip?.querySelector(".cpc-states-scroll");
+    const clip = scroller?.getBoundingClientRect();
+    const pills = [...(strip?.querySelectorAll("button") ?? [])]
+      .map((b) => {
+        const r = box(b);
+        if (!clip || !scroller.contains(b)) return r;
+        const left = Math.max(r.left, clip.left);
+        const right = Math.min(r.right, clip.right);
+        return right - left > 0.5
+          ? { ...r, left, right, width: right - left }
+          : null;
+      })
+      .filter(Boolean);
+    const resetButton = strip?.querySelector(
+      '[data-testid="plan-canvas-state-reset"]',
+    );
+    return {
+      label: box(label),
+      title: box(label?.querySelector('[data-testid="plan-canvas-title"]')),
+      line: box(label?.querySelector(".cpc-label-line")),
+      strip: box(strip),
+      stripShown: strip ? getComputedStyle(strip).display !== "none" : false,
+      pills,
+      reset: box(resetButton),
+      pillHeight: strip?.querySelector(".cpc-state")?.getBoundingClientRect()
+        .height,
+      pageScrollsSideways:
+        document.documentElement.scrollWidth > window.innerWidth,
+    };
+  });
+
+function assertNoOverlap(boxes, what) {
+  const { label, line, strip } = boxes;
+  assert.ok(strip && boxes.stripShown, `${what}: the strip is drawn`);
+  // Inside the label, after the title's line, none past the label's end.
+  assert.ok(
+    strip.left >= label.left - 0.5,
+    `${what}: strip starts in the label`,
+  );
+  assert.ok(
+    strip.right <= label.right + 0.5,
+    `${what}: strip ends in the label`,
+  );
+  assert.ok(
+    line.right <= strip.left + 0.5,
+    `${what}: title line ${line.right} before strip ${strip.left}`,
+  );
+  assert.ok(
+    line.width >= 40,
+    `${what}: the title keeps a share (${line.width})`,
+  );
+  // Each pill on the strip's one line, side by side.
+  for (const pill of boxes.pills) {
+    assert.ok(
+      pill.top >= label.top - 0.5 && pill.bottom <= label.bottom + 0.5,
+      `${what}: pill on the label's line`,
+    );
+  }
+  for (let i = 1; i < boxes.pills.length; i++)
+    assert.ok(
+      boxes.pills[i].left >= boxes.pills[i - 1].right - 0.5,
+      `${what}: pills ${i - 1} and ${i} overlap`,
+    );
+  // Reset is always whole, at the strip's end, whatever scrolls.
+  assert.ok(
+    boxes.reset &&
+      boxes.reset.left >= strip.left - 0.5 &&
+      boxes.reset.right <= label.right + 0.5,
+    `${what}: Reset is shown whole`,
+  );
+  assert.equal(boxes.pageScrollsSideways, false, `${what}: no sideways scroll`);
+}
+
+test("Chromium 1280 × 800: a page's state strip switches its Static Twin, is given back to its live frame, switches the frame, and Reset puts it back (#30658)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    await mount(
+      page,
+      {
+        pool: 1,
+        pages: [
+          {
+            key: "states",
+            title: LONG_TITLE,
+            html: STATES_PAGE,
+            viewport: { width: 1280, height: 800 },
+            placement: { x: 0, y: 0 },
+          },
+          {
+            key: "other",
+            title: "Other",
+            html: sharedPage("O"),
+            viewport: { width: 390, height: 844 },
+            placement: { x: 1400, y: 0 },
+          },
+        ],
+      },
+      undefined,
+      0.8,
+    );
+    await page.evaluate(() =>
+      window.__view.update(() => ({ fit: false, scale: 0.8, x: 20, y: 40 })),
+    );
+    await page.waitForSelector('[data-testid="plan-canvas-states"]');
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('[data-testid="plan-canvas-twin"]').length >
+        0,
+    );
+    assert.deepEqual(await stripState(page), [
+      "default*",
+      "loading",
+      "empty",
+      "error",
+    ]);
+    assertNoOverlap(await labelBoxes(page), "1280");
+
+    // The pointer on the other page: that one is the live one.
+    const other = await page.locator('[data-page-key="other"]').boundingBox();
+    await page.mouse.move(other.x + 20, other.y + 20);
+    await page.waitForSelector('[data-page-key="other"] iframe');
+    await page.waitForFunction(
+      () => !document.querySelector('[data-page-key="states"] iframe'),
+    );
+    // On its twin (no frame): the pill switches what the twin draws.
+    await page.click('[data-testid="plan-canvas-state"][data-state="empty"]');
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector(
+            '[data-testid="plan-canvas-state"][data-state="empty"]',
+          )
+          ?.getAttribute("aria-pressed") === "true",
+    );
+    await waitTwin(page, "states", "page:empty");
+
+    // Live: its new frame is given the state, and says its groups.
+    const box = await page.locator('[data-page-key="states"]').boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForSelector(
+      '[data-page-key="states"][data-revealed="true"]',
+    );
+    const frame = await frameOfPage(page, "states");
+    await frame.waitForFunction(
+      () =>
+        !document.getElementById("s-empty").hidden &&
+        document.getElementById("s-default").hidden,
+    );
+    // A pill on the live frame switches it.
+    await page.click('[data-testid="plan-canvas-state"][data-state="error"]');
+    await frame.waitForFunction(
+      () =>
+        !document.getElementById("s-error").hidden &&
+        document.getElementById("s-empty").hidden,
+    );
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector(
+            '[data-testid="plan-canvas-state"][data-state="error"]',
+          )
+          ?.getAttribute("aria-pressed") === "true",
+    );
+    assertNoOverlap(await labelBoxes(page), "1280 live");
+    // Let go, its twin (not drawn while the frame covered it) shows it.
+    const letGo = async () => {
+      await page.mouse.move(other.x + 20, other.y + 20);
+      await page.waitForFunction(
+        () => !document.querySelector('[data-page-key="states"] iframe'),
+      );
+    };
+    const goLive = async () => {
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.waitForSelector(
+        '[data-page-key="states"][data-revealed="true"]',
+      );
+      return frameOfPage(page, "states");
+    };
+    await letGo();
+    await waitTwin(page, "states", "page:error");
+    // Live again: the page's own trigger moves the strip too.
+    const again = await goLive();
+    await again.waitForFunction(
+      () => !document.getElementById("s-error").hidden,
+    );
+    await again.click("button");
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector(
+            '[data-testid="plan-canvas-state"][data-state="loading"]',
+          )
+          ?.getAttribute("aria-pressed") === "true",
+    );
+    // Reset: as it loaded, in the frame, the strip and the twin.
+    await page.click('[data-testid="plan-canvas-state-reset"]');
+    await again.waitForFunction(
+      () =>
+        !document.getElementById("s-default").hidden &&
+        document.getElementById("s-loading").hidden,
+    );
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector(
+            '[data-testid="plan-canvas-state"][data-state="default"]',
+          )
+          ?.getAttribute("aria-pressed") === "true",
+    );
+    await page.screenshot({
+      path: join(process.env.QA_SHOTS ?? scratch, "kit-states-1280-live.png"),
+    });
+    await letGo();
+    await waitTwin(page, "states", "page:default");
+    await page.screenshot({
+      path: join(process.env.QA_SHOTS ?? scratch, "kit-states-1280.png"),
+    });
+  } finally {
+    await browser.close();
+  }
+});
+
+for (const [name, viewport, touch, scale] of [
+  ["1024 × 800, a long title", { width: 1024, height: 800 }, false, 0.75],
+  ["390 × 844 touch", { width: 390, height: 844 }, true, 0.85],
+]) {
+  test(`Chromium ${name}: the strip and the title share the label's line with no overlap or sideways spill, and a pill still switches the twin (#30658)`, async () => {
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({
+        viewport,
+        // Touch, at the window's own width (the harness has no viewport
+        // meta, which a mobile emulation would lay out at 980 px).
+        ...(touch ? { hasTouch: true } : {}),
+      });
+      const width = viewport.width === 390 ? 390 : 1280;
+      await mount(page, {
+        pool: 0,
+        touch,
+        budget: touch ? 4_000_000 : undefined,
+        pages: [
+          {
+            key: "states",
+            title: LONG_TITLE,
+            html: STATES_PAGE,
+            viewport: { width, height: 800 },
+            placement: { x: 0, y: 0 },
+          },
+        ],
+      });
+      // As wide as the window, less a margin each side.
+      const fit = (viewport.width - 24) / width;
+      await page.evaluate(
+        (s) =>
+          window.__view.update(() => ({ fit: false, scale: s, x: 12, y: 40 })),
+        Math.min(scale, fit),
+      );
+      await page.waitForSelector('[data-testid="plan-canvas-states"]');
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll('[data-testid="plan-canvas-twin"]').length >
+          0,
+      );
+      const first = await labelBoxes(page);
+      assertNoOverlap(first, name);
+      // A touch screen's pills are its label actions' touch size.
+      if (touch)
+        assert.ok(
+          first.pillHeight >= 32,
+          `${name}: pills ${first.pillHeight} tall`,
+        );
+      await page.evaluate(() =>
+        window.addEventListener("message", (event) => {
+          const html =
+            event.data?.type === "cp-plan-dom-snapshot" ? event.data.html : "";
+          if (
+            /id="s-loading">/.test(html) &&
+            /id="s-default" hidden/.test(html)
+          )
+            window.__twinLoading = true;
+        }),
+      );
+      const pill = page.locator(
+        '[data-testid="plan-canvas-state"][data-state="loading"]',
+      );
+      await pill.scrollIntoViewIfNeeded();
+      if (touch) await pill.tap();
+      else await pill.click();
+      if (touch) {
+        // A tap on the label is a tap on the page: on a touch screen it goes
+        // live, its new frame is given the state, and the twin's DOM (drawn
+        // once the frame lets go) is the frame's, in that state.
+        const frame = await (
+          await page.waitForSelector('[data-frame-key="states"] iframe')
+        ).contentFrame();
+        await frame.waitForFunction(
+          () =>
+            !document.getElementById("s-loading").hidden &&
+            document.getElementById("s-default").hidden,
+        );
+        await page.waitForFunction(() => window.__twinLoading === true);
+      } else await waitTwin(page, "states", "page:loading");
+      assertNoOverlap(await labelBoxes(page), `${name} after`);
+      await page.screenshot({
+        path: join(
+          process.env.QA_SHOTS ?? scratch,
+          `kit-states-${viewport.width}.png`,
+        ),
+      });
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+test("Chromium: below 240 screen px, at low zoom, a label is its title alone: no strip (#30658)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    await mount(page, {
+      pool: 0,
+      pages: [
+        {
+          key: "states",
+          title: LONG_TITLE,
+          html: STATES_PAGE,
+          viewport: { width: 900, height: 600 },
+          placement: { x: 0, y: 0 },
+        },
+        {
+          key: "below",
+          title: "Below",
+          html: STATES_PAGE,
+          viewport: { width: 900, height: 600 },
+          placement: { x: 0, y: 640 },
+        },
+      ],
+    });
+    await page.evaluate(() =>
+      window.__view.update(() => ({ fit: false, scale: 0.25, x: 20, y: 40 })),
+    );
+    await page.waitForSelector(
+      '[data-testid="plan-canvas"][data-scale="0.25"]',
+    );
+    await page.waitForSelector('[data-testid="plan-canvas-states"]', {
+      state: "attached",
+    });
+    const shown = await page.evaluate(() =>
+      [...document.querySelectorAll('[data-testid="plan-canvas-states"]')].map(
+        (s) => getComputedStyle(s).display,
+      ),
+    );
+    assert.deepEqual(shown, ["none", "none"]);
+    // The compact label (rows close together) is still one line.
+    const labels = await page.evaluate(() =>
+      [...document.querySelectorAll('[data-testid="plan-canvas-label"]')].map(
+        (l) => ({
+          compact: l.dataset.compact === "true",
+          over:
+            l.scrollWidth > l.clientWidth + 1 &&
+            getComputedStyle(l).overflow !== "hidden",
+        }),
+      ),
+    );
+    assert.ok(labels.every((l) => !l.over));
+  } finally {
+    await browser.close();
+  }
+});
+
+const MANY_GROUPS_PAGE = composeKit(loadKit(join(root, "test/fixtures/kit")), {
+  frame: "route:orchestrator@1280",
+  slots: [
+    {
+      name: "main",
+      content: `<h1>Spend guardrails</h1>
+<div data-kit-state="page:default">Two rules</div>
+<div data-kit-state="page:loading" hidden>Loading rules…</div>
+<div data-kit-state="page:empty" hidden>No rules yet</div>
+<div data-kit-state="page:error" hidden>Could not load rules</div>
+<p data-kit-state="toast:none">.</p><p data-kit-state="toast:saved" hidden>Saved</p>
+<p data-kit-state="form:idle">Idle</p><p data-kit-state="form:saving" hidden>Saving</p>
+<p data-kit-state="form:error" hidden>Error</p>`,
+    },
+  ],
+});
+
+test("Chromium 1024 × 800, three groups: a wheel over the strip scrolls its pills, not the canvas; a fade marks the cut edge and Reset stays whole (#30658)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1024, height: 800 },
+    });
+    await mount(page, {
+      pool: 0,
+      pages: [
+        {
+          key: "many",
+          title: LONG_TITLE,
+          html: MANY_GROUPS_PAGE,
+          viewport: { width: 1280, height: 800 },
+          placement: { x: 0, y: 0 },
+        },
+        // Far below and right, so the canvas has room to pan either way.
+        {
+          key: "far",
+          title: "Far",
+          html: sharedPage("far"),
+          viewport: { width: 1280, height: 800 },
+          placement: { x: 4000, y: 4000 },
+        },
+      ],
+    });
+    await page.evaluate(() =>
+      window.__view.update(() => ({ fit: false, scale: 0.45, x: 200, y: 200 })),
+    );
+    await page.waitForSelector('[data-testid="plan-canvas-states-scroll"]');
+    const strip = page.getByTestId("plan-canvas-states-scroll");
+    const read = () =>
+      strip.evaluate((el) => ({
+        scroll: el.scrollLeft,
+        max: el.scrollWidth - el.clientWidth,
+        cutStart: el.hasAttribute("data-cut-start"),
+        cutEnd: el.hasAttribute("data-cut-end"),
+        label: (({ left, top }) => `${Math.round(left)},${Math.round(top)}`)(
+          document
+            .querySelector('[data-testid="plan-canvas-label"]')
+            .getBoundingClientRect(),
+        ),
+      }));
+    const before = await read();
+    assert.ok(before.max > 0, "the pills do not all fit");
+    assert.equal(before.scroll, 0);
+    assert.deepEqual([before.cutStart, before.cutEnd], [false, true]);
+    assertNoOverlap(await labelBoxes(page), "1024 three groups");
+
+    // An ordinary mouse wheel (down) over the pills moves them along.
+    const at = await strip.boundingBox();
+    await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+    await page.mouse.wheel(0, 60);
+    await page.waitForFunction(
+      () => document.querySelector(".cpc-states-scroll").scrollLeft > 0,
+    );
+    // Any pan the canvas would draw is drawn by the next frames.
+    const frames = () =>
+      page.evaluate(
+        () =>
+          new Promise((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(done)),
+          ),
+      );
+    await frames();
+    const moved = await read();
+    assert.equal(moved.label, before.label, "the canvas did not pan");
+    assert.equal(moved.cutStart, true);
+
+    // To the end: the last group's last pill and Reset are both reachable.
+    await page.mouse.wheel(0, 2000);
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".cpc-states-scroll");
+      return el.scrollLeft >= el.scrollWidth - el.clientWidth - 1;
+    });
+    await frames();
+    const end = await read();
+    assert.deepEqual([end.cutStart, end.cutEnd], [true, false]);
+    assert.equal(end.label, before.label, "the canvas did not pan");
+    assertNoOverlap(await labelBoxes(page), "1024 three groups, scrolled");
+    await page
+      .locator(
+        '[data-testid="plan-canvas-state"][data-group="form"][data-state="error"]',
+      )
+      .click();
+    await page.waitForFunction(() => {
+      const root = document.querySelector(
+        '[data-page-key="many"] [data-testid="plan-canvas-twin"]',
+      )?.shadowRoot;
+      const shown = [...(root?.querySelectorAll("[data-kit-state]") ?? [])]
+        .filter((el) => !el.hasAttribute("hidden"))
+        .map((el) => el.getAttribute("data-kit-state"));
+      return shown.join(" ") === "page:default toast:none form:error";
+    });
+    await page.screenshot({
+      path: join(process.env.QA_SHOTS ?? scratch, "kit-states-1024-groups.png"),
+    });
+  } finally {
+    await browser.close();
   }
 });

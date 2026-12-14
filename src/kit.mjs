@@ -960,37 +960,80 @@ const BEHAVIOUR_ATTRS = [
   "data-kit-state",
   "data-kit-set",
   "data-kit-after",
+  "data-kit-open",
+  "data-kit-close",
+  "data-kit-reset",
+  "data-kit-submit",
+  "data-kit-invalid",
+  "data-kit-bind",
+  "data-kit-text",
+  "data-kit-when",
+  "data-kit-when-empty",
+  "data-kit-filter",
+  "data-kit-item",
+  "data-kit-empty",
 ];
 
 /**
  * Hides what the behaviours hide even when the element's own CSS sets a
  * display (a captured story root with `display:flex` would ignore `hidden`).
- * The script marks toggle targets with `data-kit-target`.
+ * The script marks toggle and open targets with `data-kit-target`.
  */
 const BEHAVIOURS_CSS =
-  "\n[data-kit-panel][hidden],[data-kit-state][hidden],[data-kit-target][hidden]{display:none !important}";
+  "\n[data-kit-panel][hidden],[data-kit-state][hidden],[data-kit-target][hidden]{display:none !important}" +
+  "\n[data-kit-when][hidden],[data-kit-when-empty][hidden],[data-kit-item][hidden],[data-kit-empty][hidden]{display:none !important}";
 
 /** --show-new outlines behaviour triggers too, in a second colour. */
 const SHOW_TRIGGERS_CSS =
-  "\n[data-kit-toggle],[data-kit-tab],[data-kit-set]{outline:2px dashed #0090ff !important;outline-offset:2px}";
+  "\n[data-kit-toggle],[data-kit-tab],[data-kit-set]{outline:2px dashed #0090ff !important;outline-offset:2px}" +
+  "\n[data-kit-open],[data-kit-close],[data-kit-reset]{outline:2px dashed #0090ff !important;outline-offset:2px}";
 
 /**
  * The behaviour layer compose inlines once, at the end of the body, when the
  * page uses one of BEHAVIOUR_ATTRS. Plain DOM, no network and no storage, so
- * it runs in a `sandbox="allow-scripts"` frame with an opaque origin.
+ * it runs in a `sandbox="allow-scripts"` frame with an opaque origin. It
+ * changes nothing at boot: what the page shows before a click is the HTML as
+ * written, which is what `figure --page` and a Static Twin draw.
  *
  * - `data-kit-toggle="<id>"`: a click shows or hides the element with that
  *   id and sets `aria-expanded` on its triggers; a click outside it, or Esc,
  *   closes what a toggle opened.
+ * - `data-kit-open="<id>"` / `data-kit-close="<id>"`: a click only shows, or
+ *   only hides, it (a dialog, a drawer, a toast). What `data-kit-open`
+ *   opened closes on Esc, a click outside it, and a click on the element
+ *   itself rather than its content (its backdrop).
  * - `data-kit-tabs` holds `[data-kit-tab="<name>"]` triggers and
  *   `[data-kit-panel="<name>"]` panels; a click shows its panel, hides the
  *   others and sets `aria-selected`.
  * - `data-kit-set="<group>:<name>"` shows every `[data-kit-state]` of the
- *   group in that state and hides the rest of the group.
+ *   group in that state and hides the rest of the group. Several pairs,
+ *   space-separated (`"modal:closed toast:saved"`), switch several groups
+ *   in one click.
  * - `data-kit-after="<ms>:<state>"` (or `"<ms>:<group>:<state>"`) on a
  *   `[data-kit-state]` element schedules a transition after `<ms>` ms
  *   (clamped to 50–10000 ms) whenever that state is entered by a user
- *   action or chained timer, never on initial page boot.
+ *   action or chained timer, never on initial page boot. Entering the
+ *   group again cancels the pending one.
+ * - `data-kit-reset`: a click puts every group, form, field, filter, binding,
+ *   tab and opened element back as the page booted; `data-kit-reset="a b"`
+ *   resets only groups `a` and `b`.
+ * - `data-kit-submit="<group>:<state> …"` on a `<form>`: its submit button
+ *   or Enter in its field never reloads (a sandboxed frame would not submit
+ *   at all); a valid form switches to those states, an invalid one to the
+ *   `data-kit-invalid` pairs of its first invalid field, else of the form,
+ *   and the browser says what is wrong.
+ * - `data-kit-bind="<key>"` on a field: as it changes, `[data-kit-text=key]`
+ *   shows its value (its own text when the value is empty), and
+ *   `[data-kit-when=key]` shows while it has one (a checkbox: checked),
+ *   `[data-kit-when-empty=key]` while it has none.
+ * - `data-kit-filter="<id>"` on a text field: typing hides the
+ *   `[data-kit-item]` elements in `#id` whose text (or the attribute's own
+ *   value) does not contain it, case ignored, and shows `[data-kit-empty]`
+ *   (in `#id`, or naming it) when none is left.
+ *
+ * `window.__designKitRuntime` lets a host read and drive the groups:
+ * `groups()` (`[{ group, states, active }]`), `set(group, state)`,
+ * `reset(groups?)`; each change fires a `design-kit:states` event on window.
  *
  * A trigger that already has `data-state` (Radix-style markup) gets
  * open/closed or active/inactive there as well, so its captured styling
@@ -1002,7 +1045,7 @@ const BEHAVIOURS_JS = `(function () {
   if (window.__designKitBehaviours) return;
   window.__designKitBehaviours = true;
   var doc = document;
-  var TRIGGERS = "[data-kit-toggle],[data-kit-tab],[data-kit-set]";
+  var TRIGGERS = "[data-kit-toggle],[data-kit-tab],[data-kit-set],[data-kit-open],[data-kit-close],[data-kit-reset]";
   var NATIVE = /^(A|BUTTON|INPUT|SELECT|TEXTAREA|SUMMARY)$/;
   var opened = [];
   function list(selector, root) {
@@ -1016,6 +1059,18 @@ const BEHAVIOURS_JS = `(function () {
     var at = (value || "").indexOf(":");
     return at > 0 ? [value.slice(0, at), value.slice(at + 1)] : null;
   }
+  // "a:x b:y" is two pairs; a word without a colon belongs to the state
+  // before it, so a single "group:two words" reads as it always did.
+  function pairs(value) {
+    var out = [];
+    (value || "").trim().split(/\\s+/).forEach(function (word) {
+      if (!word) return;
+      var one = pair(word);
+      if (one) out.push(one);
+      else if (out.length) out[out.length - 1][1] += " " + word;
+    });
+    return out;
+  }
   function mirror(el, value) {
     if (el.hasAttribute("data-state")) el.setAttribute("data-state", value);
   }
@@ -1026,14 +1081,31 @@ const BEHAVIOURS_JS = `(function () {
       el.setAttribute("role", el.hasAttribute("data-kit-tab") ? "tab" : "button");
     }
   }
+  function byAttr(name, value) {
+    return list("[" + name + "]").filter(function (el) {
+      return el.getAttribute(name) === value;
+    });
+  }
+
+  var notifyQueued = false;
+  function notify() {
+    if (notifyQueued) return;
+    notifyQueued = true;
+    setTimeout(function () {
+      notifyQueued = false;
+      try { window.dispatchEvent(new Event("design-kit:states")); } catch (error) {}
+    }, 0);
+  }
 
   function triggersOf(id) {
-    return list("[data-kit-toggle]").filter(function (t) {
-      return t.getAttribute("data-kit-toggle") === id;
-    });
+    return byAttr("data-kit-toggle", id).concat(byAttr("data-kit-open", id));
   }
   function setOpen(target, open) {
     show(target, open);
+    if (target.tagName === "DIALOG") {
+      if (open) target.setAttribute("open", "");
+      else target.removeAttribute("open");
+    }
     triggersOf(target.id).forEach(function (t) {
       t.setAttribute("aria-expanded", open ? "true" : "false");
       mirror(t, open ? "open" : "closed");
@@ -1044,8 +1116,9 @@ const BEHAVIOURS_JS = `(function () {
   }
   function closeOpened(clicked) {
     opened.slice().forEach(function (target) {
+      var backdrop = clicked === target && target.hasAttribute("data-kit-opened");
       var inside =
-        clicked &&
+        clicked && !backdrop &&
         (target.contains(clicked) ||
           triggersOf(target.id).some(function (t) {
             return t.contains(clicked);
@@ -1088,11 +1161,14 @@ const BEHAVIOURS_JS = `(function () {
     var delay = Math.min(10000, Math.max(50, parseInt(msStr, 10)));
     return { delay: delay, group: targetGroup, name: targetName };
   }
-  function setState(group, name, allowAfter) {
+  function cancel(group) {
     if (timers[group]) {
       clearTimeout(timers[group]);
       delete timers[group];
     }
+  }
+  function setState(group, name, allowAfter) {
+    cancel(group);
     var next = null;
     list("[data-kit-state]").forEach(function (el) {
       var state = pair(el.getAttribute("data-kit-state"));
@@ -1110,35 +1186,170 @@ const BEHAVIOURS_JS = `(function () {
         setState(next.group, next.name, true);
       }, next.delay);
     }
+    notify();
+  }
+  function setPairs(value) {
+    pairs(value).forEach(function (one) {
+      setState(one[0], one[1], true);
+    });
+  }
+  // The groups as the page shows them: each state once, in page order, and
+  // the state of the group's first shown element.
+  function groups() {
+    var out = [], at = Object.create(null);
+    list("[data-kit-state]").forEach(function (el) {
+      var state = pair(el.getAttribute("data-kit-state"));
+      if (!state) return;
+      var entry = at[state[0]];
+      if (!entry) {
+        entry = at[state[0]] = { group: state[0], states: [], active: "" };
+        out.push(entry);
+      }
+      if (entry.states.indexOf(state[1]) < 0) entry.states.push(state[1]);
+      if (!entry.active && !el.hasAttribute("hidden")) entry.active = state[1];
+    });
+    return out;
   }
 
-  list("[data-kit-toggle]").forEach(function (t) {
+  // ---- fields: bindings and filters ----------------------------------
+  function fieldValue(el) {
+    var type = (el.getAttribute("type") || "").toLowerCase();
+    if (type === "checkbox") return el.checked ? el.getAttribute("value") || "on" : "";
+    if (type === "radio") {
+      var key = el.getAttribute("data-kit-bind");
+      var on = byAttr("data-kit-bind", key).filter(function (r) { return r.checked; })[0];
+      return on ? on.value : "";
+    }
+    return el.value == null ? "" : String(el.value);
+  }
+  function applyBind(el) {
+    var key = el.getAttribute("data-kit-bind");
+    var value = fieldValue(el);
+    byAttr("data-kit-text", key).forEach(function (out) {
+      var own = boot.texts.get(out);
+      out.textContent = value || (own == null ? "" : own);
+    });
+    byAttr("data-kit-when", key).forEach(function (out) { show(out, !!value); });
+    byAttr("data-kit-when-empty", key).forEach(function (out) { show(out, !value); });
+  }
+  function applyFilter(input) {
+    var box = doc.getElementById(input.getAttribute("data-kit-filter"));
+    if (!box) return;
+    var query = String(input.value || "").trim().toLowerCase();
+    var shown = 0;
+    list("[data-kit-item]", box).forEach(function (item) {
+      var text = item.getAttribute("data-kit-item") || item.textContent || "";
+      var on = query
+        ? text.toLowerCase().indexOf(query) >= 0
+        : !boot.hidden.get(item);
+      show(item, on);
+      if (on) shown++;
+    });
+    list("[data-kit-empty]", box).concat(byAttr("data-kit-empty", box.id)).forEach(function (empty) {
+      var named = empty.getAttribute("data-kit-empty");
+      if (named && named !== box.id) return;
+      show(empty, query ? shown === 0 : !boot.hidden.get(empty));
+    });
+  }
+
+  // ---- what the page booted with, for data-kit-reset -----------------
+  var boot = { texts: new Map(), hidden: new Map(), tabs: new Map() };
+  // Whether an element is shown as written: a native dialog by its open
+  // attribute, anything else by hidden.
+  function isOpen(el) {
+    return el.tagName === "DIALOG" ? el.hasAttribute("open") : !el.hasAttribute("hidden");
+  }
+  function remember(el) {
+    if (!boot.hidden.has(el)) boot.hidden.set(el, !isOpen(el));
+  }
+  var resetting = false;
+  function resetAll() {
+    Object.keys(timers).forEach(cancel);
+    opened.slice().forEach(function (target) { setOpen(target, false); });
+    boot.hidden.forEach(function (wasHidden, el) {
+      if (el.hasAttribute("data-kit-target")) setOpen(el, !wasHidden);
+      else show(el, !wasHidden);
+    });
+    // What was written open was not opened by a click: an outside click
+    // leaves it, as on the page as loaded.
+    opened.length = 0;
+    boot.tabs.forEach(function (was, tab) {
+      ["aria-selected", "data-state"].forEach(function (name, i) {
+        if (was[i] === null) tab.removeAttribute(name);
+        else tab.setAttribute(name, was[i]);
+      });
+    });
+    // Its own texts and bindings come back below, from boot, not from the
+    // fields' default values (the reset listener leaves these alone).
+    resetting = true;
+    try {
+      list("form").forEach(function (form) { form.reset(); });
+    } finally {
+      resetting = false;
+    }
+    list("input,select,textarea").forEach(function (field) {
+      if (field.form) return;
+      if ("defaultChecked" in field) field.checked = field.defaultChecked;
+      if (field.tagName === "SELECT") {
+        Array.prototype.forEach.call(field.options, function (o) { o.selected = o.defaultSelected; });
+      } else if ("defaultValue" in field) field.value = field.defaultValue;
+    });
+    boot.texts.forEach(function (text, el) { el.textContent = text; });
+    notify();
+  }
+  // A group's elements each back as the page loaded them.
+  function reset(names) {
+    if (!names || !names.length) return resetAll();
+    names.forEach(function (group) {
+      cancel(group);
+      list("[data-kit-state]").forEach(function (el) {
+        var state = pair(el.getAttribute("data-kit-state"));
+        if (state && state[0] === group && boot.hidden.has(el)) {
+          show(el, !boot.hidden.get(el));
+        }
+      });
+    });
+    notify();
+  }
+
+  // ---- boot: read the page, change nothing it shows ------------------
+  list("[data-kit-toggle],[data-kit-open]").forEach(function (t) {
     focusable(t);
-    var target = doc.getElementById(t.getAttribute("data-kit-toggle"));
+    var id = t.getAttribute("data-kit-toggle") || t.getAttribute("data-kit-open");
+    var target = id && doc.getElementById(id);
     if (!target) return;
     target.setAttribute("data-kit-target", "");
+    if (t.hasAttribute("data-kit-open")) target.setAttribute("data-kit-opened", "");
+    remember(target);
     t.setAttribute("aria-controls", target.id);
-    t.setAttribute("aria-expanded", target.hasAttribute("hidden") ? "false" : "true");
+    t.setAttribute("aria-expanded", isOpen(target) ? "true" : "false");
+  });
+  list("[data-kit-close],[data-kit-reset]").forEach(focusable);
+  list("[data-kit-close]").forEach(function (t) {
+    var target = doc.getElementById(t.getAttribute("data-kit-close"));
+    if (!target) return;
+    target.setAttribute("data-kit-target", "");
+    remember(target);
   });
   list("[data-kit-tabs]").forEach(function (box) {
     var tabs = own(box, "[data-kit-tab]");
     if (!tabs.length) return;
     tabs.forEach(focusable);
-    var current = tabs.filter(function (t) {
-      return t.getAttribute("aria-selected") === "true" || t.getAttribute("data-state") === "active";
-    })[0] || tabs[0];
-    selectTab(box, current.getAttribute("data-kit-tab"));
+    // Recorded for Reset only: a box is shown as written until a click.
+    tabs.forEach(function (t) {
+      boot.tabs.set(t, [t.getAttribute("aria-selected"), t.getAttribute("data-state")]);
+    });
+    own(box, "[data-kit-panel]").forEach(function (p) {
+      remember(p);
+      boot.tabs.set(p, [p.getAttribute("aria-selected"), p.getAttribute("data-state")]);
+    });
   });
-  // Each group starts in the state of its first visible element.
-  var groups = Object.create(null);
-  list("[data-kit-state]").forEach(function (el) {
-    var state = pair(el.getAttribute("data-kit-state"));
-    if (state && !(state[0] in groups) && !el.hasAttribute("hidden")) groups[state[0]] = state[1];
-  });
-  Object.keys(groups).forEach(function (group) {
-    setState(group, groups[group], false);
-  });
+  // Each group's elements, recorded for Reset only: the page is shown as
+  // written until a click.
+  list("[data-kit-state]").forEach(remember);
   list("[data-kit-set]").forEach(focusable);
+  list("[data-kit-text]").forEach(function (el) { boot.texts.set(el, el.textContent); });
+  list("[data-kit-when],[data-kit-when-empty],[data-kit-item],[data-kit-empty]").forEach(remember);
 
   doc.addEventListener("click", function (event) {
     var el = event.target;
@@ -1150,13 +1361,25 @@ const BEHAVIOURS_JS = `(function () {
     // navigate the mockup away or submit; the click only switches state.
     var control = el.closest("a,button");
     if (control && trigger.contains(control)) event.preventDefault();
-    var state = pair(trigger.getAttribute("data-kit-set"));
-    if (state) setState(state[0], state[1], true);
+    if (trigger.hasAttribute("data-kit-reset")) {
+      var names = (trigger.getAttribute("data-kit-reset") || "").trim();
+      reset(names ? names.split(/\\s+/) : null);
+    }
+    if (trigger.hasAttribute("data-kit-set")) setPairs(trigger.getAttribute("data-kit-set"));
     var box = trigger.hasAttribute("data-kit-tab") && trigger.closest("[data-kit-tabs]");
     if (box) selectTab(box, trigger.getAttribute("data-kit-tab"));
+    var target;
     if (trigger.hasAttribute("data-kit-toggle")) {
-      var target = doc.getElementById(trigger.getAttribute("data-kit-toggle"));
+      target = doc.getElementById(trigger.getAttribute("data-kit-toggle"));
       if (target) setOpen(target, target.hasAttribute("hidden"));
+    }
+    if (trigger.hasAttribute("data-kit-close")) {
+      target = doc.getElementById(trigger.getAttribute("data-kit-close"));
+      if (target) setOpen(target, false);
+    }
+    if (trigger.hasAttribute("data-kit-open")) {
+      target = doc.getElementById(trigger.getAttribute("data-kit-open"));
+      if (target) setOpen(target, true);
     }
   });
   doc.addEventListener("keydown", function (event) {
@@ -1175,6 +1398,83 @@ const BEHAVIOURS_JS = `(function () {
       el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
     }
   });
+  function onField(event) {
+    var el = event.target;
+    if (!el || !el.hasAttribute) return;
+    if (el.hasAttribute("data-kit-bind")) applyBind(el);
+    if (el.hasAttribute("data-kit-filter")) applyFilter(el);
+  }
+  doc.addEventListener("input", onField);
+  doc.addEventListener("change", onField);
+  // A form's own reset (a reset button) brings back its bindings and filters.
+  doc.addEventListener("reset", function (event) {
+    if (resetting) return;
+    var form = event.target;
+    setTimeout(function () {
+      list("[data-kit-bind],[data-kit-filter]", form).forEach(function (el) {
+        onField({ target: el });
+      });
+    }, 0);
+  }, true);
+  // A frame sandboxed without allow-forms never submits a form, nor checks
+  // one: its submit button, Enter in its field and its own submit event
+  // each come here instead, and the page never reloads.
+  function submitForm(form) {
+    var bad = Array.prototype.filter.call(form.elements || [], function (field) {
+      return field.willValidate && field.validity && !field.validity.valid;
+    })[0];
+    if (bad) {
+      setPairs(bad.getAttribute("data-kit-invalid") || form.getAttribute("data-kit-invalid"));
+      try { form.reportValidity(); } catch (error) {}
+      return;
+    }
+    setPairs(form.getAttribute("data-kit-submit"));
+  }
+  function kitForm(el) {
+    var form = el && el.form;
+    return form && form.hasAttribute("data-kit-submit") ? form : null;
+  }
+  doc.addEventListener("click", function (event) {
+    var el = event.target && event.target.closest && event.target.closest("button,input");
+    var form = kitForm(el);
+    if (!form || (el.type !== "submit" && el.type !== "image")) return;
+    event.preventDefault();
+    submitForm(form);
+  });
+  doc.addEventListener("keydown", function (event) {
+    var el = event.target;
+    if (event.key !== "Enter" || !el || el.tagName !== "INPUT") return;
+    if (/^(button|checkbox|radio|reset|submit|image|file|color|range)$/.test(el.type)) return;
+    var form = kitForm(el);
+    if (!form) return;
+    event.preventDefault();
+    submitForm(form);
+  });
+  doc.addEventListener("submit", function (event) {
+    var form = event.target;
+    if (!form || !form.hasAttribute || !form.hasAttribute("data-kit-submit")) return;
+    event.preventDefault();
+    submitForm(form);
+  });
+
+  function name(value) {
+    return typeof value === "string" && value.length > 0 && value.length <= 200 ? value : null;
+  }
+  window.__designKitRuntime = {
+    version: 1,
+    groups: groups,
+    set: function (group, state) {
+      if (!name(group) || !name(state)) return false;
+      if (!groups().some(function (g) { return g.group === group && g.states.indexOf(state) >= 0; }))
+        return false;
+      setState(group, state, false);
+      return true;
+    },
+    reset: function (names) {
+      reset(Array.isArray(names) ? names.filter(name) : name(names) ? [names] : null);
+    }
+  };
+  notify();
 })();`;
 
 /**
@@ -1863,9 +2163,32 @@ export function compose(
     ),
   );
   const bodyElements = elements(sanitized);
+  // A CSS string's content: its quote, backslash, line breaks and any
+  // "<" (so it cannot end the style element) escaped.
+  const cssString = (text) =>
+    text.replace(/[\\"<\n\r\f]/g, (c) => `\\${c.charCodeAt(0).toString(16)} `);
   const behaves = bodyElements.some((e) =>
     BEHAVIOUR_ATTRS.some((name) => Object.hasOwn(e.attrs, name)),
   );
+  // The elements a toggle, open or close trigger names stay hidden while
+  // written hidden, whatever their own display, before the script marks
+  // them as well as after (#30658): the first draw is the HTML as written.
+  const targetIds = [
+    ...new Set(
+      bodyElements.flatMap((e) =>
+        ["data-kit-toggle", "data-kit-open", "data-kit-close"]
+          .map((name) => e.attrs[name])
+          .filter((id) => typeof id === "string" && id.trim() !== ""),
+      ),
+    ),
+  ].sort();
+  const targetsCss = targetIds.length
+    ? "\n" +
+      targetIds
+        .map((id) => `[id="${cssString(decodeEntities(id))}"][hidden]`)
+        .join(",") +
+      "{display:none !important}"
+    : "";
   const body = restoreAuthorScripts(sanitized, scriptKey, heldScripts);
 
   // Stories' sheet first, then the route sheets, as before page sources.
@@ -1888,7 +2211,7 @@ export function compose(
     (showNew
       ? "\n[data-kit-new]{outline:2px dashed #e5484d !important;outline-offset:2px}"
       : "") +
-    (behaves ? BEHAVIOURS_CSS : "") +
+    (behaves ? BEHAVIOURS_CSS + targetsCss : "") +
     (showNew && behaves ? SHOW_TRIGGERS_CSS : "");
   const behaviourScript = behaves
     ? `<script data-kit-behaviours>\n${BEHAVIOURS_JS}\n</script>\n`

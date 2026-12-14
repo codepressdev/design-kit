@@ -31,6 +31,7 @@ import {
   cspHashSource,
   planInsertionPoints,
 } from "./planBridgeHtml.ts";
+import { parseKitGroups, type PlanKitGroup } from "./kitStates.ts";
 
 /** The tallest a page's frame grows, in CSS px. */
 export const PLAN_PAGE_MAX_HEIGHT = 40_000;
@@ -445,6 +446,8 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       else if (data.type === "cp-plan-proxy-input") proxyInput(data);
       else if (data.type === "cp-plan-proxy-end") proxyEnd(data);
       else if (data.type === "cp-plan-proxy-look") proxyLook(data);
+      else if (data.type === "cp-plan-set-kit-state") kitSet(data);
+      else if (data.type === "cp-plan-reset-kit-state") kitReset(data);
       return;
     }
     if (data.type !== "cp-plan-wheel" && data.type !== "cp-plan-gesture")
@@ -520,6 +523,111 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
         "[role=textbox], [role=combobox], [role=searchbox]")))) return;
     post({ type: "cp-plan-dblclick" });
   }
+  // ---- The kit's state groups (#30658) ------------------------------
+  // A composed page's \`data-kit-state\` groups are said to the canvas
+  // ("cp-plan-kit-states") at load and after each change, so its chrome can
+  // show them; the canvas switches one ("cp-plan-set-kit-state") or puts
+  // them back as the page loaded ("cp-plan-reset-kit-state"). The kit's own
+  // runtime does it where the page has one; else the DOM is switched here.
+  var KIT_MAX_GROUPS = 24, KIT_MAX_STATES = 24, KIT_MAX_NAME = 200;
+  var kitLast = "", kitBoot = null;
+  function kitRuntime() {
+    var runtime = window.__designKitRuntime;
+    return runtime && typeof runtime.groups === "function" ? runtime : null;
+  }
+  function kitPair(value) {
+    var at = (value || "").indexOf(":");
+    return at > 0 ? [value.slice(0, at), value.slice(at + 1)] : null;
+  }
+  function kitScan() {
+    var out = [], at = {};
+    var list = document.querySelectorAll("[data-kit-state]");
+    for (var n = 0; n < list.length && n < 5000; n++) {
+      var state = kitPair(list[n].getAttribute("data-kit-state"));
+      if (!state) continue;
+      var entry = Object.prototype.hasOwnProperty.call(at, state[0]) ? at[state[0]] : null;
+      if (!entry) {
+        entry = at[state[0]] = { group: state[0], states: [], active: "" };
+        out.push(entry);
+      }
+      if (entry.states.indexOf(state[1]) < 0) entry.states.push(state[1]);
+      if (!entry.active && !list[n].hasAttribute("hidden")) entry.active = state[1];
+    }
+    return out;
+  }
+  function kitName(value) {
+    return typeof value === "string" && value.length > 0 &&
+      value.length <= KIT_MAX_NAME ? value : null;
+  }
+  function kitGroups() {
+    var runtime = kitRuntime(), raw = null;
+    try { raw = runtime ? runtime.groups() : null; } catch (error) {}
+    if (!raw || !raw.length) raw = kitScan();
+    if (!kitBoot) {
+      kitBoot = {};
+      for (var b = 0; b < raw.length; b++) kitBoot[raw[b].group] = raw[b].active;
+    }
+    var out = [];
+    for (var i = 0; i < raw.length && out.length < KIT_MAX_GROUPS; i++) {
+      var group = kitName(raw[i] && raw[i].group);
+      if (!group) continue;
+      var states = [], from = raw[i].states || [];
+      for (var j = 0; j < from.length && states.length < KIT_MAX_STATES; j++)
+        if (kitName(from[j])) states.push(from[j]);
+      out.push({ group: group, states: states,
+        active: kitName(raw[i].active) || "" });
+    }
+    return out;
+  }
+  function kitSay() {
+    if (nested || document.readyState === "loading") return;
+    // Never in the way of the rest of the bridge, whatever the page holds.
+    var groups, text;
+    try {
+      groups = kitGroups();
+      text = JSON.stringify(groups);
+    } catch (error) { return; }
+    if (text === kitLast || (!groups.length && !kitLast)) return;
+    kitLast = text;
+    post({ type: "cp-plan-kit-states", groups: groups });
+  }
+  function kitShow(group, state) {
+    var list = document.querySelectorAll("[data-kit-state]");
+    for (var n = 0; n < list.length; n++) {
+      var pair = kitPair(list[n].getAttribute("data-kit-state"));
+      if (pair && pair[0] === group) list[n].hidden = pair[1] !== state;
+    }
+  }
+  function kitSet(data) {
+    var group = kitName(data.group), state = kitName(data.state);
+    if (!group || !state) return;
+    var runtime = kitRuntime(), done = false;
+    try { done = !!(runtime && typeof runtime.set === "function" &&
+      runtime.set(group, state)); } catch (error) {}
+    if (!done) kitShow(group, state);
+    kitSay();
+    // The canvas's twin of the page follows, as after a click in it.
+    used();
+  }
+  function kitReset(data) {
+    var group = data.group === undefined ? null : kitName(data.group);
+    if (data.group !== undefined && !group) return;
+    var runtime = kitRuntime(), done = false;
+    try {
+      if (runtime && typeof runtime.reset === "function") {
+        runtime.reset(group ? [group] : null);
+        done = true;
+      }
+    } catch (error) {}
+    if (!done && kitBoot) {
+      for (var name in kitBoot)
+        if (Object.prototype.hasOwnProperty.call(kitBoot, name) &&
+          (!group || group === name)) kitShow(name, kitBoot[name]);
+    }
+    kitSay();
+    used();
+  }
+
   // ---- The canvas's twin (#30016) --------------------------------------
   // Once the canvas asks ("cp-plan-capture"), the page's DOM as it is drawn
   // is said to it ("cp-plan-dom-snapshot"): at once, then shortly after each
@@ -869,6 +977,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     // Where the page is scrolled now: a page shorter than the scroll asked
     // for stops short, and a clipped frame is drawn where it stopped.
     post({ type: "cp-plan-restored", scrollY: window.scrollY || 0 });
+    kitSay();
     schedule();
   }
   var FOCUSABLE = "input, textarea, select, button, a[href], [tabindex], " +
@@ -1291,6 +1400,9 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     window.addEventListener("focusout", onFocusEvent);
     window.addEventListener("load", schedule);
     window.addEventListener("load", onLoaded);
+    window.addEventListener("load", kitSay);
+    window.addEventListener("DOMContentLoaded", kitSay);
+    window.addEventListener("design-kit:states", kitSay);
     window.addEventListener("DOMContentLoaded", schedule);
     ["touchstart", "touchmove", "touchend", "touchcancel"].forEach(
       function (name) {
@@ -1342,6 +1454,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   stillFigures();
   schedule();
   watch();
+  kitSay();
   if (!nested && document.fonts && document.fonts.ready)
     document.fonts.ready.then(schedule, function () {});
   // A page that rewrites itself drops the listeners (and its root); put them
@@ -1546,7 +1659,10 @@ export type PlanBridgeMessage =
   | { type: "proxy-missing"; reason: "none" | "gone" | "editor"; id: number }
   /** The page was pressed while a proxy was in use (#30096): a tap
    *  elsewhere on the design, which ends the proxy. */
-  | { type: "proxy-used" };
+  | { type: "proxy-used" }
+  /** The page's `data-kit-state` groups (#30658): at load, and after each
+   *  change. */
+  | { type: "kit-states"; groups: PlanKitGroup[] };
 
 /** A field a proxy stands in for, as its frame says it (#30096): its border
  *  box in the frame's own CSS px, its value (an editable region's markup),
@@ -1941,6 +2057,10 @@ export function parsePlanBridgeMessage(
       height: height === null ? null : Math.ceil(height),
       settled: message.settled === true,
     };
+  }
+  if (message.type === "cp-plan-kit-states") {
+    const groups = parseKitGroups(message.groups);
+    return groups ? { type: "kit-states", groups } : null;
   }
   if (message.type === "cp-plan-focus-page") {
     const page = message.page;

@@ -758,20 +758,27 @@ builds from pieces (`"is-" + state`) is not seen; `--css full` (option
 
 ### Clickable mockups
 
-A composed page can switch tabs, open and close menus and swap between a
-component's captured states on click or tap. Mark it up with these attributes
+A composed page can switch tabs, open and close menus, dialogs and toasts,
+swap between a component's captured states, submit and check forms, mirror
+what is typed and filter lists, on click or tap. Mark it up with these attributes
 in your slot fragment, and `compose` inlines a small behaviour script once, at
 the end of the body (no network, no storage; it works in a
 `sandbox="allow-scripts"` frame). A page that uses none of them composes
 exactly as before.
 
-| Attribute                                               | What it does                                                                                                                                                                                         |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `data-kit-toggle="<id>"` on a trigger                   | Shows or hides the element with that id and sets `aria-expanded`. A click outside it, or Esc, closes what a toggle opened.                                                                           |
-| `data-kit-tabs` on a container                          | Its `[data-kit-tab="<name>"]` triggers show the matching `[data-kit-panel="<name>"]` and hide the others, with `aria-selected`. The first tab starts selected unless one has `aria-selected="true"`. |
-| `data-kit-state="<group>:<name>"` on each state         | Nothing by itself: the group starts in the state of its first element without `hidden`.                                                                                                              |
-| `data-kit-set="<group>:<name>"` on a trigger            | Shows every element of the group in that state and hides the rest of the group.                                                                                                                      |
-| `data-kit-after="<ms>:<state>"` on a `[data-kit-state]` | Transitions after `<ms>` ms (clamped to 50–10000 ms) when entered via click, keyboard or a chained timer (never on initial page load). Use `"<ms>:<group>:<state>"` to target another group.         |
+| Attribute                                               | What it does                                                                                                                                                                                                                                  |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `data-kit-toggle="<id>"` on a trigger                   | Shows or hides the element with that id and sets `aria-expanded`. A click outside it, or Esc, closes what a toggle opened.                                                                                                                    |
+| `data-kit-tabs` on a container                          | Its `[data-kit-tab="<name>"]` triggers show the matching `[data-kit-panel="<name>"]` and hide the others, with `aria-selected`. The first tab starts selected unless one has `aria-selected="true"`.                                          |
+| `data-kit-state="<group>:<name>"` on each state         | Nothing by itself: the group starts in the state of its first element without `hidden`.                                                                                                                                                       |
+| `data-kit-set="<group>:<name>"` on a trigger            | Shows every element of the group in that state and hides the rest of the group.                                                                                                                                                               |
+| `data-kit-after="<ms>:<state>"` on a `[data-kit-state]` | Transitions after `<ms>` ms (clamped to 50–10000 ms) when entered via click, keyboard or a chained timer (never on initial page load). Use `"<ms>:<group>:<state>"` to target another group.                                                  |
+| `data-kit-set="a:x b:y"` (space-separated pairs)        | Switches several groups in one click (`"modal:closed toast:saved row:visible"`). A single `"<group>:two words"` still reads as one pair.                                                                                                      |
+| `data-kit-open="<id>"` / `data-kit-close="<id>"`        | Only shows, or only hides, the element with that id (a dialog, drawer or toast), so a second click never closes it by accident. What `data-kit-open` opened closes on Esc, an outside click, or a click on the element itself (its backdrop). |
+| `data-kit-reset` on a trigger                           | Puts every group, form, field, filter, binding, tab and opened element back as the page loaded. `data-kit-reset="toast row"` resets only those groups.                                                                                        |
+| `data-kit-submit="<group>:<state> …"` on a `<form>`     | Its submit button, or Enter in a field, never reloads: a valid form switches to those states; an invalid one to `data-kit-invalid` (on its first invalid field, else on the form) and the browser says what is wrong.                         |
+| `data-kit-bind="<key>"` on a field                      | As it changes, `[data-kit-text="<key>"]` shows its value (its own text while the value is empty), `[data-kit-when="<key>"]` shows while it has one (a checkbox: checked), `[data-kit-when-empty="<key>"]` while it has none.                  |
+| `data-kit-filter="<id>"` on a text field                | Typing hides the `[data-kit-item]` elements in `#<id>` whose text (or the attribute's own value) does not contain it, case ignored, and shows `[data-kit-empty]` there when none is left.                                                     |
 
 To make captured stories interactive, compose each state as its own snippet
 and put the attributes on the `<kit-snippet>`: they (and `hidden`) are copied
@@ -813,6 +820,50 @@ pending transition:
   <button type="button" data-kit-set="save:idle">Reset</button>
 </div>
 ```
+
+Forms, live text and filters need no script either. A required field
+submitted empty goes to `form:error`; filled, to `form:saving` and on to
+`form:saved`; the preview follows what is typed, and the list filters as you
+type:
+
+```html
+<form data-kit-submit="form:saving" data-kit-invalid="form:error">
+  <input name="rule" required data-kit-bind="rule" placeholder="Rule name" />
+  <button type="submit">Add rule</button>
+</form>
+<p data-kit-state="form:error" hidden>Name the rule first.</p>
+<p data-kit-state="form:saving" data-kit-after="600:saved" hidden>Saving…</p>
+<p data-kit-state="form:saved" hidden>
+  Added <b data-kit-text="rule">the rule</b>.
+</p>
+
+<input type="search" data-kit-filter="rules" placeholder="Filter rules" />
+<ul id="rules">
+  <li data-kit-item>Production deploy cap</li>
+  <li data-kit-item>Staging runner budget</li>
+  <li data-kit-empty hidden>No rules match.</li>
+</ul>
+<button type="button" data-kit-reset>Reset</button>
+```
+
+Write the page as it looks before anything is clicked: the behaviour script
+changes nothing at load, so what a browser without scripts, `figure --page`
+and a plan canvas's Static Twin draw is that first state.
+
+#### State groups on the plan canvas
+
+A page on the plan canvas (`design-kit canvas`, and every host of
+`PlanCanvas`) shows its `data-kit-state` groups as a strip of pills at the end
+of its label: the shown state pressed, and Reset. A pill switches the page's
+live frame and its Static Twin alike; the pills scroll sideways (a mouse wheel
+too) and Reset stays at the end. The page's bridge says its groups to
+the canvas as `cp-plan-kit-states` (`{ groups: [{ group, states, active }] }`)
+at load and after each change, and takes `cp-plan-set-kit-state`
+(`{ group, state }`) and `cp-plan-reset-kit-state` (`{ group? }`); inside the
+page, `window.__designKitRuntime` has `groups()`, `set(group, state)` and
+`reset(groups?)`, and fires `design-kit:states` on each change. A group with
+one state has no pills, and a label narrower than 240 screen px (low zoom)
+shows its title alone.
 
 A trigger that already has `data-state`
 (Radix-style markup) gets `open`/`closed` or `active`/`inactive` there too, so

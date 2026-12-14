@@ -127,6 +127,49 @@ these attributes (no custom JavaScript needed; works in sandboxed frames):
   outside click or Escape).
 - `data-kit-tabs` with `data-kit-tab="<name>"` and `data-kit-panel="<name>"`:
   switch tab panels and update `aria-selected`.
+- `data-kit-set="modal:closed toast:saved row:visible"`: several
+  space-separated pairs switch several groups in one click.
+- `data-kit-open="<id>"` / `data-kit-close="<id>"`: only show, or only hide,
+  a dialog, drawer or toast (Esc, an outside click or a click on its backdrop
+  closes what was opened).
+- `data-kit-reset`: put the whole page back as it loaded (groups, forms,
+  fields, filters, tabs, opened elements); `data-kit-reset="toast row"` resets
+  only those groups.
+- `data-kit-submit="<group>:<state>"` on a `<form>`: submitting never reloads;
+  a valid form switches to that state, an invalid one (an empty `required`
+  field) to `data-kit-invalid="<group>:error"` (on the field or the form).
+- `data-kit-bind="<key>"` on a field: `[data-kit-text="<key>"]` shows what is
+  typed (its own text while empty); `[data-kit-when="<key>"]` shows while it
+  has a value (a checkbox: checked), `[data-kit-when-empty="<key>"]` while not.
+- `data-kit-filter="<id>"` on a search field: filters the `[data-kit-item]`
+  rows inside `#<id>` as you type (case ignored) and shows its
+  `[data-kit-empty]` when none match.
+
+Wire the primary action of every new screen this way (a form that validates,
+a list that filters, a save that goes loading → saved, a Reset), with no
+script of your own. Write the HTML as the page looks before any click
+(`hidden` on every other state): nothing changes at load, so `figure --page`
+and the plan canvas's still preview draw that first state. On the plan
+canvas, a page's `data-kit-state` groups also get a strip of state pills (and
+Reset) in its label, so a reviewer can flip Default / Loading / Empty / Error
+without hunting for the trigger.
+
+```html
+<form data-kit-submit="form:saving" data-kit-invalid="form:error">
+  <input name="name" required data-kit-bind="name" placeholder="Rule name" />
+  <button type="submit">Add rule</button>
+</form>
+<p data-kit-state="form:error" hidden>Name the rule first.</p>
+<p data-kit-state="form:saving" data-kit-after="600:saved" hidden>Saving…</p>
+<p data-kit-state="form:saved" hidden>Added <b data-kit-text="name">it</b>.</p>
+<input type="search" data-kit-filter="rules" placeholder="Filter rules" />
+<ul id="rules">
+  <li data-kit-item>Production deploy cap</li>
+  <li data-kit-item>Staging runner budget</li>
+  <li data-kit-empty hidden>No rules match.</li>
+</ul>
+<button type="button" data-kit-reset>Reset</button>
+```
 
 ## 5. Compose
 

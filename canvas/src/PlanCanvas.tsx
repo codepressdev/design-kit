@@ -106,6 +106,15 @@ import {
   type PlanScrollState,
 } from "./planBridge.ts";
 import {
+  applyKitStatesToHtml,
+  kitGroupsOfHtml,
+  kitStateHiddenOfHtml,
+  planResetKitState,
+  planSetKitState,
+  switchableKitGroups,
+  type PlanKitGroup,
+} from "./kitStates.ts";
+import {
   isScriptRenderedHtml,
   twinDrawsSomething,
   twinElementAt,
@@ -180,6 +189,28 @@ export interface PlanCanvasPage {
  *  a new `html` (a new publish) makes it stale. */
 interface TwinSnapshot extends PlanDomSnapshot {
   source: string | null | undefined;
+}
+
+/** #30658: a state chosen in a page's state strip, or Reset (`state` null:
+ *  every group, or `group` alone, back as the page loaded). */
+export interface PlanKitStateChange {
+  group: string | null;
+  state: string | null;
+}
+
+/** #30658: the state groups of the last pages' HTML read, by HTML: a page's
+ *  twin is not read again on each render. */
+const kitGroupsRead = new Map<string, PlanKitGroup[]>();
+const MAX_KIT_GROUPS_READ = 64;
+function kitGroupsOf(html: string | null): PlanKitGroup[] {
+  if (!html || !html.includes("data-kit-state")) return [];
+  const known = kitGroupsRead.get(html);
+  if (known) return known;
+  const groups = kitGroupsOfHtml(html);
+  kitGroupsRead.set(html, groups);
+  if (kitGroupsRead.size > MAX_KIT_GROUPS_READ)
+    kitGroupsRead.delete(kitGroupsRead.keys().next().value as string);
+  return groups;
 }
 
 /** #30016: a tap made on a page's twin, for its frame to make again. */
@@ -1009,6 +1040,9 @@ export function PlanCanvas({
     scale: drawn.scale,
     touch,
     ownsWheel: (event, zoom) => {
+      // #30658: a page's state strip scrolls its own pills.
+      if (kitStripWheels.has(event) || kitStripTakesWheel(event, zoom) !== null)
+        return true;
       const owned = frameOwnsWheel(event, zoom);
       if (!owned && !zoom && !touch) markWheeling();
       if (!owned) markGestureRef.current();
@@ -1247,6 +1281,54 @@ export function PlanCanvas({
           ),
     );
   }, [liveKeys]);
+  // #30658: a state chosen in a page's strip is drawn on its twin at once
+  // (its frame, when it has one, is switched as well, and says its DOM
+  // again); a new frame of the page is given it back.
+  const onKitState = useCallback(
+    (page: PlanCanvasPage, change: PlanKitStateChange) =>
+      setSnapshots((current) => {
+        const known = current[page.key];
+        // Reset of the whole page: its twin is its HTML as written again,
+        // opened dialogs, fields and all, as the frame's Reset is (#30658).
+        if (
+          change.group === null &&
+          change.state === null &&
+          typeof page.html === "string"
+        ) {
+          if (!known) return current;
+          const { [page.key]: _dropped, ...rest } = current;
+          return rest;
+        }
+        const prev = known && known.source === page.html ? known : null;
+        const base = prev?.html ?? page.html;
+        if (typeof base !== "string") return current;
+        let states: Record<string, string> = {};
+        if (change.state !== null && change.group !== null)
+          states[change.group] = change.state;
+        else
+          for (const group of kitGroupsOf(page.html ?? null))
+            if (change.group === null || change.group === group.group)
+              states[group.group] = group.active;
+        const html = applyKitStatesToHtml(base, states);
+        if (html === base) return current;
+        return {
+          ...current,
+          [page.key]: {
+            html,
+            kitStates: {
+              ...(prev?.kitStates ?? EMPTY_KIT_STATES),
+              state: kitStateHiddenOfHtml(html),
+            },
+            scroll: prev?.scroll ?? { x: 0, y: 0, inner: [] },
+            width: prev?.width ?? null,
+            height: prev?.height ?? null,
+            settled: prev?.settled,
+            source: page.html,
+          },
+        };
+      }),
+    [],
+  );
   const twinHtml = pages.map((page) =>
     page.html === undefined
       ? null
@@ -2217,6 +2299,8 @@ export function PlanCanvas({
                 : null
             }
             restore={snapshotOf(page)}
+            kitGroups={kitGroupsOf(twinHtml[index] ?? null)}
+            onKitState={onKitState}
             baking={twinBacked[index] === true && bakingIndex === index}
             onBakeFailed={onBakeFailed}
             onSnapshot={onSnapshot}
@@ -2413,6 +2497,8 @@ function CanvasPage({
   fadeTwin = true,
   twin = null,
   restore = null,
+  kitGroups = null,
+  onKitState,
   baking = false,
   onBakeFailed,
   onSnapshot,
@@ -2442,6 +2528,11 @@ function CanvasPage({
   /** #30016: what a new frame of this page is given back: the kit's parts
    *  and the scroll its last frame had. */
   restore?: { kitStates: PlanKitStates; scroll: PlanScrollState } | null;
+  /** #30658: its state groups as its twin's HTML shows them: its strip's,
+   *  until its frame says its own. */
+  kitGroups?: PlanKitGroup[] | null;
+  /** #30658: a state was chosen in its strip (or Reset). */
+  onKitState?: (page: PlanCanvasPage, change: PlanKitStateChange) => void;
   /** #30016: its frame is the Baker's: drawn hidden until the page says its
    *  DOM, never shown. */
   baking?: boolean;
@@ -2560,6 +2651,39 @@ function CanvasPage({
   const onPressRef = useRef(onPress);
   onPressRef.current = onPress;
   const pressId = page.id ?? page.key;
+  // #30658: the state groups its frame said (null: none yet, or no frame):
+  // its strip shows these over its twin's.
+  const [frameKitGroups, setFrameKitGroups] = useState<PlanKitGroup[] | null>(
+    null,
+  );
+  const kitStrip = switchableKitGroups(frameKitGroups ?? kitGroups);
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const onKitStateRef = useRef(onKitState);
+  onKitStateRef.current = onKitState;
+  const chooseKitState = useCallback((change: PlanKitStateChange) => {
+    const target = frameRef.current?.contentWindow;
+    if (target)
+      target.postMessage(
+        change.state !== null && change.group !== null
+          ? planSetKitState(change.group, change.state)
+          : planResetKitState(change.group ?? undefined),
+        "*",
+      );
+    // Shown chosen at once; the frame's own word follows.
+    if (change.state !== null && change.group !== null)
+      setFrameKitGroups((current) =>
+        current
+          ? current.map((group) =>
+              group.group === change.group &&
+              group.states.includes(change.state!)
+                ? { ...group, active: change.state! }
+                : group,
+            )
+          : current,
+      );
+    onKitStateRef.current?.(pageRef.current, change);
+  }, []);
   // The page's pinch in progress: how far apart its fingers were on the
   // canvas when it started.
   const pinchRef = useRef<{ spread: number } | null>(null);
@@ -2874,6 +2998,10 @@ function CanvasPage({
         onFocusPage(message.page);
         return;
       }
+      if (message.type === "kit-states") {
+        setFrameKitGroups(message.groups);
+        return;
+      }
       if (message.type === "press") {
         proxyRef.current.frameUsed();
         onPressRef.current?.(pressId);
@@ -3125,7 +3253,10 @@ function CanvasPage({
     }
     frameRef.current = frame;
     setFramed(frame !== null);
-    if (frame === null) setFrameLoaded(false);
+    if (frame === null) {
+      setFrameLoaded(false);
+      setFrameKitGroups(null);
+    }
   }, []);
   const onFrameLoad = useCallback(() => {
     setRevealed(true);
@@ -3424,6 +3555,9 @@ function CanvasPage({
           movable && onGrab ? (event) => onGrab(index, event) : undefined
         }
         onFit={() => onFocusPage(pressId)}
+        kitGroups={kitStrip}
+        onKitState={chooseKitState}
+        coarse={coarse}
       />
       {page.actions ? (
         <PageToolbar
@@ -3519,6 +3653,8 @@ function CanvasPage({
                   room={labelRoom}
                   lifted
                   copy
+                  kitGroups={kitStrip}
+                  coarse={coarse}
                 />
               ) : null}
               {frame}
@@ -3706,6 +3842,9 @@ function PageLabel({
   copy = false,
   linked = false,
   room = Infinity,
+  kitGroups = [],
+  onKitState,
+  coarse = false,
 }: {
   page: PlanCanvasPage;
   width: number;
@@ -3721,6 +3860,11 @@ function PageLabel({
    *  the page whole. */
   onFit?: () => void;
   copy?: boolean;
+  /** #30658: its state groups (two states or more), for its state strip. */
+  kitGroups?: PlanKitGroup[];
+  onKitState?: (change: PlanKitStateChange) => void;
+  /** #30658: a touch screen's: its strip's pills are touch-sized. */
+  coarse?: boolean;
 }) {
   const viewport = page.viewport ?? null;
   const sized =
@@ -3811,8 +3955,175 @@ function PageLabel({
           <span className="cpc-label-part">· {page.meta}</span>
         ) : null}
       </span>
+      {kitGroups.length > 0 ? (
+        <KitStateStrip
+          title={page.title}
+          groups={kitGroups}
+          copy={copy}
+          coarse={coarse}
+          onChange={onKitState}
+        />
+      ) : null}
     </div>
   );
+}
+
+/**
+ * #30658: a page's state strip, at the end of its label: a pill for each
+ * state of each of its `data-kit-state` groups (the one shown pressed), and
+ * Reset. It is the label's height, so a compact label (`labelFit`) holds it;
+ * what does not fit scrolls inside the strip, the title keeps a share of the
+ * line, and below `PLAN_STATES_MIN_LABEL` screen px it is not drawn. A press
+ * on it never picks the page up.
+ */
+function KitStateStrip({
+  title,
+  groups,
+  copy,
+  coarse,
+  onChange,
+}: {
+  title: string;
+  groups: PlanKitGroup[];
+  copy: boolean;
+  coarse: boolean;
+  onChange?: (change: PlanKitStateChange) => void;
+}) {
+  const testId = (id: string) => (copy ? undefined : id);
+  const named = groups.length > 1;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // Which ends of the pills are cut off, for a fade there.
+  const [cut, setCut] = useState({ start: false, end: false });
+  useLayoutEffect(() => {
+    const strip = scrollRef.current;
+    if (!strip) return;
+    const look = () => {
+      const max = strip.scrollWidth - strip.clientWidth;
+      const start = strip.scrollLeft > 1;
+      const end = max > 1 && strip.scrollLeft < max - 1;
+      setCut((was) =>
+        was.start === start && was.end === end ? was : { start, end },
+      );
+    };
+    look();
+    // A wheel over pills that do not all fit moves them, any way it turns
+    // (the canvas leaves it alone: `kitStripTakesWheel`).
+    const onWheel = (event: WheelEvent) => {
+      const delta = kitStripTakesWheel(event, false);
+      if (delta === null) return;
+      event.preventDefault();
+      kitStripWheels.add(event);
+      strip.scrollLeft += delta;
+    };
+    strip.addEventListener("scroll", look, { passive: true });
+    strip.addEventListener("wheel", onWheel, { passive: false });
+    const observer =
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(look);
+    observer?.observe(strip);
+    return () => {
+      strip.removeEventListener("scroll", look);
+      strip.removeEventListener("wheel", onWheel);
+      observer?.disconnect();
+    };
+  }, [groups]);
+  return (
+    <div
+      role="group"
+      aria-label={`${title} states`}
+      data-testid={testId("plan-canvas-states")}
+      className={cx("cpc-states", coarse && "cpc-states--coarse")}
+      onPointerDown={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+    >
+      <span aria-hidden="true" className="cpc-states-word">
+        States:
+      </span>
+      <div
+        ref={scrollRef}
+        data-testid={testId("plan-canvas-states-scroll")}
+        data-cut-start={cut.start || undefined}
+        data-cut-end={cut.end || undefined}
+        className="cpc-states-scroll"
+      >
+        {groups.map((group) => (
+          <Fragment key={group.group}>
+            {named ? (
+              <span className="cpc-states-group">{group.group}:</span>
+            ) : null}
+            {group.states.map((state) => {
+              const on = group.active === state;
+              return (
+                <button
+                  key={state}
+                  type="button"
+                  data-testid={testId("plan-canvas-state")}
+                  data-group={group.group}
+                  data-state={state}
+                  aria-pressed={on}
+                  aria-label={named ? `${group.group}: ${state}` : state}
+                  title={`${group.group}: ${state}`}
+                  tabIndex={copy ? -1 : undefined}
+                  className="cpc-state"
+                  // Reached by Tab, or chosen, it is scrolled into view.
+                  onFocus={(event) =>
+                    event.currentTarget.scrollIntoView?.({
+                      block: "nearest",
+                      inline: "nearest",
+                    })
+                  }
+                  onClick={() => onChange?.({ group: group.group, state })}
+                >
+                  {state}
+                </button>
+              );
+            })}
+          </Fragment>
+        ))}
+      </div>
+      {/* Outside the pills' scroll: always there. */}
+      <button
+        type="button"
+        data-testid={testId("plan-canvas-state-reset")}
+        title="Every state back as the page loaded"
+        tabIndex={copy ? -1 : undefined}
+        className="cpc-state cpc-state--reset"
+        onClick={() => onChange?.({ group: null, state: null })}
+      >
+        Reset
+      </button>
+    </div>
+  );
+}
+
+/**
+ * #30658: how far a wheel moves a state strip's pills (CSS px, signed), or
+ * null when the strip does not take it: a zoom, not over a strip, all its
+ * pills shown, or already at the end the wheel turns toward (the canvas
+ * pans then, as it would anywhere else).
+ */
+/** The wheels a state strip moved its pills by: the canvas leaves them
+ *  alone, even the one that brought the pills to their end. */
+const kitStripWheels = new WeakSet<WheelEvent>();
+
+function kitStripTakesWheel(event: WheelEvent, zoom: boolean): number | null {
+  if (zoom || event.ctrlKey || event.metaKey) return null;
+  const target = event.target;
+  if (!target || typeof (target as Element).closest !== "function") return null;
+  const strip = (target as Element).closest<HTMLElement>(".cpc-states-scroll");
+  if (!strip) return null;
+  const max = strip.scrollWidth - strip.clientWidth;
+  if (max <= 1) return null;
+  const raw =
+    Math.abs(event.deltaX) >= Math.abs(event.deltaY)
+      ? event.deltaX
+      : event.deltaY;
+  const unit =
+    event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
+  const delta = raw * unit;
+  if (delta === 0) return null;
+  if (delta < 0 && strip.scrollLeft <= 0) return null;
+  if (delta > 0 && strip.scrollLeft >= max - 1) return null;
+  return delta;
 }
 
 /**

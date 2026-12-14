@@ -325,6 +325,74 @@ test("figure --page on a composed interactive page strips <script> and renders o
   assert.ok("hidden" in byState["save:done"].attrs);
 });
 
+test("figure --page on a mockup using every #30658 attribute drops its script and draws exactly its initial state", () => {
+  const interactive = composedPage(
+    "light",
+    `<button data-kit-set="modal:open toast:saved row:visible">Save all</button>
+<div data-kit-state="modal:closed">Modal closed</div>
+<div data-kit-state="modal:open" hidden>Modal open</div>
+<div data-kit-state="toast:none">No toast</div>
+<div data-kit-state="toast:saved" data-kit-after="80:toast:none" hidden>Saved toast</div>
+<div data-kit-state="row:visible" hidden>New row</div>
+<button data-kit-open="dlg">Open dialog</button>
+<div id="dlg" hidden><p>Dialog body</p><button data-kit-close="dlg">Close</button></div>
+<form data-kit-submit="form:saving" data-kit-invalid="form:error">
+  <input name="rule" required data-kit-bind="rule" placeholder="Rule name">
+  <button type="submit">Create</button>
+</form>
+<p data-kit-state="form:idle">Form idle</p>
+<p data-kit-state="form:error" hidden>Form error</p>
+<p data-kit-state="form:saving" hidden>Form saving</p>
+<p>Preview: <b data-kit-text="rule">Untitled rule</b></p>
+<p data-kit-when="rule" hidden>Has a rule name</p>
+<p data-kit-when-empty="rule">Name the rule</p>
+<input type="search" data-kit-filter="rules" data-kit-bind="q" placeholder="Filter">
+<ul id="rules"><li data-kit-item>Production deploy cap</li><li data-kit-item>Staging runner budget</li><li data-kit-empty hidden>No rules match</li></ul>
+<button data-kit-reset>Reset</button>`,
+  );
+  assert.equal((interactive.match(/<script/g) ?? []).length, 1);
+  const page = join(dir, "rich.html");
+  writeFileSync(page, interactive);
+  const out = join(dir, "rich-figure.html");
+  const result = figure(["--page", page, "--out", out]);
+  assert.equal(result.code, 0, result.err);
+  assert.match(result.err, /dropped 1 <script> element/);
+  const html = readFileSync(out, "utf8");
+  const tags = elements(html);
+  assert.ok(!tags.some((node) => node.name === "script"), "no <script> left");
+  // Every element keeps the hidden state the page was written with, and
+  // the stylesheet that hides them is in the figure.
+  const hiddenOf = (attr, value) => {
+    const node = tags.find(
+      (n) =>
+        n.attrs[attr] !== undefined && decodeEntities(n.attrs[attr]) === value,
+    );
+    assert.ok(node, `${attr}=${value}`);
+    return "hidden" in node.attrs;
+  };
+  assert.equal(hiddenOf("data-kit-state", "modal:closed"), false);
+  assert.equal(hiddenOf("data-kit-state", "modal:open"), true);
+  assert.equal(hiddenOf("data-kit-state", "toast:none"), false);
+  assert.equal(hiddenOf("data-kit-state", "toast:saved"), true);
+  assert.equal(hiddenOf("data-kit-state", "row:visible"), true);
+  assert.equal(hiddenOf("data-kit-state", "form:idle"), false);
+  assert.equal(hiddenOf("data-kit-state", "form:error"), true);
+  assert.equal(hiddenOf("data-kit-state", "form:saving"), true);
+  assert.equal(hiddenOf("id", "dlg"), true);
+  assert.equal(hiddenOf("data-kit-when", "rule"), true);
+  assert.equal(hiddenOf("data-kit-when-empty", "rule"), false);
+  assert.equal(hiddenOf("data-kit-empty", ""), true);
+  assert.match(html, /Untitled rule/);
+  assert.match(
+    html,
+    /\[data-kit-state\]\[hidden\][^{]*\{display:none !important\}/,
+  );
+  assert.match(
+    html,
+    /\[data-kit-when\]\[hidden\][^{]*\{display:none !important\}/,
+  );
+});
+
 test("figure --page sizes: the frame's width, else 1280; --width, --fit and --height", () => {
   const sized = (page, extra = []) => {
     const file = join(dir, "sized.html");

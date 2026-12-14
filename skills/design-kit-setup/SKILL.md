@@ -121,6 +121,13 @@ cat "$KIT/gaps.json"                     # what failed, and why
 node "$KIT/kit.mjs" compose --frame route:<page>@1280 --out "$TMPDIR/frame.html"
 ```
 
+Check that composed pages are clickable too: compose one with a fragment that
+uses the kit's behaviour attributes (the generated skill lists them:
+`data-kit-set`, `data-kit-open`, `data-kit-submit`, `data-kit-bind`,
+`data-kit-filter`, `data-kit-reset` and more), click through it, and check the
+page before any click is the state you wrote. The generated skill already
+tells the repository's agents to wire every new screen this way.
+
 Open one composed frame in a browser and take a screenshot. Fix what you can
 (a wrong `ready` selector, a page that needs data) and run it again. Never
 commit the kit itself.

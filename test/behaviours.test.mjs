@@ -275,3 +275,91 @@ test("a style, title or textarea holding markup is dropped, as SVG and MathML pa
     `<style>.a > .b { color: red }</style>`,
   );
 });
+
+// ── #30658 ──────────────────────────────────────────────────────────────────
+
+const RICH = `<button data-kit-set="modal:closed toast:saved row:visible">Save</button>
+<button data-kit-open="dlg">Open</button><div id="dlg" hidden><button data-kit-close="dlg">Close</button></div>
+<button data-kit-reset>Reset</button><button data-kit-reset="toast row">Reset two</button>
+<form data-kit-submit="form:saving" data-kit-invalid="form:error"><input name="n" required data-kit-bind="n" data-kit-invalid="form:error"><button type="submit">Go</button></form>
+<b data-kit-text="n">nobody</b><i data-kit-when="n" hidden>has</i><i data-kit-when-empty="n">none</i>
+<input type="search" data-kit-filter="list"><ul id="list"><li data-kit-item>One</li><li data-kit-item="two">2</li><li data-kit-empty hidden>None</li></ul>`;
+
+test("each new behaviour attribute alone inlines the behaviour script once", () => {
+  for (const markup of [
+    `<button data-kit-open="x">Open</button><div id="x" hidden>X</div>`,
+    `<button data-kit-close="x">Close</button><div id="x">X</div>`,
+    `<button data-kit-reset>Reset</button>`,
+    `<form data-kit-submit="f:done"><button>Go</button></form>`,
+    `<input data-kit-bind="k"><b data-kit-text="k">-</b>`,
+    `<p data-kit-when="k">x</p>`,
+    `<p data-kit-when-empty="k">x</p>`,
+    `<input data-kit-filter="l"><ul id="l"><li data-kit-item>a</li></ul>`,
+    `<p data-kit-empty>none</p>`,
+    `<input data-kit-invalid="f:error">`,
+  ]) {
+    const html = page(markup);
+    assert.equal(
+      (html.match(/<script data-kit-behaviours>/g) ?? []).length,
+      1,
+      markup,
+    );
+  }
+});
+
+test("a page using every new attribute keeps each one and its initial hidden state, and the runtime parses", () => {
+  const html = page(RICH);
+  for (const attr of [
+    'data-kit-set="modal:closed toast:saved row:visible"',
+    'data-kit-open="dlg"',
+    'data-kit-close="dlg"',
+    "data-kit-reset>",
+    'data-kit-reset="toast row"',
+    'data-kit-submit="form:saving"',
+    'data-kit-invalid="form:error"',
+    'data-kit-bind="n"',
+    'data-kit-text="n"',
+    'data-kit-when="n" hidden',
+    'data-kit-when-empty="n"',
+    'data-kit-filter="list"',
+    'data-kit-item="two"',
+    "data-kit-empty hidden",
+  ])
+    assert.ok(html.includes(attr), attr);
+  assert.match(
+    html,
+    /\[data-kit-when\]\[hidden\],\[data-kit-when-empty\]\[hidden\],\[data-kit-item\]\[hidden\],\[data-kit-empty\]\[hidden\]\{display:none !important\}/,
+  );
+  const at = html.indexOf("<script data-kit-behaviours>");
+  const js = html.slice(at + 28, html.indexOf("</script>", at));
+  assert.doesNotThrow(() => new Function(js));
+  // It reads the page and changes nothing it shows at boot; the host API
+  // and its event are there.
+  assert.match(js, /window\.__designKitRuntime = \{/);
+  assert.match(js, /"design-kit:states"/);
+  // No network, storage or navigation in the runtime.
+  assert.doesNotMatch(
+    js,
+    /fetch\(|XMLHttpRequest|localStorage|sessionStorage|location\.|import\(/,
+  );
+});
+
+test("a <kit-snippet> carries the new behaviour attributes to each root it expands to", () => {
+  const html = page(
+    `<kit-snippet id="story:shell-iconrail--default@1280" data-kit-open="dlg" data-kit-set="a:x b:y"></kit-snippet>`,
+  );
+  assert.match(
+    html,
+    /<nav data-kit-snippet="story:shell-iconrail--default@1280" data-kit-set="a:x b:y" data-kit-open="dlg" class="icon-rail"|<nav data-kit-snippet="story:shell-iconrail--default@1280" data-kit-open="dlg" data-kit-set="a:x b:y" class="icon-rail"/,
+  );
+});
+
+test("--show-new outlines open, close and reset triggers too", () => {
+  const html = page(`<button data-kit-reset>Reset</button>`, {
+    showNew: true,
+  });
+  assert.match(
+    html,
+    /\[data-kit-open\],\[data-kit-close\],\[data-kit-reset\]\{outline:2px dashed #0090ff/,
+  );
+});
