@@ -466,13 +466,36 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     // linked page's mark when another page is clicked.
     post({ type: "cp-plan-press" });
     var target = event.target;
+    if (target && target.nodeType === 3) target = target.parentElement;
     var link = target && target.closest &&
-      target.closest('a[href^="#cp-page:"]');
+      target.closest("a[href], a[*|href], area[href]");
     if (!link) return;
-    event.preventDefault();
-    var page = link.getAttribute("href").slice(9);
-    try { page = decodeURIComponent(page); } catch (error) {}
-    post({ type: "cp-plan-focus-page", page: page });
+    // An SVG link's xlink:href is in the XLink namespace: \`*|href\` finds
+    // it, and its qualified name (or, by any other prefix, its namespace)
+    // reads it.
+    var href = link.getAttribute("href");
+    if (href === null) href = link.getAttribute("xlink:href");
+    if (href === null && link.getAttributeNS)
+      href = link.getAttributeNS("http://www.w3.org/1999/xlink", "href");
+    if (href === null) return;
+    if (href.indexOf("#cp-page:") === 0) {
+      event.preventDefault();
+      var page = href.slice(9);
+      try { page = decodeURIComponent(page); } catch (error) {}
+      post({ type: "cp-plan-focus-page", page: page });
+      return;
+    }
+    // #30681: a captured route's own link (its sidebar's "/dashboard/...")
+    // would take the frame away from the plan: to a route the host's origin
+    // guard refuses (Terminal's 403) or one that is not the mockup (Web).
+    // Only a same-document #anchor navigates. The click itself goes on, so
+    // the kit's data-kit-* triggers and the page's own listeners still run.
+    if (!/^#/.test(href.trim())) event.preventDefault();
+  }
+  // #30681: a form never navigates the frame either; the page's own submit
+  // listeners run first (this one is on the window, bubbling).
+  function onSubmit(event) {
+    if (!event.defaultPrevented) event.preventDefault();
   }
   // E toggles Edit in the host (#22274): a plain E the page left alone, not
   // typed into a field.
@@ -1254,6 +1277,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     });
     window.addEventListener("message", onMessage);
     window.addEventListener("click", onClick, true);
+    window.addEventListener("submit", onSubmit);
     window.addEventListener("DOMContentLoaded", stillFigures);
     if (nested) return;
     window.addEventListener("keydown", onKey);

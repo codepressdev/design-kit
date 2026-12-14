@@ -358,11 +358,8 @@ test("a #cp-page: link's request names a page; anything else is refused (#11401)
     { type: "focus-page", page: "design" },
   ])
     assert.equal(parsePlanBridgeMessage(bad), null, JSON.stringify(bad));
-  // The bridge listens for the links' clicks, holds their navigation and
-  // posts the wire message.
-  assert.match(PLAN_BRIDGE_SCRIPT, /a\[href\^="#cp-page:"\]/);
-  assert.match(PLAN_BRIDGE_SCRIPT, /preventDefault\(\);\s*var page/);
-  assert.match(PLAN_BRIDGE_SCRIPT, /type: "cp-plan-focus-page"/);
+  // The bridge's side (it holds the link's navigation and posts the wire
+  // message) is run, with every other link, in the #30681 tests below.
 });
 
 const metrics = (over = {}) => ({
@@ -2288,4 +2285,216 @@ test("the bridge goes ahead of every script the parser puts in the head, even be
   // A latin1 page's 0xA0 byte is no white space: a token holding one keeps it.
   const nbsp = `<head><meta http-equiv="Content-Security-Policy" content="script-src 'self' a\xa0b"></head>`;
   assert.ok(injectPlanBridge(nbsp).includes("'self' a\xa0b '"));
+});
+
+const XLINK = "http://www.w3.org/1999/xlink";
+
+/**
+ * #30681: a stand-in element for the bridge's click listener, with just
+ * enough of `closest` for the selectors it asks (`tag[attr]` lists), and
+ * attributes kept as a browser keeps them: `attrs` in no namespace, and each
+ * of `namespaced` (`{ ns, qualified, local, value }`) in its namespace, which
+ * `[attr]` never matches and `[*|attr]` does.
+ */
+function node(tag, attrs = {}, parent = null, namespaced = []) {
+  const element = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    parentElement: parent,
+    // By qualified name, in any namespace, as `Element.getAttribute`.
+    getAttribute: (name) =>
+      Object.prototype.hasOwnProperty.call(attrs, name)
+        ? attrs[name]
+        : (namespaced.find((a) => a.qualified === name)?.value ?? null),
+    getAttributeNS: (ns, local) =>
+      namespaced.find((a) => a.ns === ns && a.local === local)?.value ?? null,
+    matches: (selector) =>
+      selector.split(",").some((part) => {
+        const match = /^\s*([a-z]*)\[(\*\|)?([a-z-]+)\]\s*$/i.exec(part);
+        if (!match) return false;
+        const [, wanted, anyNamespace, attr] = match;
+        if (wanted && wanted.toLowerCase() !== tag.toLowerCase()) return false;
+        if (Object.prototype.hasOwnProperty.call(attrs, attr)) return true;
+        return !!anyNamespace && namespaced.some((a) => a.local === attr);
+      }),
+    closest: (selector) => {
+      for (let at = element; at; at = at.parentElement)
+        if (at.matches(selector)) return at;
+      return null;
+    },
+  };
+  return element;
+}
+
+/** An SVG link by its old attribute, under `prefix` in the XLink namespace. */
+const svgLink = (value, prefix = "xlink") =>
+  node("a", {}, null, [
+    { ns: XLINK, qualified: `${prefix}:href`, local: "href", value },
+  ]);
+
+/** A text node in `parent`: no `closest` of its own, as in a browser. */
+const textIn = (parent) => ({ nodeType: 3, parentElement: parent });
+
+/**
+ * A click on `target` as a browser runs it: the bridge's capture listener on
+ * the window first, then the page's own (the kit's `data-kit-*` triggers, an
+ * author's) unless propagation was stopped.
+ */
+function clickOn(bridge, target, pageListeners = []) {
+  const event = {
+    type: "click",
+    target,
+    defaultPrevented: false,
+    stopped: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {
+      this.stopped = true;
+    },
+    stopImmediatePropagation() {
+      this.stopped = true;
+    },
+  };
+  bridge.dispatch("click", event);
+  if (!event.stopped) for (const listener of pageListeners) listener(event);
+  return event;
+}
+
+test("a link that would take the frame off the plan is held; a #cp-page: link focuses its page and a same-document #anchor still navigates (#30681)", () => {
+  const bridge = runBridge();
+  const held = [
+    node("a", { href: "/dashboard/test-org/apps" }),
+    node("a", { href: "" }),
+    node("a", { href: "?x=1" }),
+    node("a", { href: "./foo" }),
+    node("a", { href: "foo.html" }),
+    node("a", { href: "https://example.com" }),
+    node("a", { href: "mailto:a@example.com" }),
+    node("area", { href: "/foo" }),
+    // SVG's link, by its old attribute.
+    svgLink("/bar"),
+    // One a script gave another prefix: read by its namespace.
+    svgLink("/baz", "x"),
+  ];
+  for (const link of held) {
+    const event = clickOn(bridge, link);
+    assert.equal(
+      event.defaultPrevented,
+      true,
+      JSON.stringify(
+        link.getAttribute("href") ?? link.getAttributeNS(XLINK, "href"),
+      ),
+    );
+    assert.equal(event.stopped, false);
+  }
+  // A click on a link's text: its text node is the target.
+  const apps = node("a", { href: "/dashboard/apps" });
+  const span = node("span", {}, apps);
+  assert.equal(clickOn(bridge, textIn(span)).defaultPrevented, true);
+  assert.equal(clickOn(bridge, span).defaultPrevented, true);
+
+  // Every one of them is still a press on the page.
+  assert.ok(bridge.posted.every((m) => m.type === "cp-plan-press"));
+  assert.equal(bridge.posted.length, held.length + 2);
+  bridge.posted.length = 0;
+
+  // A #cp-page: link focuses its page in the host and navigates nowhere.
+  const design = clickOn(bridge, node("a", { href: "#cp-page:design" }));
+  assert.equal(design.defaultPrevented, true);
+  assert.deepEqual(bridge.posted.splice(0), [
+    { type: "cp-plan-press" },
+    { type: "cp-plan-focus-page", page: "design" },
+  ]);
+  const encoded = clickOn(
+    bridge,
+    textIn(node("a", { href: "#cp-page:next%20one" })),
+  );
+  assert.equal(encoded.defaultPrevented, true);
+  assert.deepEqual(bridge.posted.splice(0), [
+    { type: "cp-plan-press" },
+    { type: "cp-plan-focus-page", page: "next one" },
+  ]);
+
+  // A same-document anchor scrolls the page as it always did.
+  for (const href of ["#section", "#", "  #top"]) {
+    assert.equal(
+      clickOn(bridge, node("a", { href })).defaultPrevented,
+      false,
+      href,
+    );
+  }
+  assert.equal(clickOn(bridge, svgLink("#section")).defaultPrevented, false);
+  // Not a link at all, or one with no address: nothing to hold.
+  assert.equal(clickOn(bridge, node("button")).defaultPrevented, false);
+  assert.equal(clickOn(bridge, node("a")).defaultPrevented, false);
+  assert.deepEqual(
+    bridge.posted.splice(0).map((m) => m.type),
+    Array(6).fill("cp-plan-press"),
+  );
+});
+
+test("a held link's click still reaches the kit's data-kit-set trigger and the page's own click listeners (#30681)", () => {
+  const bridge = runBridge();
+  const states = [];
+  const seen = [];
+  // What the kit's behaviour script does on a click: a trigger's state.
+  const kit = (event) => {
+    const trigger = event.target.closest?.("[data-kit-set]");
+    if (trigger) states.push(trigger.getAttribute("data-kit-set"));
+  };
+  const author = (event) => seen.push(event.target);
+  const link = node("a", {
+    href: "/dashboard/test-org/apps",
+    "data-kit-set": "view:open",
+  });
+  const label = node("span", {}, link);
+  const event = clickOn(bridge, label, [kit, author]);
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(event.stopped, false);
+  assert.deepEqual(states, ["view:open"]);
+  assert.deepEqual(seen, [label]);
+});
+
+test("a form's submit never navigates the frame, after the page's own submit listeners have run (#30681)", () => {
+  const bridge = runBridge();
+  // Bubbling on the window: the form's own listeners come first.
+  const on = bridge.registered.filter((r) => r.name === "submit");
+  assert.equal(on.length, 1);
+  assert.ok(!on[0].options, "not in the capture phase");
+
+  const form = node("form", { action: "/dashboard/test-org/apps" });
+  const order = [];
+  const submit = () => ({
+    type: "submit",
+    target: form,
+    defaultPrevented: false,
+    calls: 0,
+    preventDefault() {
+      order.push("bridge");
+      this.calls += 1;
+      this.defaultPrevented = true;
+    },
+  });
+  const event = submit();
+  // The author's listener on the form runs (and lets it go on) ...
+  order.push("author");
+  bridge.dispatch("submit", event);
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual(order, ["author", "bridge"]);
+  // ... and one that already held it is left alone.
+  const handled = submit();
+  handled.defaultPrevented = true;
+  bridge.dispatch("submit", handled);
+  assert.equal(handled.calls, 0);
+
+  // A nested frame's copy holds its forms and links too.
+  const nested = runBridge({ nested: true, script: "x" });
+  const inner = submit();
+  nested.dispatch("submit", inner);
+  assert.equal(inner.defaultPrevented, true);
+  assert.equal(
+    clickOn(nested, node("a", { href: "/dashboard/apps" })).defaultPrevented,
+    true,
+  );
 });
