@@ -167,9 +167,20 @@ export interface KitComponentEntry {
   static_html: string | null;
   preview_entry?: string;
   interactive_reason?: string;
+  /** Native-only exports a React Native component rendered or called, stood in by the preview build. */
+  native_stand_ins?: NativeStandIn[];
   css?: string;
   routes?: string[];
   widths?: number[];
+}
+
+export interface NativeStandIn {
+  /** The npm package, such as `react-native-maps`. */
+  package: string;
+  /** The export, such as `MapView`, or `default`. */
+  export: string;
+  /** A labelled placeholder, or a replica from `.design-kit/replicas/<package>/<Export>.web.tsx`. */
+  kind: "placeholder" | "replica";
 }
 
 export interface CaptureComponentsOptions {
@@ -185,6 +196,12 @@ export interface CaptureComponentsOptions {
   forbidStrings?: string[];
   playwright?: { chromium: unknown };
   log?: (message: string) => void;
+  /**
+   * React Native projects (those that depend on `react-native`): where the kit
+   * caches the react-native-web (and react-dom) it installs when the project
+   * has none. Default: `DESIGN_KIT_CACHE_DIR`, else the OS cache folder.
+   */
+  reactNative?: { cacheDir?: string };
 }
 
 export function captureComponents(

@@ -32,6 +32,11 @@ import { build as esbuild } from "esbuild";
 
 import { main } from "../../src/cli.mjs";
 import { loadPlaywright } from "../../src/playwright.mjs";
+import {
+  seedReactNativeWebCache,
+  writeMapViewReplica,
+  writeReactNativeFixture,
+} from "../helpers/react-native-fixture.mjs";
 
 const require = createRequire(import.meta.url);
 const scratch = mkdtempSync(
@@ -722,4 +727,180 @@ createRoot(document.getElementById("root")!).render(<App />);
   } finally {
     await appServer.close();
   }
+});
+
+/** A plain React Native fixture with a 390-wide components config. */
+function reactNativeProject(name) {
+  const repo = writeReactNativeFixture(join(scratch, name));
+  const out = join(scratch, `${name}-kit`);
+  const configPath = join(repo, "design-kit.config.json");
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      version: 1,
+      out,
+      components: {
+        include: ["src/components/**/*.{tsx,jsx}"],
+        interactive: true,
+        widths: [{ width: 390, height: 844 }],
+      },
+    }),
+  );
+  return { repo, out, configPath };
+}
+
+/** Run with the kit's cache folder (where react-native-web is found) seeded. */
+async function withReactNativeWebCache(name, fn) {
+  const previous = process.env.DESIGN_KIT_CACHE_DIR;
+  process.env.DESIGN_KIT_CACHE_DIR = seedReactNativeWebCache(
+    join(scratch, `${name}-cache`),
+  );
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.DESIGN_KIT_CACHE_DIR;
+    else process.env.DESIGN_KIT_CACHE_DIR = previous;
+  }
+}
+
+test("plain React Native project (no Expo, no react-native-web of its own): captures the card's text, flex layout and styles at 390 wide, and stands in a native package with a sized, labelled placeholder", async () => {
+  const { repo, out, configPath } = reactNativeProject("react-native-plain");
+  await withReactNativeWebCache("react-native-plain", async () => {
+    const first = await cli([
+      "capture",
+      "components",
+      "--interactive",
+      "--config",
+      configPath,
+    ]);
+    assert.equal(first.code, 0, first.output);
+  });
+  const doc = readJson(join(out, "components.json"));
+  const byName = Object.fromEntries(doc.components.map((c) => [c.name, c]));
+  for (const name of ["ProfileCard", "LocationCard", "BadgeRow"]) {
+    assert.equal(byName[name]?.interactive, true, JSON.stringify(byName[name]));
+  }
+  const card = byName.ProfileCard;
+  assert.equal(card.static_html, "html/component--profile-card@390.html");
+  assert.ok(card.variants.some((v) => v.story_export === "Default"));
+  assert.equal("native_stand_ins" in card, false);
+  assert.deepEqual(byName.LocationCard.native_stand_ins, [
+    {
+      package: "react-native-fake-maps",
+      export: "MapView",
+      kind: "placeholder",
+    },
+    {
+      package: "react-native-fake-maps",
+      export: "getToken",
+      kind: "placeholder",
+    },
+  ]);
+
+  // The captured static HTML with the captured CSS renders the card as React
+  // Native laid it out: a row, its background, its text styles.
+  const css = readFileSync(join(out, "css/components.css"), "utf8");
+  const { chromium } = loadPlaywright(repo);
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+    });
+    const render = async (file) =>
+      page.setContent(
+        `<!doctype html><html><head><style>${css}</style></head><body>${readFileSync(join(out, file), "utf8")}</body></html>`,
+      );
+    await render(card.static_html);
+    const cardStyle = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="profile-card"]');
+      const name = [...el.querySelectorAll("div")].find(
+        (d) => d.textContent === "Ada Lovelace",
+      );
+      const s = getComputedStyle(el);
+      return {
+        text: el.textContent,
+        display: s.display,
+        flexDirection: s.flexDirection,
+        alignItems: s.alignItems,
+        background: s.backgroundColor,
+        nameSize: getComputedStyle(name).fontSize,
+        nameWeight: getComputedStyle(name).fontWeight,
+      };
+    });
+    assert.deepEqual(cardStyle, {
+      text: "Ada LovelaceEngineerFollow",
+      display: "flex",
+      flexDirection: "row",
+      alignItems: "center",
+      background: "rgb(255, 247, 237)",
+      nameSize: "18px",
+      nameWeight: "700",
+    });
+
+    // MapView: a placeholder at the size its style asks for, labelled with
+    // its name and props; getToken() is inert.
+    await render(byName.LocationCard.static_html);
+    const map = await page.evaluate(() => {
+      const el = document.querySelector(
+        '[data-cp-native-stand-in="react-native-fake-maps:MapView"]',
+      );
+      const box = el.getBoundingClientRect();
+      return {
+        kind: el.getAttribute("data-cp-stand-in-kind"),
+        width: Math.round(box.width),
+        height: Math.round(box.height),
+        text: el.textContent,
+        token: document.querySelector('[data-testid="token"]').textContent,
+      };
+    });
+    assert.deepEqual(map, {
+      kind: "placeholder",
+      width: 320,
+      height: 180,
+      text: "MapViewreact-native-fake-mapszoom={12} · showsUserLocation={true} · onPress()",
+      token: "token:",
+    });
+
+    // The Flow-typed and untranspiled-JSX dependencies render.
+    await render(byName.BadgeRow.static_html);
+    assert.equal(
+      await page.evaluate(() => document.body.textContent),
+      "Flow badge3JSX chip",
+    );
+  } finally {
+    await browser.close();
+  }
+});
+
+test("plain React Native project with a replica in .design-kit/replicas: MapView renders the replica and its row says so", async () => {
+  const { repo, out, configPath } = reactNativeProject("react-native-replica");
+  writeMapViewReplica(repo);
+  await withReactNativeWebCache("react-native-replica", async () => {
+    const res = await cli([
+      "capture",
+      "components",
+      "--interactive",
+      "--only",
+      "LocationCard",
+      "--config",
+      configPath,
+    ]);
+    assert.equal(res.code, 0, res.output);
+  });
+  const location = readJson(join(out, "components.json")).components.find(
+    (c) => c.name === "LocationCard",
+  );
+  assert.equal(location.interactive, true, JSON.stringify(location));
+  assert.deepEqual(location.native_stand_ins, [
+    { package: "react-native-fake-maps", export: "MapView", kind: "replica" },
+    {
+      package: "react-native-fake-maps",
+      export: "getToken",
+      kind: "placeholder",
+    },
+  ]);
+  const html = readFileSync(join(out, location.static_html), "utf8");
+  assert.match(html, /data-testid="map-replica"/);
+  assert.match(html, /Map replica/);
+  assert.doesNotMatch(html, /data-cp-native-stand-in/);
 });

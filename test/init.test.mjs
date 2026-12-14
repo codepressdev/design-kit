@@ -18,7 +18,7 @@ import { parse as parseYaml } from "yaml";
 
 import { main } from "../src/cli.mjs";
 import { resolveConfig } from "../src/config.mjs";
-import { CALL_TO_ACTION } from "../src/init.mjs";
+import { CALL_TO_ACTION, NATIVE_TODO, detectProject } from "../src/init.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8"),
@@ -267,6 +267,76 @@ test("init without Storybook writes a pages-only config with TODO selectors and 
     /No Storybook: the config captures pages only\. Decide whether to add Storybook/,
   );
   assert.match(result.output, /Framework\s+Next\.js in \./);
+});
+
+test("init in a plain React Native project (no web build) sets up component capture at 390x844 with no pages block, and says why", async () => {
+  const root = repo({
+    "package.json": {
+      name: "phone",
+      scripts: { start: "react-native start", ios: "react-native run-ios" },
+      dependencies: { react: "19.1.0", "react-native": "0.80.0" },
+      devDependencies: { "@react-native/babel-preset": "0.80.0" },
+    },
+    "package-lock.json": "{}",
+    "src/components/ProfileCard.tsx":
+      "export function ProfileCard() { return null; }",
+    "src/components/ProfileCard.stories.tsx":
+      'import { ProfileCard } from "./ProfileCard";\nexport default { component: ProfileCard };\nexport const Default = {};',
+    "ios/Podfile": "",
+    "android/build.gradle": "",
+  });
+  const result = await cli(["init", "--root", root]);
+  assert.equal(result.code, 0, result.output);
+  assert.match(result.output, /Framework\s+React Native \(no web\) in \./);
+  assert.ok(result.output.includes(NATIVE_TODO), result.output);
+  assert.match(NATIVE_TODO, /no pages block/);
+  assert.doesNotMatch(result.output, /Pages: replace the TODO selectors/);
+
+  const config = readJson(join(root, "design-kit.config.json"));
+  assert.equal(config.pages, undefined);
+  assert.equal(config.stories, undefined);
+  assert.deepEqual(config.components, {
+    include: ["src/components/**/*.{tsx,jsx}"],
+    interactive: true,
+    widths: [{ width: 390, height: 844 }],
+  });
+  // It validates as written: no TODO left to fill in.
+  assert.equal(resolveConfig(config, root).components.widths[0].width, 390);
+  assert.doesNotMatch(JSON.stringify(config), /TODO/);
+
+  const workflow = readFileSync(
+    join(root, ".github/workflows/design-kit.yml"),
+    "utf8",
+  );
+  assert.doesNotMatch(workflow, /capture pages/);
+  assert.match(
+    workflow,
+    /run: design-kit capture components --interactive --config "\$CONFIG"/,
+  );
+  parseYaml(workflow);
+  const skill = readFileSync(
+    join(root, ".claude/skills/design-kit/SKILL.md"),
+    "utf8",
+  );
+  assert.match(skill, /\$DK capture components --interactive --config/);
+  assert.doesNotMatch(skill, /\$DK capture pages/);
+
+  // react-native-web in the dependencies is a web build: not this row.
+  const withWeb = repo({
+    "package.json": {
+      name: "phone-web",
+      dependencies: {
+        react: "19.1.0",
+        "react-dom": "19.1.0",
+        "react-native": "0.80.0",
+        "react-native-web": "0.21.0",
+      },
+    },
+  });
+  assert.notEqual(
+    detectProject(withWeb).framework?.name,
+    "React Native (no web)",
+  );
 });
 
 test("init where design-kit.config.json exists exits 1, already set up, and writes nothing", async () => {

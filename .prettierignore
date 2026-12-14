@@ -5,3 +5,4 @@ dist/
 # Local builds of the README demo (docs/media/README.md), never committed.
 docs/media/demo/storybook/storybook-static/
 docs/media/demo/storybook/design-kit/
+test/fixtures/react-native-web-0.21.3/

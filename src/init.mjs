@@ -257,15 +257,31 @@ const FRAMEWORKS = [
     port: EXPO.port,
     configs: [],
   },
+  // After the Expo row: a React Native app with no web build (React Native
+  // CLI, or Expo with neither expo-router nor react-native-web). There is no
+  // web app to serve, so the kit captures its components through
+  // react-native-web instead of pages.
+  {
+    name: "React Native (no web)",
+    deps: ["react-native"],
+    unless: ["react-native-web"],
+    native: true,
+    port: 8081,
+    configs: [],
+  },
   { name: "Vite", deps: ["vite"], port: 5173, configs: ["vite.config"] },
 ];
+
+/** The phone viewport React Native components are captured at (Expo's too). */
+export const NATIVE_VIEWPORT = EXPO.width;
 
 function frameworkIn(dir) {
   const all = deps(readJson(join(dir, "package.json")));
   return FRAMEWORKS.find(
     (framework) =>
       framework.deps.some((name) => name in all) &&
-      (!framework.with || framework.with.some((name) => name in all)),
+      (!framework.with || framework.with.some((name) => name in all)) &&
+      !(framework.unless ?? []).some((name) => name in all),
   );
 }
 
@@ -571,6 +587,7 @@ export function detectProject(root) {
           name: framework.name,
           dir: appDir,
           ...(expoMissing ? { missing: expoMissing } : {}),
+          ...(framework.native ? { native: true } : {}),
         }
       : null,
     packageManager: pm,
@@ -579,8 +596,18 @@ export function detectProject(root) {
     playwright: playwrightOf(project, repoRoot),
     theme: themeOf(packages),
     nodeVersion: nodeVersionOf(project, repoRoot),
-    components: componentsIn(project, packages),
+    components:
+      componentsIn(project, packages) ??
+      (framework?.native ? nativeComponentsIn(project) : null),
   };
+}
+
+/** Where a React Native app keeps its components, when componentsIn finds none. */
+function nativeComponentsIn(project) {
+  for (const dir of ["src", "app"])
+    if (isDir(join(project, dir)))
+      return { include: [`${dir}/**/*.{tsx,jsx}`] };
+  return { include: ["**/*.{tsx,jsx}"] };
 }
 
 function nodeVersionOf(project, repoRoot) {
@@ -769,6 +796,17 @@ export function buildConfig(found, storage) {
       ...(found.theme.light ? { light: found.theme.light } : {}),
     },
   };
+  if (found.framework?.native) {
+    // No web build: no pages to serve and no Storybook static build. The
+    // components (and the CSF stories beside them) are captured at phone
+    // width through react-native-web.
+    config.components = {
+      include: found.components?.include ?? ["src/**/*.{tsx,jsx}"],
+      interactive: true,
+      widths: [NATIVE_VIEWPORT],
+    };
+    return config;
+  }
   if (found.storybook) {
     const root = posix(relative(found.project, found.storybook.dir)) || ".";
     config.stories = {
@@ -1157,7 +1195,10 @@ ${setup.join("\n\n")}
           npm install --no-audit --no-fund "$PACKAGE" "$PLAYWRIGHT_PACKAGE"
           npx playwright install --with-deps chromium
           echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
-${storiesStep}
+${storiesStep}${
+    found.framework?.native
+      ? ""
+      : `
       # Signing in: when the pages need a signed-in user, name a sign-in
       # module in pages.auth.setup and have it read these secrets (add them
       # under Settings > Secrets and variables > Actions). Never commit a
@@ -1176,7 +1217,8 @@ ${storiesStep}
           else
             design-kit capture pages --config "$CONFIG"
           fi
-${componentsStep}
+`
+  }${componentsStep}
       # Nothing captured yet (no stories, and the pages still have ${TODO}s):
       # the run ends here with a warning instead of failing to upload.
       - name: Nothing to capture yet
@@ -1222,9 +1264,14 @@ export function buildSkill(found, storage = { type: "github" }) {
     CLI: cli,
     CONFIG: projectDir === "." ? CONFIG_NAME : `${projectDir}/${CONFIG_NAME}`,
     PROJECT_DIR: projectDir,
-    STORIES_LINE: found.storybook
-      ? `$DK capture stories --config "$CONFIG" --out "$KIT"   # builds Storybook first`
-      : `# (no Storybook: this kit has pages only)`,
+    STORIES_LINE: found.framework?.native
+      ? `# (React Native without a web build: this kit has components only)`
+      : found.storybook
+        ? `$DK capture stories --config "$CONFIG" --out "$KIT"   # builds Storybook first`
+        : `# (no Storybook: this kit has pages only)`,
+    PAGES_LINE: found.framework?.native
+      ? `$DK capture components --interactive --config "$CONFIG" --out "$KIT"   # through react-native-web`
+      : `$DK capture pages --config "$CONFIG" --out "$KIT"     # starts the app itself`,
     PACKAGE: PACKAGE.name,
     FETCH_CLI: `npx --yes -p ${PACKAGE.name}@${PACKAGE.version} design-kit`,
     STORAGE_WHERE: where.where,
@@ -1388,8 +1435,22 @@ function storageTodo(storage) {
   return [];
 }
 
+/** Why a React Native app without a web build gets components and no pages. */
+export const NATIVE_TODO = `React Native without a web build: there is no web app to serve, so the config has no pages block. It captures the components (the CSF stories beside them, or the components it finds) at phone width ${NATIVE_VIEWPORT.width}x${NATIVE_VIEWPORT.height}, rendered through react-native-web, which the kit installs into its cache folder when the project has none. Packages with native code and no web version render as labelled placeholders, listed per component in components.json (native_stand_ins); a replica at .design-kit/replicas/<package>/<Export>.web.tsx replaces a placeholder. To capture whole screens, add a story per screen (<Screen>.stories.tsx, its default export naming the screen component, one export per state).`;
+
 function todo(found, storage, { pages = false } = {}) {
   const items = [...storageTodo(storage), ...(pages ? [PAGES_TODO] : [])];
+  if (found.framework?.native) {
+    items.push(NATIVE_TODO);
+    if (!found.theme.evidence)
+      items.push(
+        "Theme: no dark theme was found; check the theme section, or remove it if the app has no dark mode.",
+      );
+    items.push(
+      "Build the kit once locally (see the design-kit skill) and say in the pull request what it captured and what it stood in.",
+    );
+    return items;
+  }
   const sb = found.storybook;
   if (!sb)
     items.push(

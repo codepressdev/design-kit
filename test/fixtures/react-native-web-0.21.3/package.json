@@ -1,0 +1,9 @@
+{
+  "name": "react-native-web",
+  "version": "0.21.3",
+  "description": "Test fixture: react-native-web 0.21.3 bundled into one ESM file with react and react-dom left external. See BUILD.md.",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.mjs",
+  "module": "dist/index.mjs"
+}

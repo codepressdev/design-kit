@@ -82,6 +82,9 @@ node "$KIT/kit.mjs" show route:home@1280 # path, size and an outline with slots
   view or as real context beside a mockup.
 - **Snippets** are stories: `story:<storybook-id>@<width>`, one per component
   state. Search by component and state (`find empty`, `find dialog`).
+- **Components** are `component:<name>` rows, one per component, captured
+  from the pages, the stories or the component on its own (in a React
+  Native app, see below).
 - `show` prints a short outline. Use `show --full` only on a small snippet
   whose structure you need, never on a frame.
 - Anything not in the kit has no story or its capture failed (`gaps.json` in
@@ -205,13 +208,20 @@ script stays as captured.
 
 ## React Native and Expo apps
 
-When this app is an Expo app, its `route:` frames are its static web export
-(`expo export --platform web`, rendered by react-native-web) at 390 wide:
+When this app is an Expo app with a web export, its `route:` frames are its
+static web export (`expo export --platform web`, rendered by react-native-web)
+at 390 wide. A React Native app without a web build has no `route:` frames:
+its `component:` rows are rendered through react-native-web at 390 wide.
+Either way:
 
-- Slots and ready selectors are testIDs (`[data-testid="main"]`). Class
-  names such as `css-g5y9jx` and `r-1w914xz` are generated from style values:
-  reuse one only when it is in the kit's CSS (the `grep` in step 4), and
-  style everything else new with an inline `style`.
+- Native-only parts with no web version are stood in. `show` lists them on
+  its `stood in:` line: a labelled placeholder (`placeholder`) or a close
+  replica (`replica`). Say in the caption which parts are stand-ins.
+- In `route:` frames, slots and ready selectors are testIDs
+  (`[data-testid="main"]`). Class names such as `css-g5y9jx` and
+  `r-1w914xz` are generated from style values: reuse one only when it is in
+  the kit's CSS (the `grep` in step 4), and style everything else new with
+  an inline `style`.
 - The frames are not iOS or Android: no pixel-exact native chrome (status
   bar, navigation bar, native controls) and no simulator or device
   screenshots. Caption a mockup as the web rendering at phone width, and say
@@ -228,7 +238,7 @@ When this app is an Expo app, its `route:` frames are its static web export
    KIT="${TMPDIR:-/tmp}/design-kit-local-$(git rev-parse --short HEAD)"
    {{PLAYWRIGHT_INSTALL}}
    {{STORIES_LINE}}
-   $DK capture pages --config "$CONFIG" --out "$KIT"     # starts the app itself
+   {{PAGES_LINE}}
    ```
 
    Then follow steps 3–6 with this `$KIT` and caption it as "local build at

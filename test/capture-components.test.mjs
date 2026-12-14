@@ -6,12 +6,17 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
+  realpathSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import vm from "node:vm";
-import { join } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 
 import {
@@ -37,6 +42,23 @@ import {
 import { loadConfig, validate } from "../src/config.mjs";
 import { buildConfig, detectProject } from "../src/init.mjs";
 import { compose, find, kitSummaryLine, loadKit, run } from "../src/kit.mjs";
+import {
+  ESBUILD_VERSION,
+  createReactNativeSupport,
+  fileUsesReactNative,
+  importedBindings,
+  inspectNativePackage,
+  installFailureMessage,
+  isFlowSource,
+  stripFlow,
+} from "../src/react-native-preview.mjs";
+import {
+  seedReactNativeWebCache,
+  writeBrokenDependency,
+  writeMapViewReplica,
+  writeReactNativeFixture,
+  writeWebBuildNativePackage,
+} from "./helpers/react-native-fixture.mjs";
 
 const scratch = mkdtempSync(
   join(process.env.TMPDIR || tmpdir(), "design-kit-components-unit-"),
@@ -1082,5 +1104,581 @@ describe("shared App repositories", () => {
         ["alpha", "apps/alpha"],
       ],
     );
+  });
+});
+
+describe("React Native projects without a web build", () => {
+  const RN_COMPONENTS = [
+    ["ProfileCard", "src/components/ProfileCard.tsx"],
+    ["LocationCard", "src/components/LocationCard.tsx"],
+    ["BadgeRow", "src/components/BadgeRow.tsx"],
+  ].map(([name, file]) => ({
+    id: `component:${name.replace(/[A-Z]/g, (c, i) => (i ? "-" : "") + c.toLowerCase())}`,
+    name,
+    file,
+    export: name,
+    variants: [],
+  }));
+
+  /** Bundle the fixture with the real esbuild and return the emitted JS. */
+  async function bundleFixture(repo, name) {
+    const out = join(scratch, `${name}-kit`);
+    const logs = [];
+    const result = await buildPreviewBundle({
+      rootDir: repo,
+      configDir: repo,
+      out,
+      components: RN_COMPONENTS.map((c) => ({ ...c })),
+      bundlers: { vite: null },
+      reactNative: {
+        cacheDir: seedReactNativeWebCache(join(scratch, `${name}-cache`)),
+      },
+      log: (line) => logs.push(line),
+    });
+    const assets = join(out, "preview/assets");
+    const js = readdirSync(assets)
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => readFileSync(join(assets, f), "utf8"))
+      .join("\n");
+    return { result, js, logs, out };
+  }
+
+  it("bundles a plain React Native card through the kit's react-native-web, stands in the native package and transpiles Flow and JSX dependencies", async () => {
+    const repo = writeReactNativeFixture(join(scratch, "rn-plain"));
+    assert.equal(
+      fileUsesReactNative("src/components/ProfileCard.tsx", repo),
+      true,
+    );
+
+    const { result, js, logs, out } = await bundleFixture(repo, "rn-plain");
+    assert.equal(result.built, true, logs.join("\n"));
+    assert.equal(result.bundler, "esbuild");
+    assert.deepEqual(
+      [...result.bundledIds].sort(),
+      RN_COMPONENTS.map((c) => c.id).sort(),
+    );
+    assert.equal(result.buildFailed.size, 0);
+    assert.ok(existsSync(join(out, "preview/index.html")));
+    // The project has no react-native-web: the kit's cache folder supplied it.
+    assert.match(logs.join("\n"), /rendering through react-native-web/);
+    // StyleSheet values from the card and from the Flow-typed dependency.
+    assert.match(js, /rgb\(255, 247, 237\)/);
+    assert.match(js, /rgb\(220, 252, 231\)/);
+    // The native package's JS is never bundled; its stand-in is.
+    assert.doesNotMatch(js, /native module code must not be bundled/);
+    assert.match(js, /react-native-fake-maps/);
+    // The untranspiled-JSX package under an unknown name failed once and was
+    // transpiled on the retry.
+    assert.ok(
+      logs.some((l) => /transpiling cool-jsx-lib/.test(l)),
+      logs.join("\n"),
+    );
+  });
+
+  it("uses a replica from .design-kit/replicas instead of the placeholder", async () => {
+    const repo = writeReactNativeFixture(join(scratch, "rn-replica"));
+    writeMapViewReplica(repo);
+    const { result, js } = await bundleFixture(repo, "rn-replica");
+    assert.equal(result.built, true);
+    assert.match(js, /Map replica/);
+    assert.doesNotMatch(js, /native module code must not be bundled/);
+  });
+
+  it("a download that fails (offline) leaves every row static-only with a reason naming what to install, and the capture still writes the kit", async () => {
+    const offline = (dir, packages) => {
+      throw new Error(
+        `could not install ${packages.join(" ")} (npm ERR! network request failed: offline)`,
+      );
+    };
+    const cases = [
+      {
+        // No react-native-web anywhere.
+        name: "rn-offline",
+        cacheDir: join(scratch, "rn-offline-empty-cache"),
+        bundlers: { vite: null },
+        installs: ["react-native-web@0.21.3"],
+        reason:
+          /^React Native preview unavailable: could not install react-native-web@0\.21\.3 .*offline/,
+      },
+      {
+        // react-native-web in the cache, but no Vite or esbuild anywhere.
+        name: "rn-offline-esbuild",
+        cacheDir: seedReactNativeWebCache(
+          join(scratch, "rn-offline-esbuild-cache"),
+        ),
+        bundlers: { vite: null, esbuild: null },
+        installs: [`esbuild@${ESBUILD_VERSION}`],
+        reason:
+          /^React Native preview unavailable: no Vite or esbuild to build the preview: add esbuild@0\.27\.4 \(or vite\) to the project's devDependencies\. Installing esbuild .*offline/,
+      },
+    ];
+    for (const c of cases) {
+      const repo = writeReactNativeFixture(join(scratch, c.name));
+      const out = join(scratch, `${c.name}-kit`);
+      const installs = [];
+      const res = await captureComponents(
+        {
+          configDir: repo,
+          out,
+          components: {
+            include: ["src/components/**/*.{tsx,jsx}"],
+            interactive: true,
+          },
+        },
+        {
+          interactive: true,
+          log: () => {},
+          bundlers: c.bundlers,
+          reactNative: {
+            cacheDir: c.cacheDir,
+            install(dir, packages) {
+              installs.push(packages.join(" "));
+              offline(dir, packages);
+            },
+          },
+        },
+      );
+      assert.deepEqual(installs, c.installs, c.name);
+      assert.equal(res.interactive, 0);
+      assert.equal(res.hasPreviewBundle, false);
+      assert.equal(existsSync(join(out, "preview")), false);
+      const doc = JSON.parse(
+        readFileSync(join(out, "components.json"), "utf8"),
+      );
+      assert.deepEqual(doc.components.map((comp) => comp.name).sort(), [
+        "BadgeRow",
+        "LocationCard",
+        "ProfileCard",
+      ]);
+      for (const comp of doc.components) {
+        assert.equal(comp.interactive, false);
+        assert.match(comp.interactive_reason, c.reason, c.name);
+        // The reason travels with an uploaded kit: no local paths in it.
+        assert.equal(comp.interactive_reason.includes(c.cacheDir), false);
+      }
+    }
+    // Nor from a cache folder that cannot be created: its error names it.
+    const blocker = join(scratch, "rn-cache-blocker");
+    writeFileSync(blocker, "a file, not a folder\n");
+    const unwritable = await buildPreviewBundle({
+      rootDir: writeReactNativeFixture(join(scratch, "rn-unwritable")),
+      configDir: join(scratch, "rn-unwritable"),
+      out: join(scratch, "rn-unwritable-kit"),
+      components: RN_COMPONENTS.map((c) => ({ ...c })),
+      bundlers: { vite: null },
+      reactNative: { cacheDir: join(blocker, "cache") },
+      log: () => {},
+    });
+    assert.equal(unwritable.built, false);
+    for (const reason of unwritable.buildFailed.values()) {
+      assert.match(reason, /^React Native preview unavailable: /);
+      assert.equal(reason.includes(scratch), false, reason);
+    }
+    // Nor from npm's own output, which names cache and log folders.
+    const home = "/Users/someone/Library/Caches/codepress-design-kit";
+    const npmOutputs = [
+      `npm error code ECONNREFUSED\nnpm error A complete log of this run can be found in: ${home}/_logs/debug.log\n`,
+      `npm error EACCES: permission denied, mkdir '${home}/esbuild-0.27.4'\n`,
+      `npm error ENOENT: no such file or directory, open 'C:\\Users\\someone\\cache\\package.json'\n`,
+    ];
+    for (const stderr of npmOutputs) {
+      const message = installFailureMessage(["esbuild@0.27.4"], {
+        status: 1,
+        stderr,
+      });
+      assert.match(message, /^could not install esbuild@0\.27\.4 .*\(npm: /);
+      assert.doesNotMatch(message, /someone/, stderr);
+    }
+  });
+
+  it("without Vite or esbuild of its own, a React Native project builds with the kit's pinned esbuild from the cache folder", async () => {
+    // The pin follows the kit's own esbuild devDependency.
+    const kitPkg = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    );
+    assert.equal(ESBUILD_VERSION, kitPkg.devDependencies.esbuild);
+    const kitEsbuild = realpathSync(
+      dirname(createRequire(import.meta.url).resolve("esbuild/package.json")),
+    );
+    const repo = writeReactNativeFixture(join(scratch, "rn-no-bundler"));
+    const installs = [];
+    const result = await buildPreviewBundle({
+      rootDir: repo,
+      configDir: repo,
+      out: join(scratch, "rn-no-bundler-kit"),
+      components: RN_COMPONENTS.map((c) => ({ ...c })),
+      bundlers: { vite: null, esbuild: null },
+      reactNative: {
+        cacheDir: seedReactNativeWebCache(join(scratch, "rn-no-bundler-cache")),
+        // What npm leaves: esbuild with this machine's binary beside it.
+        install(dir, packages) {
+          installs.push(packages.join(" "));
+          mkdirSync(join(dir, "node_modules"), { recursive: true });
+          symlinkSync(
+            kitEsbuild,
+            join(dir, "node_modules/esbuild"),
+            "junction",
+          );
+        },
+      },
+    });
+    assert.deepEqual(installs, [`esbuild@${ESBUILD_VERSION}`]);
+    assert.equal(result.built, true);
+    assert.equal(result.bundler, "esbuild");
+    assert.equal(result.bundledIds.length, RN_COMPONENTS.length);
+  });
+
+  it("bundles a native package's web build: its ESM module and .web files, with a Node built-in it imports stood in", async () => {
+    const repo = writeReactNativeFixture(join(scratch, "rn-web-build"));
+    writeWebBuildNativePackage(repo);
+    const out = join(scratch, "rn-web-build-kit");
+    const svg = {
+      id: "component:svg-badge",
+      name: "SvgBadge",
+      file: "src/components/SvgBadge.tsx",
+      export: "SvgBadge",
+      variants: [],
+    };
+    const logs = [];
+    const result = await buildPreviewBundle({
+      rootDir: repo,
+      configDir: repo,
+      out,
+      components: [svg],
+      bundlers: { vite: null },
+      reactNative: {
+        cacheDir: seedReactNativeWebCache(join(scratch, "rn-web-build-cache")),
+      },
+      log: (line) => logs.push(line),
+    });
+    assert.equal(result.built, true, logs.join("\n"));
+    assert.deepEqual(result.bundledIds, [svg.id]);
+    const js = readdirSync(join(out, "preview/assets"))
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => readFileSync(join(out, "preview/assets", f), "utf8"))
+      .join("\n");
+    assert.match(js, /svg:/);
+    assert.doesNotMatch(js, /commonjs build must not be bundled/);
+    assert.doesNotMatch(js, /native-file-must-not-be-bundled/);
+  });
+
+  it("a dependency that does not build leaves out only the components that import it, each with the reason", async () => {
+    const repo = writeReactNativeFixture(join(scratch, "rn-broken-dep"));
+    writeBrokenDependency(repo);
+    const cast = {
+      id: "component:cast-use",
+      name: "CastUse",
+      file: "src/components/CastUse.tsx",
+      export: "CastUse",
+      variants: [],
+    };
+    const result = await buildPreviewBundle({
+      rootDir: repo,
+      configDir: repo,
+      out: join(scratch, "rn-broken-dep-kit"),
+      components: [...RN_COMPONENTS, cast].map((c) => ({ ...c })),
+      bundlers: { vite: null },
+      reactNative: {
+        cacheDir: seedReactNativeWebCache(join(scratch, "rn-broken-dep-cache")),
+      },
+    });
+    assert.equal(result.built, true);
+    assert.deepEqual(
+      [...result.bundledIds].sort(),
+      RN_COMPONENTS.map((c) => c.id).sort(),
+    );
+    assert.deepEqual([...result.buildFailed.keys()], [cast.id]);
+    assert.match(
+      result.buildFailed.get(cast.id),
+      /^bundle error in react-native-flow-cast: node_modules\/react-native-flow-cast\/index\.js:\d+:\d+: ERROR: /,
+    );
+  });
+
+  it("leaves a web project's preview build alone: no React Native support is set up", async () => {
+    const repo = join(scratch, "web-not-rn");
+    mkdirSync(join(repo, "src/components"), { recursive: true });
+    writeFileSync(
+      join(repo, "package.json"),
+      JSON.stringify({
+        dependencies: { react: "^19.0.0", "react-dom": "^19.0.0" },
+      }),
+    );
+    writeFileSync(
+      join(repo, "src/components/Card.tsx"),
+      `export function Card() { return <div>Card</div>; }\n`,
+    );
+    assert.equal(fileUsesReactNative("src/components/Card.tsx", repo), false);
+    const seen = [];
+    const res = await buildPreviewBundle({
+      rootDir: repo,
+      configDir: repo,
+      out: join(scratch, "web-not-rn-kit"),
+      components: [
+        {
+          id: "component:card",
+          name: "Card",
+          file: "src/components/Card.tsx",
+          export: "Card",
+          variants: [],
+        },
+      ],
+      bundlers: {
+        vite: null,
+        esbuild: "/fake/esbuild.js",
+        async runEsbuild(ctx) {
+          seen.push(ctx.rn);
+          return { bundler: "esbuild" };
+        },
+      },
+    });
+    assert.equal(res.built, true);
+    assert.deepEqual(seen, [null]);
+  });
+
+  it("decides React Native per App: a React Native App renders through react-native-web, and the web App beside it builds exactly as without React Native support", async () => {
+    // react-native only in apps/mobile/package.json, not at the root.
+    const repo = join(scratch, "rn-monorepo");
+    writeFileSync(
+      join(mkdirSync(repo, { recursive: true }) ?? repo, "package.json"),
+      JSON.stringify({ name: "mono", private: true, workspaces: ["apps/*"] }),
+    );
+    writeReactNativeFixture(join(repo, "apps/mobile"));
+    mkdirSync(join(repo, "apps/web/src/components"), { recursive: true });
+    writeFileSync(
+      join(repo, "apps/web/package.json"),
+      JSON.stringify({
+        name: "web",
+        dependencies: { react: "^19.0.0", "react-dom": "^19.0.0" },
+      }),
+    );
+    writeFileSync(
+      join(repo, "apps/web/src/components/WebCard.tsx"),
+      `import { label } from "./Label";\nexport function WebCard() { return <div style={{ color: "rgb(1, 2, 3)" }}>{label}</div>; }\n`,
+    );
+    // React Native resolution would pick Label.web.tsx; a web build does not.
+    writeFileSync(
+      join(repo, "apps/web/src/components/Label.tsx"),
+      `export const label = "plain label";\n`,
+    );
+    writeFileSync(
+      join(repo, "apps/web/src/components/Label.web.tsx"),
+      `export const label = "web-file label";\n`,
+    );
+    assert.equal(
+      fileUsesReactNative("apps/mobile/src/components/ProfileCard.tsx", repo),
+      true,
+    );
+    assert.equal(
+      fileUsesReactNative("apps/web/src/components/WebCard.tsx", repo),
+      false,
+    );
+    const components = () => [
+      ...RN_COMPONENTS.map((c) => ({ ...c, file: `apps/mobile/${c.file}` })),
+      {
+        id: "component:web-card",
+        name: "WebCard",
+        file: "apps/web/src/components/WebCard.tsx",
+        export: "WebCard",
+        variants: [],
+      },
+    ];
+    const build = async (name, reactNative) => {
+      const out = join(scratch, name);
+      const logs = [];
+      const result = await buildPreviewBundle({
+        rootDir: repo,
+        configDir: repo,
+        out,
+        components: components(),
+        bundlers: { vite: null },
+        reactNative,
+        log: (line) => logs.push(line),
+      });
+      return { out, result, logs };
+    };
+    const cacheDir = seedReactNativeWebCache(
+      join(scratch, "rn-monorepo-cache"),
+    );
+    const both = await build("rn-monorepo-kit", { cacheDir });
+    assert.equal(both.result.built, true, both.logs.join("\n"));
+    assert.deepEqual(
+      [...both.result.bundledIds].sort(),
+      [...RN_COMPONENTS.map((c) => c.id), "component:web-card"].sort(),
+    );
+    assert.equal(both.result.buildFailed.size, 0);
+    assert.ok(
+      both.logs.some((l) =>
+        /React Native \(App mobile\): rendering through react-native-web/.test(
+          l,
+        ),
+      ),
+      both.logs.join("\n"),
+    );
+    const jsIn = (dir) =>
+      readdirSync(join(dir, "assets"))
+        .filter((f) => f.endsWith(".js"))
+        .map((f) => readFileSync(join(dir, "assets", f), "utf8"))
+        .join("\n");
+    const mobileJs = jsIn(join(both.out, "preview/apps/mobile"));
+    assert.match(mobileJs, /rgb\(255, 247, 237\)/);
+    assert.match(mobileJs, /react-native-fake-maps/);
+
+    // The web App's files are byte-identical to a build with React Native
+    // support off, which is how every App was built before. The entry's
+    // hashed name differs from run to run anyway (esbuild hashes the build's
+    // temp folder into it), so that one name is normalized.
+    const off = await build("rn-monorepo-off-kit", { enabled: false });
+    const entryName = /preview-[A-Z0-9]+\.js/g;
+    const files = (dir) =>
+      readdirSync(dir, { recursive: true })
+        .filter((f) => !statSync(join(dir, f)).isDirectory())
+        .map((f) => [
+          f.replace(entryName, "preview.js"),
+          readFileSync(join(dir, f), "utf8").replace(entryName, "preview.js"),
+        ])
+        .sort(([a], [b]) => a.localeCompare(b));
+    const web = files(join(both.out, "preview/apps/web"));
+    assert.ok(web.some(([f]) => f.endsWith(".js")));
+    assert.deepEqual(web, files(join(off.out, "preview/apps/web")));
+    const webJs = jsIn(join(both.out, "preview/apps/web"));
+    assert.match(webJs, /plain label/);
+    assert.doesNotMatch(webJs, /web-file label|react-native/);
+  });
+
+  it("strips Flow down to TypeScript-shaped syntax and tells native packages from ones with a web entry", async () => {
+    const flow = `/* @flow */
+import type { Node } from "react";
+import typeof TypeofThing from "./thing";
+import { typeof Other, useState } from "react";
+export type Props = {|
+  +label: string,
+  count?: ?number,
+  ...OtherProps,
+|};
+opaque type Id: string = string;
+export interface Shape { area(): number }
+declare var __SECRET__: boolean;
+const message = "keep: ?this {| text |}";
+export function Badge({ label }: Props): ?Node {
+  const n: ?number = null;
+  return <span>{label}{message}{n}</span>;
+}
+`;
+    assert.equal(isFlowSource(flow), true);
+    assert.equal(isFlowSource("export const a = 1;\n"), false);
+    const stripped = stripFlow(flow);
+    assert.equal(stripped.split("\n").length, flow.split("\n").length);
+    assert.match(stripped, /import \{\s+useState \} from "react";/);
+    assert.match(stripped, /"keep: \?this \{\| text \|\}"/);
+    assert.doesNotMatch(
+      stripped,
+      /OtherProps|opaque|interface|__SECRET__|TypeofThing/,
+    );
+    const { transform } = await import("esbuild");
+    const { code } = await transform(stripped, {
+      loader: "tsx",
+      jsx: "automatic",
+    });
+    assert.match(code, /function Badge\(\{ label \}\)/);
+
+    assert.deepEqual(
+      (({ names, defaultLocal, hasDefault, required }) => ({
+        names: [...names].sort(),
+        defaultLocal,
+        hasDefault,
+        required,
+      }))(
+        importedBindings(
+          `import Maps, { MapView, type Region, Marker as M } from "maps";
+import * as All from "maps";
+export { PROVIDER } from "maps";
+All.getToken(); <All.Callout />;`,
+          "maps",
+        ),
+      ),
+      {
+        names: ["Callout", "MapView", "Marker", "PROVIDER", "getToken"],
+        defaultLocal: "Maps",
+        hasDefault: true,
+        required: false,
+      },
+    );
+
+    const pkgs = join(scratch, "native-pkgs/node_modules");
+    const make = (name, files) => {
+      for (const [rel, text] of Object.entries(files)) {
+        mkdirSync(join(pkgs, name, rel, ".."), { recursive: true });
+        writeFileSync(join(pkgs, name, rel), text);
+      }
+      return join(pkgs, name);
+    };
+    const pkgJson = (name, extra = {}) =>
+      JSON.stringify({ name, main: "index.js", ...extra });
+    assert.deepEqual(
+      inspectNativePackage(
+        make("ios-only", {
+          "package.json": pkgJson("ios-only"),
+          "index.js": "",
+          "ios/A.m": "",
+        }),
+      ),
+      { name: "ios-only", native: true, web: false },
+    );
+    assert.deepEqual(
+      inspectNativePackage(
+        make("with-web", {
+          "package.json": pkgJson("with-web"),
+          "android/build.gradle": "",
+          "lib/View.web.js": "",
+        }),
+      ),
+      { name: "with-web", native: true, web: true },
+    );
+    assert.equal(
+      inspectNativePackage(
+        make("codegen", {
+          "package.json": pkgJson("codegen", { codegenConfig: { name: "X" } }),
+        }),
+      ).native,
+      true,
+    );
+    assert.equal(
+      inspectNativePackage(
+        make("expo-thing", {
+          "package.json": pkgJson("expo-thing"),
+          "expo-module.config.json": "{}",
+        }),
+      ).native,
+      true,
+    );
+    assert.equal(
+      inspectNativePackage(
+        make("plain-js", { "package.json": pkgJson("plain-js") }),
+      ).native,
+      false,
+    );
+
+    // The build-error retry names the package whose file failed, once.
+    const rn = createReactNativeSupport({
+      rootDir: join(scratch, "native-pkgs"),
+      searchDirs: [join(scratch, "native-pkgs")],
+      shimDir: join(scratch, "native-pkgs-shims"),
+      reactEntry: null,
+      cacheDir: seedReactNativeWebCache(join(scratch, "native-pkgs-cache")),
+    });
+    const failure =
+      "Build failed with 1 error:\n/x/node_modules/.pnpm/a@1/node_modules/@acme/widgets/lib/index.js:3:9: ERROR: The JSX syntax extension is not currently enabled";
+    assert.equal(rn.retryWithTranspile(failure), "@acme/widgets");
+    assert.equal(rn.retryWithTranspile(failure), null);
+    assert.equal(
+      rn.shouldTranspile("/x/node_modules/@acme/widgets/lib/index.js"),
+      true,
+    );
+    assert.equal(
+      rn.shouldTranspile("/x/node_modules/react-native-svg/lib/index.js"),
+      true,
+    );
+    assert.equal(rn.shouldTranspile("/x/node_modules/lodash/index.js"), false);
+    assert.equal(rn.shouldTranspile("/x/src/App.js"), false);
   });
 });

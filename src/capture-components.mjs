@@ -37,6 +37,15 @@ import {
   normalizeReactIds,
 } from "./pages.mjs";
 import { loadPlaywright } from "./playwright.mjs";
+import {
+  STAND_INS_GLOBAL,
+  createReactNativeSupport,
+  ensureEsbuild,
+  failingPackageOf,
+  withoutLocalPaths,
+  fileUsesReactNative,
+  importsPackage,
+} from "./react-native-preview.mjs";
 
 export const COMPONENTS_SCHEMA_VERSION = 1;
 export const DEFAULT_PROPS_MAX_DEPTH = 6;
@@ -2472,6 +2481,58 @@ export function cssImportFallbackAliases(cssFiles, searchDirs, rootDir = null) {
   return aliases;
 }
 
+const NATIVE_NAMESPACE = "design-kit-native";
+const VITE_NATIVE_PREFIX = "\0design-kit-native:";
+
+/**
+ * The React Native half of the Vite preview build: react and react-dom from
+ * the project (or the kit's cache), react-native as react-native-web,
+ * generated stand-ins for native packages, and JSX/Flow in node_modules
+ * transpiled with Vite's own esbuild transform.
+ */
+function reactNativeVitePlugin(vite, rn, searchDirs) {
+  const react = {
+    react: resolveModuleFrom("react", searchDirs),
+    "react/jsx-runtime": resolveModuleFrom("react/jsx-runtime", searchDirs),
+    "react/jsx-dev-runtime": resolveModuleFrom(
+      "react/jsx-dev-runtime",
+      searchDirs,
+    ),
+  };
+  const transformWithEsbuild =
+    vite.transformWithEsbuild ?? vite.default?.transformWithEsbuild;
+  return {
+    name: "design-kit-react-native",
+    enforce: "pre",
+    resolveId(source, importer) {
+      if (react[source]) return react[source];
+      const native = rn.resolve(source, importer);
+      if (native?.virtual) return `${VITE_NATIVE_PREFIX}${native.virtual}`;
+      if (native?.path) return native.path;
+      return null;
+    },
+    load(id) {
+      if (!id.startsWith(VITE_NATIVE_PREFIX)) return null;
+      const generated = rn.load(id.slice(VITE_NATIVE_PREFIX.length));
+      return generated?.contents ?? "export {};";
+    },
+    async transform(code, id) {
+      const file = id.split("?")[0];
+      if (
+        !rn.shouldTranspile(file) ||
+        typeof transformWithEsbuild !== "function"
+      )
+        return null;
+      const prepared = rn.prepare(code);
+      const result = await transformWithEsbuild(prepared.contents, file, {
+        loader: prepared.loader,
+        jsx: "automatic",
+      });
+      return { code: result.code, map: result.map };
+    },
+  };
+}
+
 async function bundleWithVite({
   vitePath,
   tempDir,
@@ -2481,6 +2542,8 @@ async function bundleWithVite({
   viteConfigFile = null,
   appDir = null,
   cssAliases = [],
+  searchDirs = [],
+  rn = null,
 }) {
   const vite = await import(pathToFileURL(vitePath).href);
   const buildFn = vite.build ?? vite.default?.build;
@@ -2517,6 +2580,8 @@ async function bundleWithVite({
       return null;
     },
   };
+  const plugins = [shimsPlugin];
+  if (rn) plugins.push(reactNativeVitePlugin(vite, rn, searchDirs));
 
   // An App group resolves `@/` (including inside `import.meta.glob`) to its
   // own `src/`, as the App's template config does; its own config, when
@@ -2542,11 +2607,13 @@ async function bundleWithVite({
     publicDir: false,
     define: {
       "import.meta.env": "{}",
+      ...(rn ? rn.define : {}),
     },
-    plugins: [shimsPlugin, ...extraPlugins],
+    plugins: [...plugins, ...extraPlugins],
     resolve: {
       dedupe: ["react", "react-dom"],
       ...(alias.length ? { alias } : {}),
+      ...(rn ? { extensions: rn.extensions } : {}),
     },
     esbuild: {
       jsx: "automatic",
@@ -2572,6 +2639,7 @@ async function bundleWithEsbuild({
   rootDir,
   shimDir,
   searchDirs,
+  rn = null,
 }) {
   const esbuildMod = await import(pathToFileURL(esbuildPath).href);
   const esbuild = esbuildMod.default ?? esbuildMod;
@@ -2582,8 +2650,9 @@ async function bundleWithEsbuild({
   // Resolve react/react-dom once from project or fallback so virtual tempDir
   // outside the project tree always finds React cleanly.
   const reactEntry = resolveModuleFrom("react", searchDirs);
-  const reactDomClient = resolveModuleFrom("react-dom/client", searchDirs);
-  const reactDom = resolveModuleFrom("react-dom", searchDirs);
+  const reactDomClient =
+    rn?.reactDomClient ?? resolveModuleFrom("react-dom/client", searchDirs);
+  const reactDom = rn?.reactDom ?? resolveModuleFrom("react-dom", searchDirs);
   const reactJsxRuntime = resolveModuleFrom("react/jsx-runtime", searchDirs);
   const reactJsxDevRuntime = resolveModuleFrom(
     "react/jsx-dev-runtime",
@@ -2598,8 +2667,10 @@ async function bundleWithEsbuild({
   const shimPlugin = {
     name: "design-kit-preview-shims",
     setup(build) {
-      build.onResolve({ filter: /.*/ }, (args) => {
+      build.onResolve({ filter: /.*/ }, async (args) => {
         if (args.kind === "entry-point") return null;
+        // A resolve this plugin asked esbuild for itself (below).
+        if (args.pluginData?.[NATIVE_NAMESPACE]) return null;
         const spec = args.path;
         const shim = shimTargetFor(spec, shimDir);
         if (shim) return { path: shim };
@@ -2615,6 +2686,36 @@ async function bundleWithEsbuild({
         if (aliased) return { path: aliased };
         const ws = resolveWorkspacePackage(spec, rootDir);
         if (ws) return { path: ws };
+        if (rn) {
+          const native = rn.resolve(spec, args.importer);
+          if (native?.virtual)
+            return { path: native.virtual, namespace: NATIVE_NAMESPACE };
+          if (native?.path) return { path: native.path };
+          // A package with a web entry: esbuild's own browser resolution
+          // (its `browser` and `module` builds, not the CommonJS `main`),
+          // from the importer, or from the project for the preview host.
+          if (
+            !spec.startsWith(".") &&
+            !spec.startsWith("/") &&
+            !path.isAbsolute(spec)
+          ) {
+            const fromProject =
+              !args.importer ||
+              path.resolve(args.importer).startsWith(path.resolve(tempDir));
+            const found = await build.resolve(spec, {
+              kind: args.kind,
+              importer: args.importer,
+              resolveDir: fromProject ? rootDir : path.dirname(args.importer),
+              pluginData: { [NATIVE_NAMESPACE]: true },
+            });
+            if (!found.errors.length && found.path)
+              return {
+                path: found.path,
+                external: found.external,
+                sideEffects: found.sideEffects,
+              };
+          }
+        }
 
         // Bare specifier: try project node_modules if tempDir is outside repo.
         if (
@@ -2629,14 +2730,30 @@ async function bundleWithEsbuild({
             fromImporter,
             ...searchDirs,
           ]);
-          if (resolved) return { path: resolved };
+          // A Node built-in resolves to its bare name, which is no file.
+          if (resolved && path.isAbsolute(resolved)) return { path: resolved };
         }
         return null;
       });
+      if (rn) {
+        build.onLoad({ filter: /.*/, namespace: NATIVE_NAMESPACE }, (args) => {
+          const generated = rn.load(args.path);
+          return generated
+            ? { ...generated, resolveDir: shimDir }
+            : { contents: "export {};", loader: "js", resolveDir: shimDir };
+        });
+        build.onLoad({ filter: /\.(?:m?js|jsx)$/ }, (args) => {
+          if (!rn.shouldTranspile(args.path)) return undefined;
+          return rn.prepare(fs.readFileSync(args.path, "utf8"));
+        });
+      }
     },
   };
 
-  const result = await esbuild.build({
+  // No metafile: esbuild 0.27 throws an uncatchable JSON error when a build
+  // with `metafile: true` fails, which would end the process instead of
+  // letting a broken component be left out. The entry is `preview-[hash]`.
+  await esbuild.build({
     entryPoints: [path.join(tempDir, "host.tsx")],
     bundle: true,
     splitting: true,
@@ -2645,7 +2762,6 @@ async function bundleWithEsbuild({
     target: ["es2020"],
     jsx: "automatic",
     minify: true,
-    metafile: true,
     outdir: assetsDir,
     entryNames: "preview-[hash]",
     chunkNames: "chunk-[hash]",
@@ -2653,7 +2769,9 @@ async function bundleWithEsbuild({
     define: {
       "process.env.NODE_ENV": '"production"',
       "import.meta.env": "{}",
+      ...(rn ? rn.define : {}),
     },
+    ...(rn ? { resolveExtensions: rn.extensions } : {}),
     loader: {
       ".svg": "dataurl",
       ".png": "dataurl",
@@ -2668,12 +2786,11 @@ async function bundleWithEsbuild({
     logLevel: "silent",
   });
 
-  const outputs = Object.entries(result.metafile?.outputs ?? {});
-  const entryOut = outputs.find(([, meta]) => meta.entryPoint);
-  const jsFile = entryOut ? path.basename(entryOut[0]) : null;
-  const cssFile = entryOut?.[1]?.cssBundle
-    ? path.basename(entryOut[1].cssBundle)
-    : null;
+  const emitted = fs.readdirSync(assetsDir).sort();
+  const jsFile =
+    emitted.find((f) => f.startsWith("preview-") && f.endsWith(".js")) ?? null;
+  const cssFile =
+    emitted.find((f) => f.startsWith("preview-") && f.endsWith(".css")) ?? null;
   if (!jsFile) {
     throw new Error("esbuild produced no preview entry bundle");
   }
@@ -2900,6 +3017,7 @@ async function buildGroupBundle({
   runVite,
   runEsbuild,
   buildFailed,
+  rn = null,
 }) {
   const tempDir = fs.mkdtempSync(
     path.join(process.env.TMPDIR || os.tmpdir(), "design-kit-preview-"),
@@ -2915,6 +3033,7 @@ async function buildGroupBundle({
 
   let active = group.components;
   let lastError = null;
+  let transpileRetries = 0;
   try {
     writeShims(shimDir, rootDir, group.key || null);
     const resolvedCss = discoverGroupCss(rootDir, cssFiles, group.key || null);
@@ -2943,10 +3062,12 @@ async function buildGroupBundle({
           group: group.key,
           appDir: group.appDir,
           cssAliases,
+          searchDirs,
+          rn,
         };
         const result =
           strategy.kind === "esbuild"
-            ? await runEsbuild({ ...ctx, esbuildPath, searchDirs })
+            ? await runEsbuild({ ...ctx, esbuildPath })
             : await runVite({
                 ...ctx,
                 vitePath: strategy.vitePath,
@@ -2963,6 +3084,17 @@ async function buildGroupBundle({
       } catch (err) {
         lastError = err;
         const msg = String(err?.message ?? err);
+        // A node_modules package that ships JSX or Flow: transpile it and
+        // build again (these retries do not count as attempts).
+        const transpiled = rn?.retryWithTranspile(msg);
+        if (transpiled && transpileRetries < 12) {
+          transpileRetries += 1;
+          attempt -= 1;
+          log(
+            `transpiling ${transpiled} (it ships JSX or Flow) and rebuilding`,
+          );
+          continue;
+        }
         const culprit = matchCulpritComponent(active, msg);
         if (culprit && active.length > 1) {
           buildFailed.set(
@@ -2971,6 +3103,26 @@ async function buildGroupBundle({
           );
           active = active.filter((c) => c.id !== culprit.id);
           continue;
+        }
+        if (rn) {
+          // A dependency that does not build: leave out the components that
+          // import it (static-only, with the reason) and build the rest.
+          // When none can be traced to it, the group fails as a whole below.
+          const pkg = failingPackageOf(msg);
+          const users = pkg
+            ? active.filter((c) =>
+                importsPackage(path.resolve(rootDir, c.file), pkg),
+              )
+            : [];
+          if (users.length) {
+            const reason = `bundle error in ${pkg}: ${buildErrorLine(msg)}`;
+            for (const c of users) buildFailed.set(c.id, reason);
+            log(
+              `${group.label}: left out ${users.length} component(s) whose build failed (${reason})`,
+            );
+            active = active.filter((c) => !users.includes(c));
+            continue;
+          }
         }
         const next = strategies[si + 1];
         if (next) {
@@ -3013,6 +3165,7 @@ export async function buildPreviewBundle({
   log = () => {},
   bundlers = null,
   maxPreviewBytes = DEFAULT_MAX_PREVIEW_BYTES,
+  reactNative = null,
 }) {
   const previewDir = path.join(out, "preview");
 
@@ -3031,7 +3184,7 @@ export async function buildPreviewBundle({
     bundlers?.vite !== undefined
       ? bundlers.vite
       : resolveModuleFrom("vite", uniqueSearchDirs);
-  const esbuildPath =
+  let esbuildPath =
     bundlers?.esbuild !== undefined
       ? bundlers.esbuild
       : resolveModuleFrom("esbuild", uniqueSearchDirs);
@@ -3065,7 +3218,78 @@ export async function buildPreviewBundle({
     groups: [],
   };
   if (!groups.length) return empty;
-  if (!vitePath && !esbuildPath) {
+
+  // React Native is decided per group: a group whose components belong to a
+  // package that depends on react-native (an App's own package.json, else
+  // the repository root's) renders through react-native-web, with native
+  // packages stood in. Other groups, a web App beside it included, build as
+  // they always have. Without react-native-web (not in the project, and not
+  // installable into the kit's cache) the React Native groups' rows are
+  // static-only with the reason, and the capture goes on.
+  const rnGroups = new Set(
+    groups.filter(
+      (g) =>
+        reactNative?.enabled ??
+        g.components.some((c) => fileUsesReactNative(c.file, rootDir)),
+    ),
+  );
+  let rn = null;
+  let rnDir = null;
+  let rnEsbuildPath = null;
+  let rnUnavailable = null;
+  if (rnGroups.size) {
+    const rnSearchDirs = [
+      ...new Set([
+        ...[...rnGroups].map((g) => g.appDir).filter(Boolean),
+        ...uniqueSearchDirs,
+      ]),
+    ];
+    rnDir = fs.mkdtempSync(
+      path.join(process.env.TMPDIR || os.tmpdir(), "design-kit-native-"),
+    );
+    try {
+      rn = createReactNativeSupport({
+        rootDir,
+        searchDirs: rnSearchDirs,
+        shimDir: rnDir,
+        reactEntry: resolveModuleFrom("react", rnSearchDirs),
+        cacheDir: reactNative?.cacheDir ?? null,
+        install: reactNative?.install,
+        kitReplicasDir: reactNative?.kitReplicasDir,
+        log,
+      });
+      log(
+        `React Native (${[...rnGroups].map((g) => g.label).join(", ")}): rendering through react-native-web (${path.relative(rootDir, rn.rnwEntry) || rn.rnwEntry})`,
+      );
+      // A React Native App bundles with Metro: without Vite or esbuild of
+      // its own, the kit's esbuild (from its cache folder), for its groups.
+      if (!vitePath && !esbuildPath)
+        rnEsbuildPath = ensureEsbuild({
+          cacheDir: reactNative?.cacheDir ?? null,
+          install: reactNative?.install,
+          log,
+        });
+    } catch (err) {
+      fs.rmSync(rnDir, { recursive: true, force: true });
+      rnDir = null;
+      rn = null;
+      rnUnavailable =
+        `React Native preview unavailable: ${withoutLocalPaths(String(err?.message ?? err).split("\n")[0])}`.slice(
+          0,
+          300,
+        );
+      log(rnUnavailable);
+      for (const group of rnGroups)
+        for (const c of group.components) buildFailed.set(c.id, rnUnavailable);
+    }
+  }
+  const webGroups = groups.filter((g) => !rnGroups.has(g));
+  if (!webGroups.length && rnUnavailable) return empty;
+
+  // With no React Native App this is main's check, unchanged. Otherwise each
+  // web group without a bundler is marked below, keeping the React Native
+  // groups' rows.
+  if (!rnGroups.size && !vitePath && !esbuildPath) {
     throw new Error(
       "Neither vite nor esbuild is available to build the interactive preview bundle",
     );
@@ -3073,49 +3297,68 @@ export async function buildPreviewBundle({
 
   fs.rmSync(previewDir, { recursive: true, force: true });
   const builtGroups = [];
-  for (const group of groups) {
-    const groupOutDir = group.dir
-      ? path.join(previewDir, ...group.dir.split("/"))
-      : previewDir;
-    try {
-      const result = await buildGroupBundle({
-        group,
-        groupOutDir,
-        rootDir,
-        cssFiles,
-        theme,
-        log,
-        vitePath,
-        appVitePath: appVitePathFor(group.appDir),
-        esbuildPath,
-        searchDirs: uniqueSearchDirs,
-        runVite,
-        runEsbuild,
-        buildFailed,
-      });
-      if (result.bundledIds.length) {
-        builtGroups.push({
-          key: group.key,
-          label: group.label,
-          dir: group.dir,
-          entry: groupEntryFile(group.dir),
-          bundler: result.bundler,
-          bundledIds: result.bundledIds,
+  try {
+    for (const group of groups) {
+      const native = rnGroups.has(group);
+      if (native && rnUnavailable) continue;
+      if (!native && !vitePath && !esbuildPath) {
+        // Only the React Native groups have the kit's esbuild.
+        const reason =
+          "Neither vite nor esbuild is available to build the interactive preview bundle";
+        for (const c of group.components) buildFailed.set(c.id, reason);
+        log(`${group.label}: no interactive preview (${reason})`);
+        continue;
+      }
+      const groupOutDir = group.dir
+        ? path.join(previewDir, ...group.dir.split("/"))
+        : previewDir;
+      try {
+        const result = await buildGroupBundle({
+          group,
+          groupOutDir,
+          rootDir,
+          cssFiles,
+          theme,
+          log,
+          vitePath,
+          appVitePath: appVitePathFor(group.appDir),
+          esbuildPath: esbuildPath ?? (native ? rnEsbuildPath : null),
+          // A React Native App's own packages (react, react-dom) first.
+          searchDirs:
+            native && group.appDir
+              ? [...new Set([group.appDir, ...uniqueSearchDirs])]
+              : uniqueSearchDirs,
+          runVite,
+          runEsbuild,
+          buildFailed,
+          rn: native ? rn : null,
         });
-        log(
-          `${group.label}: built preview with ${result.bundler} (${result.bundledIds.length} of ${group.components.length} components)`,
-        );
+        if (result.bundledIds.length) {
+          builtGroups.push({
+            key: group.key,
+            label: group.label,
+            dir: group.dir,
+            entry: groupEntryFile(group.dir),
+            bundler: result.bundler,
+            bundledIds: result.bundledIds,
+          });
+          log(
+            `${group.label}: built preview with ${result.bundler} (${result.bundledIds.length} of ${group.components.length} components)`,
+          );
+        }
+      } catch (err) {
+        const reason = String(err?.message ?? err)
+          .split("\n")[0]
+          .slice(0, 300);
+        for (const comp of err?.remaining ?? group.components) {
+          if (!buildFailed.has(comp.id)) buildFailed.set(comp.id, reason);
+        }
+        fs.rmSync(groupOutDir, { recursive: true, force: true });
+        log(`${group.label}: no interactive preview (${reason})`);
       }
-    } catch (err) {
-      const reason = String(err?.message ?? err)
-        .split("\n")[0]
-        .slice(0, 300);
-      for (const comp of err?.remaining ?? group.components) {
-        if (!buildFailed.has(comp.id)) buildFailed.set(comp.id, reason);
-      }
-      fs.rmSync(groupOutDir, { recursive: true, force: true });
-      log(`${group.label}: no interactive preview (${reason})`);
     }
+  } finally {
+    if (rnDir) fs.rmSync(rnDir, { recursive: true, force: true });
   }
 
   // Over the size budget, the largest group bundles go first; their
@@ -3221,6 +3464,49 @@ function startStaticPreviewServer(previewDir) {
 }
 
 /**
+ * The line of a bundler error worth showing: esbuild's `file:line:col: ERROR:
+ * text` with the file shortened to its node_modules path, else the first line.
+ */
+function buildErrorLine(message) {
+  const lines = String(message ?? "")
+    .replace(/\\/g, "/")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const error =
+    lines.find((line) => /\bERROR:/.test(line)) ??
+    lines.find((line) => /error/i.test(line) && !/^Build failed/i.test(line)) ??
+    lines[0] ??
+    "";
+  return error.replace(/^.*\/node_modules\//, "node_modules/").slice(0, 200);
+}
+
+/**
+ * The `native_stand_ins` rows from what the preview page recorded: one per
+ * package export, sorted, a replica winning over a placeholder.
+ */
+function nativeStandInRows(recorded) {
+  const rows = new Map();
+  for (const r of Array.isArray(recorded) ? recorded : []) {
+    if (!r || typeof r.package !== "string" || typeof r.export !== "string")
+      continue;
+    const kind = r.kind === "replica" ? "replica" : "placeholder";
+    const key = `${r.package}\0${r.export}`;
+    if (rows.get(key)?.kind === "replica") continue;
+    rows.set(key, { package: r.package, export: r.export, kind });
+  }
+  return [...rows.values()].sort((a, b) =>
+    a.package === b.package
+      ? a.export < b.export
+        ? -1
+        : 1
+      : a.package < b.package
+        ? -1
+        : 1,
+  );
+}
+
+/**
  * Smoke-checks every bundled component inside headless Chromium:
  * - Mounts cleanly with zero uncaught errors -> `interactive: true` + `preview_entry`
  *   (relative to `preview/`, the root the backend serves the bundle from)
@@ -3268,6 +3554,7 @@ export async function smokeCheckPreview({
     comp.interactive = false;
     comp.interactive_reason = String(reason).slice(0, 300);
     delete comp.preview_entry;
+    delete comp.native_stand_ins;
     log(`smoke-check downgraded: ${comp.id} (${comp.interactive_reason})`);
   };
 
@@ -3292,29 +3579,35 @@ export async function smokeCheckPreview({
           null,
           { timeout: timeoutMs },
         );
-        const result = await page.evaluate((captureStatic) => {
-          const status = window.__CP_PREVIEW_STATUS__ || null;
-          if (!status || status.state !== "ready") return { status };
-          if (!captureStatic) return { status };
-          const mount =
-            document.querySelector("[data-cp-preview-mount]") ||
-            document.querySelector("[data-cp-preview-root]");
-          const html = mount ? mount.innerHTML : "";
-          const sheets = [];
-          for (const sheet of [...document.styleSheets]) {
-            if (sheet.disabled) continue;
-            try {
-              sheets.push({
-                href: sheet.href,
-                media: sheet.media.mediaText,
-                rules: [...sheet.cssRules].map((r) => r.cssText),
-              });
-            } catch {
-              // skip unreadable sheet
+        const result = await page.evaluate(
+          ([captureStatic, standInsKey]) => {
+            const status = window.__CP_PREVIEW_STATUS__ || null;
+            if (!status || status.state !== "ready") return { status };
+            const standIns = Array.isArray(window[standInsKey])
+              ? window[standInsKey]
+              : [];
+            if (!captureStatic) return { status, standIns };
+            const mount =
+              document.querySelector("[data-cp-preview-mount]") ||
+              document.querySelector("[data-cp-preview-root]");
+            const html = mount ? mount.innerHTML : "";
+            const sheets = [];
+            for (const sheet of [...document.styleSheets]) {
+              if (sheet.disabled) continue;
+              try {
+                sheets.push({
+                  href: sheet.href,
+                  media: sheet.media.mediaText,
+                  rules: [...sheet.cssRules].map((r) => r.cssText),
+                });
+              } catch {
+                // skip unreadable sheet
+              }
             }
-          }
-          return { status, html, sheets };
-        }, !comp.static_html);
+            return { status, html, sheets, standIns };
+          },
+          [!comp.static_html, STAND_INS_GLOBAL],
+        );
 
         if (result?.status?.state === "ready" && pageErrors.length === 0) {
           return { ok: true, result };
@@ -3404,6 +3697,9 @@ export async function smokeCheckPreview({
         comp.interactive = true;
         comp.preview_entry = `${entry}?id=${comp.id}`;
         delete comp.interactive_reason;
+        const standIns = nativeStandInRows(result.standIns);
+        if (standIns.length) comp.native_stand_ins = standIns;
+        else delete comp.native_stand_ins;
         if (!comp.static_html && result.html?.trim()) {
           const slug = comp._slug || comp.id.replace(/^component:/, "");
           const htmlFile = componentHtmlFile(slug, width);
@@ -3815,6 +4111,7 @@ export async function captureComponents(config, options = {}) {
         options.maxPreviewBytes ??
         settings.maxPreviewBytes ??
         DEFAULT_MAX_PREVIEW_BYTES,
+      reactNative: options.reactNative ?? null,
     });
     const byId = new Map(unified.map((c) => [c.id, c]));
     for (const [id, reason] of buildResult.buildFailed) {

@@ -150,6 +150,9 @@ export function loadKit(dir) {
         ...(bytes !== undefined ? { bytes } : {}),
         interactive: Boolean(comp.interactive),
         ...(comp.preview_entry ? { preview_entry: comp.preview_entry } : {}),
+        ...(Array.isArray(comp.native_stand_ins) && comp.native_stand_ins.length
+          ? { native_stand_ins: comp.native_stand_ins }
+          : {}),
       });
     }
   }
@@ -3108,6 +3111,11 @@ function showText(kit, id, full) {
     ...(row.kind === "component"
       ? [
           `interactive: ${row.interactive ? "true" : "false"}${row.preview_entry ? ` (${row.preview_entry})` : ""}`,
+        ]
+      : []),
+    ...(row.native_stand_ins?.length
+      ? [
+          `stood in: ${row.native_stand_ins.map((s) => `${s.export} (${s.package}, ${s.kind})`).join(", ")}`,
         ]
       : []),
     ...(row.theme_switch === "capture"

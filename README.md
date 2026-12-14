@@ -537,6 +537,120 @@ proposes:
   pixel-exact iOS or Android chrome (status bar, navigation bar, native
   controls) and no simulator or device screenshots. A screen that uses a
   native-only module renders whatever its web fallback draws.
+- **No web build.** A React Native app that cannot export for the web (no
+  `react-native-web`, and for Expo no `expo-router` either) is captured
+  component by component instead: see
+  [React Native without a web build](#react-native-without-a-web-build).
+
+### `components`
+
+`design-kit capture components [--interactive]` finds the React components
+under `include` (default `src/components`, `components`, `apps/*/src/components`
+and `packages/ui/src`) and the CSF 3 stories beside them (`*.stories.tsx`, no
+Storybook needed), and writes one `component:<name>` row per component to
+`components.json`. With `interactive: true` it also builds a small preview app
+(`preview/`) with the project's Vite, or esbuild, renders every component in
+Chromium at the first of `widths` (default 1280×800) and keeps the rendered HTML
+and CSS of each one that mounts cleanly. A component that throws, or needs a
+provider it does not get, stays static-only with `interactive_reason`.
+
+```json
+"components": {
+  "include": ["src/components/**/*.{tsx,jsx}"],
+  "interactive": true,
+  "widths": [{ "width": 390, "height": 844 }]
+}
+```
+
+#### React Native without a web build
+
+A project that depends on `react-native` (a plain React Native CLI app, or
+an Expo app with neither `react-native-web` nor `expo-router`) has no web
+app to capture pages from. `init` recognises it (Framework: React Native
+(no web)) and writes a `components` section at 390×844 and no `pages` block.
+Its components are captured through react-native-web, with no setup.
+
+In a repository with several Apps (one preview per App), this is decided per
+App: an App under `apps/<slug>` whose own `package.json` lists `react-native`
+(or, when it lists no dependencies, the repository root's) is built this way,
+and a web App beside it builds exactly as it would without one.
+
+- `react-native` resolves to react-native-web, and `.web.tsx`, `.web.ts`,
+  `.web.jsx` and `.web.js` files win over the plain ones. `__DEV__` is
+  `false`, `process.env.NODE_ENV` is `"production"` and `global` is
+  `globalThis`.
+- When the project has no react-native-web (or no react-dom at its react
+  version), `capture components` installs react-native-web 0.21.3 (and
+  `react-dom@<react version>`) with npm into the kit's cache folder:
+  `DESIGN_KIT_CACHE_DIR`, else `~/Library/Caches/codepress-design-kit`
+  (macOS), `%LOCALAPPDATA%\codepress-design-kit` (Windows) or
+  `$XDG_CACHE_HOME/codepress-design-kit` (Linux, `~/.cache` by default).
+- The project's own Vite or esbuild builds the preview. A React Native app
+  usually has neither (Metro is its bundler), so the kit installs esbuild
+  0.27.4, the version of its own esbuild, into the same cache folder; npm
+  fetches the esbuild binary for the machine it runs on.
+- If an install fails (offline, registry down), every row is static-only
+  with `interactive_reason: "React Native preview unavailable: …"` naming what
+  to add to the project's devDependencies, and the rest of the kit is still
+  written.
+- Packages under `node_modules` that ship JSX or Flow (`react-native-*`,
+  `@react-native/*`, `@react-native-community/*`, and any other whose file
+  fails to parse) are transpiled: JSX by the bundler, Flow by a narrow strip
+  of its type-only syntax first. A package with a web build (such as
+  react-native-svg) is bundled from its browser or ESM build, not its
+  CommonJS one, and a Node built-in it imports (`buffer`) is stood in when no
+  browser copy of it is installed.
+- A dependency that still does not build (Flow type casts, `*` types) leaves
+  out the components that import it: each stays static-only with
+  `interactive_reason: "bundle error in <package>: …"`, and the others are
+  captured. When the failure cannot be traced to a component, every
+  component of that App is static-only with the reason.
+- **Stand-ins.** A package with native code (an `ios/` or `android/` folder,
+  `expo-module.config.json`, or `codegenConfig` in its `package.json`) and no
+  web entry (no `browser` field or condition, no `*.web.*` file, no
+  react-native-web dependency) is never bundled. Each of its exports resolves
+  to a stand-in, chosen by the export's name: a component (`MapView`) renders
+  a placeholder the size its `style` asks for (else a 64px-high strip), with
+  a dashed border, its name, the package and a short summary of its props; a
+  function (`getToken`) does nothing and returns an inert value (any property
+  or call gives itself back, it prints as `""`, and as a promise it never
+  settles); a constant (`PROVIDER_GOOGLE`) is that inert value. Deep imports
+  of `react-native/…` internals, and names react-native-web lacks, are stood
+  in the same way.
+
+**Replicas.** Before the placeholder, the build looks for a replica of the
+export, first in the project, then in this package:
+
+1. `.design-kit/replicas/<package>/<Export>.web.tsx` in the project root;
+2. `src/replicas/<package>/<Export>.web.tsx` in `@codepress/design-kit`.
+
+`.web.ts`, `.web.jsx` and `.web.js` work too. A scoped package keeps its scope
+folder (`@scope/name/<Export>.web.tsx`) and a default export is
+`default.web.tsx`. The replica file's default export (or its export named
+`<Export>`) is used in place of the real one, with the same props.
+
+**`native_stand_ins`.** Each component row lists what it rendered or called
+from native packages, so a caption can say which parts are not the real
+thing (rows with none have no key):
+
+```json
+"native_stand_ins": [
+  { "package": "react-native-maps", "export": "MapView", "kind": "replica" },
+  { "package": "react-native-maps", "export": "getCurrentPosition", "kind": "placeholder" }
+]
+```
+
+`kind` is `"replica"` when a replica file rendered, else `"placeholder"`.
+`kit.mjs show component:<name>` prints them as `stood in:`.
+
+**A story per screen.** Components are captured one by one, so a whole screen
+is captured by giving it a story: `src/screens/ProfileScreen.stories.tsx`
+whose default export names the screen component (`{ component: ProfileScreen }`)
+and whose named exports are its states (`export const Loaded = { args: … }`).
+A screen that reads navigation or data hooks needs a story that renders it
+inside the providers it expects (a `render` or `decorators`).
+
+Not covered: full-screen capture with navigation, and simulator screenshots.
 
 ## Commands
 

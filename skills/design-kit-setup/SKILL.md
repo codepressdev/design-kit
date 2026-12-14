@@ -68,6 +68,9 @@ When nobody answers, do (b), plus (a) for components that are clearly reusable
 (buttons, inputs, cards, dialogs, tables that several screens share). Say in the
 pull request which you did and why.
 
+**React Native or Expo:** read [React Native and Expo](#react-native-and-expo)
+in step 3 first. Without a web build the app has components and no pages.
+
 **Supported first:** Storybook 7, 8 and 9 static builds of any renderer, page
 capture of any URL, and new stories for React only. For another stack (Vue,
 Svelte, Angular, an older Storybook), capture pages and say honestly in the
@@ -96,8 +99,8 @@ The workflow skips page capture while any `TODO` is left.
 
 ### React Native and Expo
 
-`init` recognises an Expo app (`expo` with `expo-router` or
-`react-native-web`) and proposes its static web export:
+**With a web export.** `init` recognises an Expo app (`expo` with
+`expo-router` or `react-native-web`) and proposes its static web export:
 `startCommand` runs `expo export --platform web` and `design-kit serve dist`,
 `waitUrl` is `http://127.0.0.1:8090/`, and `widths` is 390×844 only.
 
@@ -113,10 +116,35 @@ The workflow skips page capture while any `TODO` is left.
   screen's root: what renders later is missing from the frame.
 - With `web.output: "server"` in `app.json`, replace `design-kit serve dist`
   with `npx expo serve`; `"static"` and `"single"` work as proposed.
-- Say in the pull request what the frames are not: the web rendering at
-  phone width, with no pixel-exact iOS or Android chrome (status bar,
-  navigation bar, native controls) and no simulator or device screenshots. A
-  screen built on a native-only module shows its web fallback.
+
+**Without a web build** (`init` prints Framework: React Native (no web): a
+React Native CLI app, or an Expo app with neither `expo-router` nor
+`react-native-web`). There are no pages to capture, so skip the rest of this
+step and step 4. `init` wrote a `components` section at 390×844 and no
+`pages` block, and the capture renders the components through
+react-native-web with no setup (installing it, and esbuild when the project
+has neither Vite nor esbuild, into the kit's cache folder; the machine needs
+npm and the registry once). In a repository with several Apps this is decided
+per App: one under `apps/<slug>` whose `package.json` lists `react-native` is
+captured this way, and a web App beside it is captured as before.
+
+- Write a CSF story per screen and per shared component that matters
+  (`ProfileScreen.stories.tsx`: `export default { component: ProfileScreen }`
+  and one export per state, with the providers the screen needs in `render`
+  or `decorators`). No Storybook install is needed; the capture reads the
+  files.
+- After the local build (step 5), read `native_stand_ins` in
+  `components.json`: each row names the native-only parts that rendered as a
+  labelled placeholder. A visible placeholder that matters can be replaced by
+  a close replica at `.design-kit/replicas/<package>/<Export>.web.tsx` (its
+  default export renders in place of the real one, with the same props). List
+  the placeholders left in the pull request.
+
+**Either way**, say in the pull request what the frames are not: the web
+rendering at phone width, with no pixel-exact iOS or Android chrome (status
+bar, navigation bar, native controls) and no simulator or device screenshots.
+A screen built on a native-only module shows its web fallback, or a
+placeholder or replica when the package has no web version.
 
 ## 4. Signing in
 
