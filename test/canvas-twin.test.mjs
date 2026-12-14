@@ -14,6 +14,7 @@ import { loadCanvas } from "./helpers/canvas.mjs";
 const {
   compileTwin,
   compileTwinCss,
+  inertStyleText,
   isScriptRenderedHtml,
   isRiskyUrl,
   planPagePaper,
@@ -434,6 +435,180 @@ test("@font-face rules are kept for the document, not the shadow root; @property
   assert.deepEqual(fonts, ["@font-face{font-family:X;src:url(x.woff2)}"]);
   assert.doesNotMatch(css, /@font-face/);
   assert.match(css, /\*,::before,::after,::backdrop\{--tw:0\}/);
+});
+
+/** A Tailwind v4 sheet's head: `@property` syntaxes, a data: SVG and a
+ *  comment, each holding text that looks like a tag (#30680). */
+const TAILWIND_CSS = `@layer properties{@supports ((-webkit-hyphens:none) and (not (margin-trim:inline))){*,:before,:after{--tw-border-spacing-x:0}}}
+@property --tw-border-spacing-x { syntax: "<length>"; inherits: false; initial-value: 0; }
+@property --tw-ring-color { syntax: "<color>"; inherits: false; initial-value: transparent; }
+@property --tw-scale-x { syntax: "<number>"; inherits: false; initial-value: 1; }
+/* <div> */
+.check { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>"); }
+.label { color: rgb(1, 2, 3); }`;
+
+test("an HTML style holding Tailwind v4 @property syntaxes, a data: SVG or a tag in a comment keeps all its CSS, @property values hoisted (#30680)", () => {
+  const twin = compileTwin(
+    `<!doctype html><html><head><style>${TAILWIND_CSS}</style></head><body><svg viewBox="0 0 1 1"><path d="M0 0"/></svg><p class="label">x</p></body></html>`,
+    DESKTOP,
+  );
+  assert.match(twin.css, /^@layer cp-page-base\{/);
+  const base = /^@layer cp-page-base\{[\s\S]*?\n\}/.exec(twin.css)?.[0] ?? "";
+  assert.match(base, /--tw-border-spacing-x:0/);
+  assert.match(base, /--tw-ring-color:transparent/);
+  assert.match(base, /--tw-scale-x:1/);
+  assert.match(twin.css, /\.label \{ color: rgb\(1, 2, 3\); \}/);
+  assert.ok(
+    twin.css.includes(
+      `url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>")`,
+    ),
+  );
+  // A style after an inline SVG (closed) is HTML, and stays too.
+  const late = compileTwin(
+    `<body><svg><title>t</title><path/></svg><style>.late{content:"<b>"}</style></body>`,
+    DESKTOP,
+  );
+  assert.match(late.css, /\.late\{content:"<b>"\}/);
+});
+
+test("a kit figure's HTML style keeps its Tailwind v4 CSS in the twin's markup (#30680)", () => {
+  const out = sanitizeTwinMarkup(
+    `<div data-kit-figure-page><template shadowrootmode="open"><style>${TAILWIND_CSS}</style><p class="label">x</p></template></div>`,
+    DESKTOP,
+  );
+  // The same CSS, its tag-like text inert as markup (test/browser/style-text).
+  assert.ok(
+    out.includes(`<style>${inertStyleText(TAILWIND_CSS)}</style>`),
+    out,
+  );
+  assert.match(out, /syntax: "\\3c length>"/);
+  assert.match(out, /url\("data:image\/svg\+xml,\\3c svg /);
+  assert.match(out, /\/\* < div> \*\//);
+});
+
+test("inertStyleText leaves no tag-like text, even with any text written after it (#30680)", () => {
+  // A seeded generator: the same strings on every run.
+  let seed = 30680;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  const alphabet = [
+    "<",
+    "/",
+    "!",
+    "?",
+    "\\",
+    '"',
+    "'",
+    "(",
+    ")",
+    "*",
+    "-",
+    "a",
+    "u",
+    "r",
+    "l",
+    "U",
+    "R",
+    "L",
+    "\n",
+    "\r",
+    " ",
+    "{",
+    "}",
+    ":",
+    "\u0130",
+    "\ud800",
+    "<!--",
+    "-->",
+    "/*",
+    "*/",
+    "url(",
+    "<<",
+    "style",
+    "img",
+  ];
+  for (let n = 0; n < 20000; n += 1) {
+    let css = "";
+    const length = Math.floor(next() * 24);
+    for (let k = 0; k < length; k += 1)
+      css += alphabet[Math.floor(next() * alphabet.length)];
+    const inert = inertStyleText(css);
+    assert.doesNotMatch(inert, /<[a-z!/?]/i, JSON.stringify(css));
+    assert.doesNotMatch(`${inert}img`, /<[a-z!/?]/i, JSON.stringify(css));
+    assert.equal(
+      (`${inert}</style>`.match(/<\/style/gi) ?? []).length,
+      1,
+      JSON.stringify(css),
+    );
+    assert.equal(inertStyleText(inert), inert, JSON.stringify(css));
+  }
+  assert.equal(inertStyleText("a<"), "a< ");
+  assert.equal(inertStyleText('"a<'), '"a\\3c ');
+});
+
+/** Markup the scanner reads otherwise than the browser (#30680): an end tag
+ *  of the wrong name, a bogus comment, `--!>`, CDATA, `<select>`. */
+const MISREAD_STYLES = [
+  `<svg></math><style><img src=x onerror=1></style>`,
+  `<math></svg><style><img src=x onerror=1></style>`,
+  `<svg></ </svg><style><img src=x onerror=1></style>`,
+  `<!-- --!> <svg> --> <style><img src=x onerror=1></style>`,
+  `<svg><![CDATA[ > </svg> ]]><style><img src=x onerror=1></style>`,
+  `<select><style><input autofocus onfocus=x></style></select>`,
+];
+
+test("negative: a figure's style kept where the scanner may misread its place holds no tag-like text (#30680)", () => {
+  // `</math>` no longer closes an `<svg>`: that style goes.
+  assert.doesNotMatch(
+    sanitizeTwinMarkup(
+      `<div data-kit-figure-page><template shadowrootmode="open">${MISREAD_STYLES[0]}</template></div>`,
+      DESKTOP,
+    ),
+    /<style/,
+  );
+  for (const markup of MISREAD_STYLES) {
+    const out = sanitizeTwinMarkup(
+      `<div data-kit-figure-page><template shadowrootmode="open">${markup}</template></div>`,
+      DESKTOP,
+    );
+    for (const [, text] of out.matchAll(/<style>([\s\S]*?)<\/style>/g))
+      assert.doesNotMatch(text, /<[a-z!/?]/i, markup);
+  }
+});
+
+/** Foreign-content styles a browser parses as markup: each must be dropped. */
+const FOREIGN_STYLES = [
+  `<svg><style><img src=x onerror="window.__xss=1"></style></svg>`,
+  `<svg><style><!--</style><img src=x onerror="window.__xss=1">--></style></svg>`,
+  `<math><style><script>window.__xss=1</script></style></math>`,
+  // Unclosed: everything after it is foreign.
+  `<svg><path/><style><img src=x onerror=1></style>`,
+  // A </svg> the browser ignores (an HTML element is open in foreignObject).
+  `<svg><foreignObject><div></svg></div></foreignObject><style><img src=x onerror=1></style>`,
+];
+
+test("negative: a style inside SVG or MathML holding markup is dropped from the twin's CSS and from a figure; nothing runs (#30680)", () => {
+  for (const markup of FOREIGN_STYLES) {
+    const twin = compileTwin(
+      `<!doctype html><html><body>${markup}</body></html>`,
+      DESKTOP,
+    );
+    assert.doesNotMatch(twin.css, /onerror|<img|<script|__xss/i, markup);
+    assert.doesNotMatch(twin.markup, /onerror|<script|__xss|<style/i, markup);
+    const figure = sanitizeTwinMarkup(
+      `<div data-kit-figure-page><template shadowrootmode="open"><style>.a{color:red}</style>${markup}</template></div>`,
+      DESKTOP,
+    );
+    assert.doesNotMatch(figure, /onerror|<script|__xss/i, markup);
+    // The figure's own HTML style, before the foreign content, stays.
+    assert.match(figure, /<style>\.a\{color:red\}<\/style>/, markup);
+    assert.equal((figure.match(/<style>/g) ?? []).length, 1, markup);
+  }
+  // A figure whose host sits in unclosed SVG is foreign inside too.
+  const inSvg = sanitizeTwinMarkup(
+    `<svg><article><template shadowrootmode="open"><style><img src=x onerror=1></style></template></article>`,
+    DESKTOP,
+  );
+  assert.doesNotMatch(inSvg, /onerror|<style/i);
 });
 
 // ── The live pool's arithmetic ──────────────────────────────────────────────

@@ -101,8 +101,73 @@ const DROPPED_TAG = new Set([
 ]);
 
 /** Elements the tag scanner reads as raw text; foreign content (SVG, MathML)
- *  can parse their text as markup, so one whose text looks like a tag goes. */
+ *  can parse their text as markup, so one whose text looks like a tag goes.
+ *  An HTML `<style>` (outside foreign content) is raw text to the browser
+ *  too, and Tailwind's `syntax: "<length>"` is CSS there, so it stays. */
 const RAW_TEXT = new Set(["textarea", "title", "style", "xmp"]);
+
+/** Text that a browser parsing foreign content would read as a tag. */
+const TAG_LIKE = /<[a-z!/?]/i;
+
+/** Elements inside SVG or MathML whose content the browser parses as HTML. */
+const INTEGRATION_POINTS = new Set([
+  "foreignobject",
+  "desc",
+  "title",
+  "mi",
+  "mo",
+  "mn",
+  "ms",
+  "mtext",
+  "annotation-xml",
+]);
+
+/**
+ * Whether the tags read so far may leave the browser inside `<svg>` or
+ * `<math>` (#30680), where a `<style>`'s text is parsed as markup. An end
+ * tag closes only an open element of its own name.
+ * Failing closed: once an element opens inside an HTML integration point
+ * (`<foreignObject><div>`), a later `</svg>` may be ignored by the browser,
+ * so from there on everything counts as foreign. The scanner can still read
+ * markup otherwise than the browser does, so a kept style's text is made
+ * inert as well (`inertStyleText`); this decides which CSS is kept.
+ */
+class ForeignDepth {
+  /** The open `<svg>` and `<math>`, innermost last. */
+  private readonly open: string[] = [];
+  private readonly integration: string[] = [];
+  private stuck: boolean;
+  constructor(foreign = false) {
+    this.stuck = foreign;
+  }
+  get foreign(): boolean {
+    return this.stuck || this.open.length > 0;
+  }
+  read(tag: HtmlTag): void {
+    const { name, closing } = tag;
+    if (closing) {
+      // Only the integration point open last closes; the browser ignores
+      // any other end tag there, so a stray one changes nothing here.
+      if (this.integration.at(-1) === name) this.integration.pop();
+      else if (name === "svg" || name === "math") {
+        // `</math>` closes the innermost open `<math>` (and what it holds);
+        // with none open the browser ignores it, so it changes nothing here.
+        const at = this.open.lastIndexOf(name);
+        if (at >= 0) this.open.length = at;
+      }
+      return;
+    }
+    if (this.integration.length > 0) this.stuck = true;
+    if (
+      this.open.length > 0 &&
+      INTEGRATION_POINTS.has(name) &&
+      !tag.selfClosing
+    )
+      this.integration.push(name);
+    if ((name === "svg" || name === "math") && !tag.selfClosing)
+      this.open.push(name);
+  }
+}
 
 /** Attributes holding a URL. */
 const URL_ATTRS = new Set([
@@ -642,6 +707,83 @@ function quietCss(css: string): string {
     .replace(/-moz-binding\s*:[^;}]*/gi, "");
 }
 
+/**
+ * A kept `<style>`'s text made inert as markup (#30680): every `<` a browser
+ * could read as the start of a tag (`<` then a letter, `!`, `/` or `?`) is
+ * rewritten to something the CSS reads the same, as is one that ends the text
+ * (the caller writes more after it). In a string or an unquoted
+ * `url()` it becomes the escape `\3c ` (Tailwind's `syntax: "<length>"`, a
+ * data: SVG); an escaped `\<` becomes the same escape; in a comment or
+ * between tokens a space follows it (`< div`), and a `<!--` between tokens,
+ * which CSS ignores, becomes a space. Nothing is dropped, so no two pieces
+ * join into a tag. So no reading of where the
+ * style sits (SVG or MathML parse its text as markup, and the scanners can
+ * misjudge that) lets its text make an element.
+ */
+export function inertStyleText(css: string): string {
+  const tagStart = (at: number) =>
+    at + 1 >= css.length || /[a-z!/?]/i.test(css[at + 1]!);
+  let out = "";
+  let i = 0;
+  // Copies an escape at `i` (a backslash and what it escapes); `\<` as `\3c `.
+  const escape = () => {
+    if (css[i + 1] === "<") out += "\\3c ";
+    else out += css.slice(i, i + 2);
+    i += 2;
+  };
+  while (i < css.length) {
+    const ch = css[i];
+    if (ch === "/" && css[i + 1] === "*") {
+      const close = css.indexOf("*/", i + 2);
+      const end = close < 0 ? css.length : close + 2;
+      out += css.slice(i, end).replace(/<(?=[a-z!/?]|$)/gi, "< ");
+      i = end;
+    } else if (ch === '"' || ch === "'") {
+      out += ch;
+      i += 1;
+      while (i < css.length) {
+        const c = css[i];
+        if (c === "\\") escape();
+        else if (c === ch) {
+          out += c;
+          i += 1;
+          break;
+        } else if (c === "\n" || c === "\r" || c === "\f") break;
+        else {
+          out += c === "<" && tagStart(i) ? "\\3c " : c;
+          i += 1;
+        }
+      }
+    } else if (ch === "\\") escape();
+    else if (
+      (ch === "u" || ch === "U") &&
+      css.slice(i, i + 4).toLowerCase() === "url(" &&
+      !/[a-z0-9_-]/i.test(css[i - 1] ?? "") &&
+      !/^\s*["']/.test(css.slice(i + 4, i + 4 + 64))
+    ) {
+      // An unquoted url(): escapes hold there, a space would end it.
+      out += css.slice(i, i + 4);
+      i += 4;
+      while (i < css.length && css[i] !== ")") {
+        if (css[i] === "\\") escape();
+        else {
+          out += css[i] === "<" && tagStart(i) ? "\\3c " : css[i];
+          i += 1;
+        }
+      }
+    } else if (css.startsWith("<!--", i)) {
+      // CDO: CSS ignores it. A space, not nothing: dropping it would join
+      // what is on either side (`<<!--img` into `<img`).
+      out += " ";
+      i += 4;
+    } else {
+      out += ch === "<" && tagStart(i) ? "< " : ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
 /** One length-preserving inline `style` attribute's value for the twin. */
 export function twinInlineStyle(style: string, box: TwinBox): string {
   return twinFixedToAbsolute(
@@ -1031,10 +1173,16 @@ export function sanitizeTwinMarkup(html: string, box: TwinBox): string {
 }
 
 /** `sanitizeTwinMarkup`; `box` null for a kit figure's content. */
-function sanitizeMarkup(html: string, box: TwinBox | null): string {
+function sanitizeMarkup(
+  html: string,
+  box: TwinBox | null,
+  foreign = false,
+): string {
   let out = "";
   let at = 0;
   let skipUntil: { name: string; depth: number } | null = null;
+  // Read from the tags written out, as the browser will parse them.
+  const depth = new ForeignDepth(foreign);
   const tags = [...scanHtmlTags(html)];
   for (let n = 0; n < tags.length; n += 1) {
     const tag = tags[n]!;
@@ -1051,23 +1199,28 @@ function sanitizeMarkup(html: string, box: TwinBox | null): string {
     out += html.slice(at, tag.start);
     at = tag.end;
     if (tag.closing) {
-      if (!DROPPED_TAG.has(tag.name) && !DROPPED_WITH_CONTENT.has(tag.name))
+      if (!DROPPED_TAG.has(tag.name) && !DROPPED_WITH_CONTENT.has(tag.name)) {
         out += `</${tag.name}>`;
+        depth.read(tag);
+      }
       continue;
     }
     const next = tags[n + 1];
     if (tag.name === "template" && isFigureTemplateTag(html, tags, n)) {
       const content = html.slice(tag.end, next!.start);
-      out += `<template shadowrootmode="open">${sanitizeMarkup(content, null)}</template>`;
+      out += `<template shadowrootmode="open">${sanitizeMarkup(content, null, depth.foreign)}</template>`;
       at = next!.end;
       n += 1;
       continue;
     }
+    // An HTML `<style>` is CSS, whatever it holds (#30680); inside `<svg>` or
+    // `<math>` the browser would parse a tag-like text as markup.
     const rawText =
       RAW_TEXT.has(tag.name) &&
+      (tag.name !== "style" || depth.foreign) &&
       next?.closing === true &&
       next.name === tag.name &&
-      /<[a-z!/?]/i.test(html.slice(tag.end, next.start));
+      TAG_LIKE.test(html.slice(tag.end, next.start));
     if (
       box === null &&
       tag.name === "style" &&
@@ -1075,7 +1228,8 @@ function sanitizeMarkup(html: string, box: TwinBox | null): string {
       next?.closing === true &&
       next.name === "style"
     ) {
-      out += `<style>${quietCss(html.slice(tag.end, next.start))}</style>`;
+      const quiet = inertStyleText(quietCss(html.slice(tag.end, next.start)));
+      if (!/<\/style/i.test(quiet)) out += `<style>${quiet}</style>`;
       at = next.end;
       n += 1;
       continue;
@@ -1091,6 +1245,7 @@ function sanitizeMarkup(html: string, box: TwinBox | null): string {
     }
     if (DROPPED_TAG.has(tag.name)) continue;
     out += writeTag(tag.name, keptAttributes(tag, box), tag.selfClosing);
+    depth.read(tag);
   }
   if (!skipUntil) out += html.slice(at);
   // Text after an unclosed tag the scanner stopped inside is no markup.
@@ -1250,14 +1405,19 @@ export function compileTwin(html: string, box: TwinBox): CompiledTwin {
   const headClose = tags.findLast((tag) => tag.closing && tag.name === "head");
   const htmlClose = tags.findLast((tag) => tag.closing && tag.name === "html");
   const styles: string[] = [];
+  const depth = new ForeignDepth();
   tags.forEach((tag, n) => {
+    const foreign = depth.foreign;
+    depth.read(tag);
     const next = tags[n + 1];
     if (tag.closing || tag.name !== "style") return;
     if (next?.closing !== true || next.name !== "style") return;
     const media = tag.attributes.find((a) => a.name === "media")?.value;
     const text = html.slice(tag.end, next.start);
-    // An SVG style holding markup is dropped from the body; its text is no CSS.
-    if (/<[a-z!/?]/i.test(text)) return;
+    // An SVG or MathML style holding markup is dropped from the body; its
+    // text is no CSS. An HTML style's is (`syntax: "<length>"`, #30680), and
+    // it becomes a sheet, never parsed as HTML.
+    if (foreign && TAG_LIKE.test(text)) return;
     styles.push(media ? `@media ${decodeEntities(media)}{${text}}` : text);
   });
   const start = bodyTag?.end ?? headClose?.end ?? htmlTag?.end ?? 0;
@@ -1444,7 +1604,13 @@ export function sanitizeTwinTree(root: ParentNode, figure = false): void {
       sanitizeTwinTree((element as HTMLTemplateElement).content, true);
       continue;
     }
-    if (figure && name === "style" && element.children.length === 0) {
+    if (
+      figure &&
+      name === "style" &&
+      element.children.length === 0 &&
+      element.closest("svg, math") === null &&
+      !/<\/style/i.test(element.textContent ?? "")
+    ) {
       for (const attribute of Array.from(element.attributes))
         if (attribute.name.toLowerCase() !== "media")
           element.removeAttribute(attribute.name);

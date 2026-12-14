@@ -249,19 +249,62 @@ const VOID = new Set(
 );
 const RAW = new Set(["script", "style", "textarea", "title"]);
 
-function parseAttributes(source) {
+const HTML_SPACE = /[\t\n\f\r ]/;
+/** A tag's name, matched where it starts (sticky). */
+const TAG_NAME = /[a-zA-Z][^\t\n\f\r />]*/y;
+
+/**
+ * A tag after its name, read by the HTML tokenizer's states (#30680): white
+ * space is only tab, newline, form feed, carriage return and space; a quote
+ * opens a value only right after `=`, and is a plain character anywhere else
+ * (`a=b"`); `/` makes the tag self-closing only right before `>`. Returns
+ * where the tag ends, its attributes (raw values, the first of two same-named
+ * ones, as the browser keeps) and whether it self-closed.
+ */
+function readTagRest(html, from) {
   const attrs = {};
-  const pattern = /([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
-  let match;
-  while ((match = pattern.exec(source))) {
-    const name = match[1].toLowerCase();
-    // The browser keeps the first of two same-named attributes, so the
-    // sanitizer must check that one: `<img src="https://…" src="a.png">`
-    // loads the remote one.
-    if (!Object.hasOwn(attrs, name))
-      attrs[name] = match[2] ?? match[3] ?? match[4] ?? "";
+  // `incomplete`: the text ended inside the tag, which the browser drops.
+  const done = (end, selfClosing = false, incomplete = false) => ({
+    end,
+    attrs,
+    selfClosing,
+    incomplete,
+  });
+  let j = from;
+  for (;;) {
+    while (j < html.length && HTML_SPACE.test(html[j])) j += 1;
+    if (j >= html.length) return done(html.length, false, true);
+    if (html[j] === ">") return done(j + 1);
+    if (html[j] === "/") {
+      j += 1;
+      if (html[j] === ">") return done(j + 1, true);
+      if (j >= html.length) return done(html.length, false, true);
+      continue;
+    }
+    // An attribute name; its first character may be "=".
+    const nameStart = j;
+    j += 1;
+    while (j < html.length && !/[\t\n\f\r />=]/.test(html[j])) j += 1;
+    const name = html.slice(nameStart, j).toLowerCase();
+    while (j < html.length && HTML_SPACE.test(html[j])) j += 1;
+    let value = "";
+    if (html[j] === "=") {
+      j += 1;
+      while (j < html.length && HTML_SPACE.test(html[j])) j += 1;
+      const quote = html[j];
+      if (quote === '"' || quote === "'") {
+        const close = html.indexOf(quote, j + 1);
+        if (close < 0) return done(html.length, false, true);
+        value = html.slice(j + 1, close);
+        j = close + 1;
+      } else {
+        const valueStart = j;
+        while (j < html.length && !/[\t\n\f\r >]/.test(html[j])) j += 1;
+        value = html.slice(valueStart, j);
+      }
+    }
+    if (!Object.hasOwn(attrs, name)) attrs[name] = value;
   }
-  return attrs;
 }
 
 /**
@@ -289,7 +332,9 @@ export function tokenize(html) {
 
 /** `tokenize`, one token at a time, so a reader can stop early. */
 function* scan(html) {
-  let lower = null;
+  // Raw text's end, found in `html` itself: a lowercased copy can be longer
+  // (`İ` lowercases to two code units), so its indices are not `html`'s.
+  const closers = new Map();
   let i = 0;
   while (i < html.length) {
     const lt = html.indexOf("<", i);
@@ -304,45 +349,47 @@ function* scan(html) {
       continue;
     }
     const closing = html[lt + 1] === "/";
-    const nameMatch = /^[a-zA-Z][^\s/>]*/.exec(
-      html.slice(lt + (closing ? 2 : 1), lt + 200),
-    );
+    // The whole name, however long: one cut short would leave its tail to
+    // be read as attributes the browser never sees.
+    TAG_NAME.lastIndex = lt + (closing ? 2 : 1);
+    const nameMatch = TAG_NAME.exec(html);
     if (!nameMatch) {
       yield { type: "text", start: lt, end: lt + 1 };
       i = lt + 1;
       continue;
     }
-    // Find the tag's end, respecting quoted attribute values.
-    let j = lt + (closing ? 2 : 1) + nameMatch[0].length;
-    let quote = null;
-    for (; j < html.length; j += 1) {
-      const ch = html[j];
-      if (quote) {
-        if (ch === quote) quote = null;
-      } else if (ch === '"' || ch === "'") quote = ch;
-      else if (ch === ">") break;
-    }
-    const end = Math.min(j + 1, html.length);
+    // The rest of the tag read as the browser reads it (#30680): its end,
+    // its attributes and a self-closing `/>` all come from one reading, so
+    // what the sanitizer checks is what the browser builds.
+    const tag = readTagRest(html, lt + (closing ? 2 : 1) + nameMatch[0].length);
+    const { end, incomplete } = tag;
     const name = nameMatch[0].toLowerCase();
     if (closing) {
-      yield { type: "close", name, start: lt, end };
+      yield { type: "close", name, start: lt, end, incomplete };
       i = end;
       continue;
     }
-    const inner = html.slice(lt + 1 + nameMatch[0].length, end - 1);
-    const selfClosing = /\/\s*$/.test(inner);
+    const selfClosing = tag.selfClosing;
     yield {
       type: "open",
       name,
-      attrs: parseAttributes(inner.replace(/\/\s*$/, "")),
+      attrs: tag.attrs,
       start: lt,
       end,
       selfClosing: selfClosing || VOID.has(name),
+      incomplete,
     };
     i = end;
     if (RAW.has(name) && !selfClosing) {
-      lower ??= html.toLowerCase();
-      const closeAt = lower.indexOf(`</${name}`, end);
+      let closer = closers.get(name);
+      if (!closer) {
+        // As the browser ends raw text: `</style` then white space, `/` or
+        // `>` (`</stylefoo>` is text).
+        closer = new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, "gi");
+        closers.set(name, closer);
+      }
+      closer.lastIndex = end;
+      const closeAt = closer.exec(html)?.index ?? -1;
       const stop = closeAt < 0 ? html.length : closeAt;
       if (stop > end) yield { type: "text", start: end, end: stop };
       i = stop;
@@ -431,6 +478,62 @@ const DROPPED = new Set(["script", "link", "base", "meta", "set", "animate"]);
 const DROPPED_WITH_CONTENT = new Set(["script", "set", "animate"]);
 /** Elements this scanner reads as raw text that foreign content parses as markup. */
 const RAW_TEXT = new Set(["style", "title", "textarea"]);
+/** Elements inside SVG or MathML whose content the browser parses as HTML. */
+const INTEGRATION_POINTS = new Set([
+  "foreignobject",
+  "desc",
+  "title",
+  "mi",
+  "mo",
+  "mn",
+  "ms",
+  "mtext",
+  "annotation-xml",
+]);
+
+/**
+ * Whether the tokens written so far may leave the browser inside `<svg>` or
+ * `<math>` (#30680), where a `<style>`'s text is parsed as markup. An end
+ * tag closes only an open element of its own name.
+ * Failing closed: once an element opens inside an HTML integration point
+ * (`<foreignObject><div>`), a later `</svg>` may be ignored by the browser,
+ * so from there on everything counts as foreign. The tokenizer reads tags as
+ * the browser does but not comments, CDATA or every insertion mode, so a
+ * kept style's text is made inert as well (`inertStyleText`); this decides
+ * which CSS is kept.
+ */
+function foreignDepth() {
+  // The open <svg> and <math>, innermost last.
+  const open = [];
+  let stuck = false;
+  const integration = [];
+  return {
+    get foreign() {
+      return stuck || open.length > 0;
+    },
+    read(token) {
+      const { name } = token;
+      if (token.type === "close") {
+        // Only the integration point open last closes; the browser ignores
+        // any other end tag there.
+        if (integration.at(-1) === name) integration.pop();
+        else if (name === "svg" || name === "math") {
+          // </math> closes the innermost open <math> (and what it holds);
+          // with none open the browser ignores it.
+          const at = open.lastIndexOf(name);
+          if (at >= 0) open.length = at;
+        }
+        return;
+      }
+      if (token.type !== "open") return;
+      if (integration.length > 0) stuck = true;
+      if (open.length > 0 && INTEGRATION_POINTS.has(name) && !token.selfClosing)
+        integration.push(name);
+      if ((name === "svg" || name === "math") && !token.selfClosing)
+        open.push(name);
+    },
+  };
+}
 
 /**
  * Named character references the decoder knows: every HTML name for an ASCII
@@ -617,16 +720,41 @@ export function sanitizeMarkup(html) {
   let out = "";
   let i = 0;
   const tokens = tokenize(html);
+  // Read from the tokens written out, as the browser will parse them.
+  const depth = foreignDepth();
   for (let t = 0; t < tokens.length; t += 1) {
     const token = tokens[t];
+    if (token.incomplete) {
+      // The text ends inside this tag: the browser drops it, and so does
+      // this (whatever a page appends after it would otherwise finish it).
+      out += html.slice(i, token.start);
+      i = html.length;
+      break;
+    }
+    if (token.type === "close") {
+      depth.read(token);
+      // An end tag holds nothing the page needs: anything past its name but
+      // white space goes.
+      if (
+        !/^<\/[^\t\n\f\r />]+[\t\n\f\r ]*>$/.test(
+          html.slice(token.start, token.end),
+        )
+      ) {
+        out += `${html.slice(i, token.start)}</${token.name}>`;
+        i = token.end;
+      }
+    }
     if (token.type !== "open") continue;
     // Inside <svg> or <math> the browser parses a <style>, <title> or
     // <textarea>'s content as markup (`<svg><style><img onerror=…>`), where
-    // this scanner reads raw text. One whose text holds anything tag-like is
-    // dropped with its content, wherever it sits.
+    // this scanner reads raw text. A title or textarea whose text holds
+    // anything tag-like is dropped with its content, wherever it sits; a
+    // style only inside foreign content, as an HTML style's text is CSS
+    // (Tailwind's `syntax: "<length>"`, a data: SVG, #30680).
     const text = tokens[t + 1];
     const markupInRaw =
       RAW_TEXT.has(token.name) &&
+      (token.name !== "style" || depth.foreign) &&
       !token.selfClosing &&
       text?.type === "text" &&
       /<[a-z!/?]/i.test(html.slice(text.start, text.end));
@@ -643,10 +771,19 @@ export function sanitizeMarkup(html) {
         if (close >= 0) {
           i = tokens[close].end;
           t = close;
+        } else if (
+          text?.type === "text" &&
+          (markupInRaw || RAW.has(token.name))
+        ) {
+          // Never closed: its text goes too (an unclosed <script>'s text is
+          // no script to this tokenizer, and may be markup to the browser).
+          i = text.end;
+          t += 1;
         }
       }
       continue;
     }
+    depth.read(token);
     let changed = false;
     const kept = [];
     for (const [name, value] of Object.entries(token.attrs)) {
@@ -693,21 +830,109 @@ export function sanitizeMarkup(html) {
       }
       kept.push([name, value.replace(/"/g, "&quot;")]);
     }
-    if (changed) {
+    // `<style/>`: this tokenizer reads it as empty, but in HTML the browser
+    // ignores the slash and reads raw text up to `</style` (#30680). Written
+    // as an empty pair, both read it alike.
+    const rawSelfClosed =
+      RAW.has(token.name) && token.selfClosing && !VOID.has(token.name);
+    if (changed || rawSelfClosed) {
       // Values are already encoded for a double-quoted attribute.
       const attrs = kept.map(([name, value]) => ` ${name}="${value}"`).join("");
-      out += `${html.slice(i, token.start)}<${token.name}${attrs}${token.selfClosing && !VOID.has(token.name) ? " /" : ""}>`;
+      out += `${html.slice(i, token.start)}<${token.name}${attrs}${
+        rawSelfClosed
+          ? `></${token.name}`
+          : token.selfClosing && !VOID.has(token.name)
+            ? " /"
+            : ""
+      }>`;
       i = token.end;
     }
-    if (token.name === "style" && text?.type === "text") {
+    if (token.name === "style" && !token.selfClosing && text?.type === "text") {
       out +=
         html.slice(i, text.start) +
-        sanitizeCss(html.slice(text.start, text.end));
+        inertStyleText(sanitizeCss(html.slice(text.start, text.end)));
       i = text.end;
       t += 1;
     }
   }
   return out + html.slice(i);
+}
+
+/**
+ * A kept `<style>`'s text made inert as markup (#30680): every `<` a browser
+ * could read as the start of a tag (`<` then a letter, `!`, `/` or `?`) is
+ * rewritten to something the CSS reads the same, as is one that ends the text
+ * (the caller writes more after it). In a string or an unquoted
+ * `url()` it becomes the escape `\3c ` (Tailwind's `syntax: "<length>"`, a
+ * data: SVG); an escaped `\<` becomes the same escape; in a comment or
+ * between tokens a space follows it (`< div`), and a `<!--` between tokens,
+ * which CSS ignores, becomes a space. Nothing is dropped, so no two pieces
+ * join into a tag. So no reading of where the
+ * style sits (SVG or MathML parse its text as markup, and the scanners can
+ * misjudge that) lets its text make an element.
+ */
+export function inertStyleText(css) {
+  const tagStart = (at) =>
+    at + 1 >= css.length || /[a-z!/?]/i.test(css[at + 1]);
+  let out = "";
+  let i = 0;
+  // Copies an escape at `i` (a backslash and what it escapes); `\<` as `\3c `.
+  const escape = () => {
+    if (css[i + 1] === "<") out += "\\3c ";
+    else out += css.slice(i, i + 2);
+    i += 2;
+  };
+  while (i < css.length) {
+    const ch = css[i];
+    if (ch === "/" && css[i + 1] === "*") {
+      const close = css.indexOf("*/", i + 2);
+      const end = close < 0 ? css.length : close + 2;
+      out += css.slice(i, end).replace(/<(?=[a-z!/?]|$)/gi, "< ");
+      i = end;
+    } else if (ch === '"' || ch === "'") {
+      out += ch;
+      i += 1;
+      while (i < css.length) {
+        const c = css[i];
+        if (c === "\\") escape();
+        else if (c === ch) {
+          out += c;
+          i += 1;
+          break;
+        } else if (c === "\n" || c === "\r" || c === "\f") break;
+        else {
+          out += c === "<" && tagStart(i) ? "\\3c " : c;
+          i += 1;
+        }
+      }
+    } else if (ch === "\\") escape();
+    else if (
+      (ch === "u" || ch === "U") &&
+      css.slice(i, i + 4).toLowerCase() === "url(" &&
+      !/[a-z0-9_-]/i.test(css[i - 1] ?? "") &&
+      !/^\s*["']/.test(css.slice(i + 4, i + 4 + 64))
+    ) {
+      // An unquoted url(): escapes hold there, a space would end it.
+      out += css.slice(i, i + 4);
+      i += 4;
+      while (i < css.length && css[i] !== ")") {
+        if (css[i] === "\\") escape();
+        else {
+          out += css[i] === "<" && tagStart(i) ? "\\3c " : css[i];
+          i += 1;
+        }
+      }
+    } else if (css.startsWith("<!--", i)) {
+      // CDO: CSS ignores it. A space, not nothing: dropping it would join
+      // what is on either side (`<<!--img` into `<img`).
+      out += " ";
+      i += 4;
+    } else {
+      out += ch === "<" && tagStart(i) ? "< " : ch;
+      i += 1;
+    }
+  }
+  return out;
 }
 
 /** A CSS string or url() body as the browser reads it: escapes resolved. */

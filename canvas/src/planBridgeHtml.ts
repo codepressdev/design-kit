@@ -162,7 +162,8 @@ export function* scanHtmlTags(html: string): Generator<HtmlTag> {
     if (tag.name === "template") {
       i = endOfTemplate(html, i);
     } else if (RAW_TEXT.has(tag.name)) {
-      const close = new RegExp(`</${tag.name}(?=[\\s/>])`, "gi");
+      // The browser's delimiters only: NBSP or VT after the name is no end.
+      const close = new RegExp(`</${tag.name}(?=[\\t\\n\\f\\r />])`, "gi");
       close.lastIndex = i;
       const found = close.exec(html);
       i = found ? found.index : length;

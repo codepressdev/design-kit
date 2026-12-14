@@ -276,6 +276,83 @@ test("a style, title or textarea holding markup is dropped, as SVG and MathML pa
   );
 });
 
+test("an HTML style holding Tailwind v4 @property syntaxes or a data: SVG stays, sanitized and inert as markup; one inside SVG or MathML still goes (#30680)", () => {
+  assert.equal(
+    sanitizeMarkup(
+      `<style>@property --tw-x { syntax: "<length>"; } .a { color: red }</style>`,
+    ),
+    `<style>@property --tw-x { syntax: "\\3c length>"; } .a { color: red }</style>`,
+  );
+  assert.equal(
+    sanitizeMarkup(
+      `<svg><path/></svg><style>.b{background:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>")}/* <div> */</style>`,
+    ),
+    `<svg><path/></svg><style>.b{background:url("data:image/svg+xml,\\3c svg xmlns='http://www.w3.org/2000/svg'/>")}/* < div> */</style>`,
+  );
+  // A self-closed style is written as an empty pair: in HTML the browser
+  // would read raw text after <style/> where this tokenizer reads tags.
+  assert.equal(
+    sanitizeMarkup(`<style/><x a="</style><img src=x onerror=1>">`),
+    `<style></style><x a="</style><img src=x onerror=1>">`,
+  );
+  // A quote in an unquoted value is a character, as the browser reads it:
+  // the tag ends at the first ">" and the <img> after it is a tag, checked.
+  assert.equal(
+    sanitizeMarkup(`<x a=b" >y='<img src=x onerror=1 q=' ">'>`),
+    `<x a=b" >y='<img src="x" q=" &quot;>">`,
+  );
+  // Raw text ends where the browser ends it; a long name is one name; a tag
+  // the text ends inside goes, as the browser drops it.
+  assert.equal(
+    sanitizeMarkup(`<style></stylefoo><x a="</style><img src=x onerror=1>">`),
+    `<style>< /stylefoo>< x a="</style><img src="x">">`,
+  );
+  assert.equal(
+    sanitizeMarkup(`<p>a</p><img src=x onerror="alert(1)//`),
+    `<p>a</p>`,
+  );
+  // One both read alike keeps its bytes.
+  assert.equal(
+    sanitizeMarkup(`<p class=a data-x='b' title="c">t</p>`),
+    `<p class=a data-x='b' title="c">t</p>`,
+  );
+  // Still run through sanitizeCss: a remote url() in it goes.
+  assert.equal(
+    sanitizeMarkup(
+      `<style>@property --tw-y { syntax: "<color>"; } .c{background:url(https://evil.invalid/x.png)}</style>`,
+    ),
+    `<style>@property --tw-y { syntax: "\\3c color>"; } .c{background:none}</style>`,
+  );
+  for (const markup of [
+    `<math><style><script>window.pwn = 1</script></style></math>`,
+    `<svg><path/><style><img src="x.png" onerror="window.pwn = 1"></style>`,
+    `<svg><foreignObject><div></svg></div></foreignObject><style><img src="x.png" onerror="window.pwn = 1"></style>`,
+    `<svg></math><style><img src="x.png" onerror="window.pwn = 1"></style>`,
+    // Never closed, or closed past a character whose lowercase is longer.
+    `<svg><style><img src="x.png" onerror="window.pwn = 1">`,
+    `\u0130<svg><style><img src="x.png" onerror="window.pwn = 1"></style>`,
+    // A script never closed: its text goes with it.
+    `<p>a</p><script><img src="x.png" onerror="window.pwn = 1">`,
+  ]) {
+    const out = sanitizeMarkup(markup);
+    assert.doesNotMatch(out, /onerror|<script|window\.pwn|<style/i, markup);
+  }
+  // Where the tokenizer misreads the style's place (a bogus comment, CDATA,
+  // a quote in an unquoted value), what it keeps holds no tag-like text.
+  for (const markup of [
+    `<svg></ </svg><style><img src=x onerror=1></style>`,
+    `<svg><![CDATA[</svg>]]><style><img src=x onerror=1></style>`,
+    `<x a=b"><svg>"><style><img src=x onerror=1></style>`,
+    `${"\u0130".repeat(9)}<svg></ </svg><style>x</style><img src=x onerror=1>`,
+    // A CDO taken out of a kept style joins nothing into a tag.
+    `<style><<!--/style><<!--img src=x onerror=1></style>`,
+  ])
+    for (const [, text] of sanitizeMarkup(markup).matchAll(
+      /<style>([\s\S]*?)<\/style>/g,
+    ))
+      assert.doesNotMatch(text, /<[a-z!/?]/i, markup);
+});
+
 // ── #30658 ──────────────────────────────────────────────────────────────────
 
 const RICH = `<button data-kit-set="modal:closed toast:saved row:visible">Save</button>
