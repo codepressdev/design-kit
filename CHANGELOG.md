@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.27.3
+
+### Patch Changes
+
+- 5fadf71: Pass `loading` on queued pages and keep `PlanCanvasPage.key` stable across fetch arrival and presigned URL query rotation across `HtmlPlanView`, `SharedPlanCanvas`, and the standalone `@codepress/design-kit` viewer, and apply `planPagePaper` to both twins and iframes in `HtmlPlanView` (removing hardcoded `bg-white`).
+
 ## 0.27.2
 
 ### Patch Changes
