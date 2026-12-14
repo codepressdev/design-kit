@@ -58,6 +58,8 @@ export interface DesignKitConfig {
     css: string[] | null;
     widths: Size[];
     maxComponents: number;
+    maxComponentsPerApp: number;
+    maxPreviewBytes: number;
     smokeTimeoutMs: number;
     propsMaxBytes: number;
     propsMaxDepth: number;
@@ -177,6 +179,9 @@ export interface CaptureComponentsOptions {
   only?: string[];
   timeoutMs?: number;
   maxComponents?: number;
+  maxComponentsPerApp?: number;
+  maxPreviewBytes?: number;
+  smokeConcurrency?: number;
   forbidStrings?: string[];
   playwright?: { chromium: unknown };
   log?: (message: string) => void;

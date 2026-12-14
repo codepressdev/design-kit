@@ -509,7 +509,17 @@
         "maxComponents": {
           "type": "integer",
           "minimum": 1,
-          "description": "Maximum number of components to bundle and smoke-check in one run. Default 200."
+          "description": "Maximum number of components to capture in one run, shared fairly across Apps when it binds. Default 5000."
+        },
+        "maxComponentsPerApp": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum number of components to capture per App (`apps/<slug>/`); `packages/ui` and components outside an App count as one App. Default 150."
+        },
+        "maxPreviewBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum unpacked size of the interactive preview/ bundles. Over it, the largest App bundles are left out (their components keep static HTML). Default 209715200 (200 MiB)."
         },
         "smokeTimeoutMs": {
           "type": "integer",

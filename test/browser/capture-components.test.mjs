@@ -407,9 +407,13 @@ createRoot(document.getElementById("root")!).render(<App />);
 
     const pricing = finalDoc.components.find((c) => c.name === "PricingToggle");
     assert.equal(pricing.interactive, true, JSON.stringify(pricing));
+    // Relative to preview/, which the backend serves as the preview root.
     assert.equal(
       pricing.preview_entry,
-      "preview/index.html?id=component:pricing-toggle",
+      "index.html?id=component:pricing-toggle",
+    );
+    assert.ok(
+      existsSync(join(out, "preview", pricing.preview_entry.split("?")[0])),
     );
     assert.equal(
       pricing.static_html,

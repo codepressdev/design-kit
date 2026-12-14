@@ -45,7 +45,7 @@ import {
 } from "./pages.mjs";
 import { ConfigError } from "./config.mjs";
 import {
-  DEFAULT_MAX_COMPONENTS,
+  DEFAULT_MAX_COMPONENTS_PER_PAGE,
   DEFAULT_PROPS_MAX_BYTES,
   DEFAULT_PROPS_MAX_DEPTH,
   buildRouteComponentArtifacts,
@@ -598,7 +598,12 @@ export async function capturePages(config, options = {}) {
   const componentOpts = {
     maxDepth: config.components?.propsMaxDepth ?? DEFAULT_PROPS_MAX_DEPTH,
     maxBytes: config.components?.propsMaxBytes ?? DEFAULT_PROPS_MAX_BYTES,
-    maxComponents: config.components?.maxComponents ?? DEFAULT_MAX_COMPONENTS,
+    // One page's fiber walk stops at the per-page cap; a lower overall
+    // `maxComponents` still lowers it.
+    maxComponents: Math.min(
+      config.components?.maxComponents ?? DEFAULT_MAX_COMPONENTS_PER_PAGE,
+      DEFAULT_MAX_COMPONENTS_PER_PAGE,
+    ),
   };
   const extractedComponents = [];
   const cpElementMapCache = new Map();

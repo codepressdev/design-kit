@@ -41,8 +41,20 @@ import { loadPlaywright } from "./playwright.mjs";
 export const COMPONENTS_SCHEMA_VERSION = 1;
 export const DEFAULT_PROPS_MAX_DEPTH = 6;
 export const DEFAULT_PROPS_MAX_BYTES = 32 * 1024;
-export const DEFAULT_MAX_COMPONENTS = 200;
+// The overall ceiling matches the backend indexer's limit on components.json.
+export const DEFAULT_MAX_COMPONENTS = 5000;
+// Per App (`app_slug` group): above the largest App seen in a shared App
+// repository (125 components). `packages/ui` and components with no App count
+// as one group.
+export const DEFAULT_MAX_COMPONENTS_PER_APP = 150;
+// Route-time extraction keeps its own per-page cap.
+export const DEFAULT_MAX_COMPONENTS_PER_PAGE = 200;
 export const DEFAULT_SMOKE_TIMEOUT_MS = 5_000;
+// Unpacked bytes all of preview/ may take: leaves room for pages, stories and
+// static HTML under the backend's 200 MiB upload limit.
+export const DEFAULT_MAX_PREVIEW_BYTES = 200 * 1024 * 1024;
+// Pages one group's smoke-check drives at once.
+export const DEFAULT_SMOKE_CONCURRENCY = 4;
 
 export const DEFAULT_COMPONENT_INCLUDES = [
   "apps/*/src/components/**/*.{tsx,jsx}",
@@ -1496,9 +1508,108 @@ export function unifyComponents({
 }
 
 // ---------------------------------------------------------------------------
+// Per-App groups and caps
+
+/**
+ * The App group a component belongs to: its `app_slug` (or the App its file
+ * sits in), or `""` for `packages/ui` and anything outside an App.
+ */
+export function componentAppGroup(comp) {
+  return comp?.app_slug || inferAppSlug(comp?.file) || "";
+}
+
+/** Bucket components by App group, groups and members sorted by id. */
+function groupByApp(components) {
+  const groups = new Map();
+  for (const comp of [...components].sort(byKey((c) => c.id))) {
+    const key = componentAppGroup(comp);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(comp);
+  }
+  return new Map([...groups.entries()].sort(byKey(([key]) => key)));
+}
+
+/**
+ * Keep at most `maxPerApp` components of each App group, then at most
+ * `maxTotal` overall, shared round-robin across groups (groups and members in
+ * id order) so a ceiling never hands everything to the first Apps
+ * alphabetically. Returns the kept components in id order and each group that
+ * lost components.
+ */
+export function capComponentsPerApp(
+  components,
+  {
+    maxPerApp = DEFAULT_MAX_COMPONENTS_PER_APP,
+    maxTotal = DEFAULT_MAX_COMPONENTS,
+  } = {},
+) {
+  const groups = groupByApp(components);
+  const perApp = [...groups.entries()].map(([key, members]) => ({
+    key,
+    total: members.length,
+    members: members.slice(0, Math.max(0, maxPerApp)),
+  }));
+  const kept = [];
+  const remaining = perApp.reduce((n, g) => n + g.members.length, 0);
+  if (remaining <= maxTotal) {
+    for (const g of perApp) kept.push(...g.members);
+  } else {
+    const cursors = perApp.map(() => 0);
+    let progressed = true;
+    while (kept.length < maxTotal && progressed) {
+      progressed = false;
+      for (let i = 0; i < perApp.length && kept.length < maxTotal; i += 1) {
+        if (cursors[i] < perApp[i].members.length) {
+          kept.push(perApp[i].members[cursors[i]]);
+          cursors[i] += 1;
+          progressed = true;
+        }
+      }
+    }
+  }
+  const keptByGroup = new Map();
+  for (const comp of kept) {
+    const key = componentAppGroup(comp);
+    keptByGroup.set(key, (keptByGroup.get(key) ?? 0) + 1);
+  }
+  const capped = perApp
+    .filter((g) => (keptByGroup.get(g.key) ?? 0) < g.total)
+    .map((g) => ({
+      group: g.key,
+      kept: keptByGroup.get(g.key) ?? 0,
+      total: g.total,
+    }));
+  return { components: kept.sort(byKey((c) => c.id)), capped };
+}
+
+// ---------------------------------------------------------------------------
 // Preview bundler (repo's Vite or esbuild fallback) + shims
 
-function discoverGlobalCss(rootDir, configuredCss = null) {
+const APP_CSS_NAMES = ["src/index.css", "src/styles.css", "src/globals.css"];
+
+/**
+ * Global CSS for one preview group: the configured files, else the App's own
+ * stylesheet for an App group (falling back to the repository's), else the
+ * repository-wide candidates.
+ */
+function discoverGroupCss(rootDir, configuredCss, appSlug) {
+  if (Array.isArray(configuredCss) && configuredCss.length) {
+    return discoverGlobalCss(rootDir, configuredCss);
+  }
+  if (appSlug) {
+    for (const cssName of APP_CSS_NAMES) {
+      const abs = path.join(rootDir, "apps", appSlug, cssName);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return [abs];
+    }
+  }
+  return discoverGlobalCss(rootDir, null, { includeApps: !appSlug });
+}
+
+function discoverGlobalCss(
+  rootDir,
+  configuredCss = null,
+  { includeApps = true } = {},
+) {
   if (Array.isArray(configuredCss) && configuredCss.length) {
     return configuredCss
       .map((p) => path.resolve(rootDir, p))
@@ -1523,7 +1634,7 @@ function discoverGlobalCss(rootDir, configuredCss = null) {
   }
   // Also pick up `apps/<slug>/src/index.css` if present (first few unique).
   const appsDir = path.join(rootDir, "apps");
-  if (fs.existsSync(appsDir)) {
+  if (includeApps && fs.existsSync(appsDir)) {
     for (const entry of fs.readdirSync(appsDir, { withFileTypes: true })) {
       if (
         !entry.isDirectory() ||
@@ -1532,11 +1643,7 @@ function discoverGlobalCss(rootDir, configuredCss = null) {
       ) {
         continue;
       }
-      for (const cssName of [
-        "src/index.css",
-        "src/styles.css",
-        "src/globals.css",
-      ]) {
+      for (const cssName of APP_CSS_NAMES) {
         const abs = path.join(appsDir, entry.name, cssName);
         if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
           found.push(abs);
@@ -1565,10 +1672,17 @@ function loadAppFixtures(rootDir) {
   return fixtures;
 }
 
-/** Write lightweight shims for Next.js, Storybook, and the App CodePress SDK. */
-function writeShims(shimDir, rootDir) {
+/**
+ * Write lightweight shims for Next.js, Storybook, and the App CodePress SDK.
+ * The SDK shim answers from `appSlug`'s fixtures when that App has them.
+ */
+function writeShims(shimDir, rootDir, appSlug = null) {
   fs.mkdirSync(shimDir, { recursive: true });
-  const appFixtures = loadAppFixtures(rootDir);
+  const allFixtures = loadAppFixtures(rootDir);
+  const appFixtures =
+    appSlug && allFixtures[appSlug]
+      ? { [appSlug]: allFixtures[appSlug] }
+      : allFixtures;
 
   fs.writeFileSync(
     path.join(shimDir, "next-link.mjs"),
@@ -2216,12 +2330,157 @@ function shimTargetFor(specifier, shimDir) {
   return null;
 }
 
+function packageDirIn(dirs, name) {
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, "node_modules", ...name.split("/"));
+    if (fs.existsSync(path.join(candidate, "package.json"))) return candidate;
+  }
+  return null;
+}
+
+function ancestorDirs(start) {
+  const dirs = [];
+  let cur = path.resolve(start);
+  for (;;) {
+    dirs.push(cur);
+    const parent = path.dirname(cur);
+    if (parent === cur) return dirs;
+    cur = parent;
+  }
+}
+
+/** A package's `exports` target for `subpath`, preferring the `style` condition. */
+function cssExportTarget(pkg, subpath) {
+  const pick = (value) => {
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) {
+      for (const v of value) {
+        const hit = pick(v);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (value && typeof value === "object") {
+      for (const cond of ["style", "import", "default", "require"]) {
+        if (cond in value) {
+          const hit = pick(value[cond]);
+          if (hit) return hit;
+        }
+      }
+    }
+    return null;
+  };
+  const exp = pkg.exports;
+  if (exp == null) {
+    if (subpath === ".") return pkg.style ?? "index.css";
+    return subpath;
+  }
+  const map =
+    typeof exp === "string" ||
+    Array.isArray(exp) ||
+    !Object.keys(exp).some((k) => k.startsWith("."))
+      ? { ".": exp }
+      : exp;
+  if (subpath in map) return pick(map[subpath]);
+  for (const [key, value] of Object.entries(map)) {
+    const star = key.indexOf("*");
+    if (star === -1) continue;
+    const head = key.slice(0, star);
+    const tail = key.slice(star + 1);
+    if (
+      subpath.startsWith(head) &&
+      subpath.endsWith(tail) &&
+      subpath.length >= head.length + tail.length
+    ) {
+      const target = pick(value);
+      const rest = subpath.slice(head.length, subpath.length - tail.length);
+      return target ? target.replaceAll("*", rest) : null;
+    }
+  }
+  return null;
+}
+
+/** The workspace package named `name` under `<rootDir>/packages/`, if any. */
+function workspacePackageDir(rootDir, name) {
+  const packagesDir = path.join(rootDir, "packages");
+  if (!fs.existsSync(packagesDir)) return null;
+  for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(packagesDir, entry.name);
+    try {
+      const pkg = JSON.parse(
+        fs.readFileSync(path.join(dir, "package.json"), "utf8"),
+      );
+      if (pkg.name === name) return dir;
+    } catch {
+      // not a package
+    }
+  }
+  return null;
+}
+
+/**
+ * Vite aliases for stylesheets a global stylesheet `@import`s by package name
+ * (for example `@import "tailwindcss"` in `packages/ui/.storybook/preview.css`)
+ * that are not installed beside it: each maps the exact specifier to its file,
+ * found in a workspace package or a bundler search folder (the Design kit
+ * workflow installs the preview toolchain outside the checkout).
+ */
+export function cssImportFallbackAliases(cssFiles, searchDirs, rootDir = null) {
+  const aliases = [];
+  const seen = new Set();
+  for (const file of cssFiles ?? []) {
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const match of text.matchAll(
+      /@import\s+(?:url\()?["']([^"'./][^"']*)["']/g,
+    )) {
+      const spec = match[1];
+      if (seen.has(spec) || /^[a-z]+:/i.test(spec)) continue;
+      seen.add(spec);
+      const parts = spec.split("/");
+      const nameLen = spec.startsWith("@") ? 2 : 1;
+      const name = parts.slice(0, nameLen).join("/");
+      const subpath =
+        parts.length > nameLen ? `./${parts.slice(nameLen).join("/")}` : ".";
+      if (packageDirIn(ancestorDirs(path.dirname(file)), name)) continue;
+      const dir =
+        (rootDir && workspacePackageDir(rootDir, name)) ||
+        packageDirIn(searchDirs, name);
+      if (!dir) continue;
+      let pkg = {};
+      try {
+        pkg = JSON.parse(
+          fs.readFileSync(path.join(dir, "package.json"), "utf8"),
+        );
+      } catch {
+        // no readable package.json: fall back to the plain path
+      }
+      const target = cssExportTarget(pkg, subpath);
+      if (!target) continue;
+      const abs = path.resolve(dir, target);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const escaped = spec.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+      aliases.push({ find: new RegExp(`^${escaped}$`), replacement: abs });
+    }
+  }
+  return aliases;
+}
+
 async function bundleWithVite({
   vitePath,
   tempDir,
   previewDir,
   rootDir,
   shimDir,
+  viteConfigFile = null,
+  appDir = null,
+  cssAliases = [],
 }) {
   const vite = await import(pathToFileURL(vitePath).href);
   const buildFn = vite.build ?? vite.default?.build;
@@ -2229,9 +2488,12 @@ async function bundleWithVite({
     throw new Error("Resolved vite module has no build() export");
   }
 
-  // Optional Tailwind v4 Vite plugin if installed in the project.
+  // Optional Tailwind v4 Vite plugin if installed in the project. An App's own
+  // Vite config brings its own plugins instead.
   const extraPlugins = [];
-  const twPluginPath = resolveModuleFrom("@tailwindcss/vite", [rootDir]);
+  const twPluginPath = viteConfigFile
+    ? null
+    : resolveModuleFrom("@tailwindcss/vite", [appDir, rootDir]);
   if (twPluginPath) {
     try {
       const twMod = await import(pathToFileURL(twPluginPath).href);
@@ -2256,19 +2518,35 @@ async function bundleWithVite({
     },
   };
 
+  // An App group resolves `@/` (including inside `import.meta.glob`) to its
+  // own `src/`, as the App's template config does; its own config, when
+  // loaded, overrides this.
+  const alias = [
+    ...(appDir && !viteConfigFile
+      ? [{ find: /^@\//, replacement: `${path.join(appDir, "src")}/` }]
+      : []),
+    ...cssAliases,
+  ];
+
   await buildFn({
-    configFile: false,
+    // The App's own config (its aliases, plugins, `?raw` and glob handling),
+    // with the preview's root, output and env rules laid over it.
+    configFile: viteConfigFile || false,
     root: tempDir,
+    mode: "production",
     base: "./",
     logLevel: "silent",
     // Never inline CI/host VITE_* environment variables into the uploaded preview bundle.
     envPrefix: "__DESIGN_KIT_DISABLED_ENV__",
+    // Nor copy an App's public/ folder into it.
+    publicDir: false,
     define: {
       "import.meta.env": "{}",
     },
     plugins: [shimsPlugin, ...extraPlugins],
     resolve: {
       dedupe: ["react", "react-dom"],
+      ...(alias.length ? { alias } : {}),
     },
     esbuild: {
       jsx: "automatic",
@@ -2478,11 +2756,252 @@ function matchCulpritComponent(active, message) {
   );
 }
 
+/** Bundle builds one group may try before it gives up (fallbacks and culprit retries). */
+const MAX_GROUP_BUILD_ATTEMPTS = 8;
+
+const VITE_CONFIG_NAMES = [
+  "vite.config.ts",
+  "vite.config.mts",
+  "vite.config.js",
+  "vite.config.mjs",
+  "vite.config.cts",
+  "vite.config.cjs",
+];
+
+function findAppViteConfig(appDir) {
+  if (!appDir) return null;
+  for (const name of VITE_CONFIG_NAMES) {
+    const abs = path.join(appDir, name);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
+  }
+  return null;
+}
+
 /**
- * Compile the stateful React preview bundle into `<out>/preview/` using the
- * project's Vite if available, otherwise esbuild. If an individual component
- * fails to resolve during bundling, it is excluded with `interactive: false`
- * and the bundle retries so valid components still build cleanly.
+ * The preview groups for `components`: one per App (`apps/<slug>/`), plus one
+ * for `packages/ui` and components outside an App. With a single group the
+ * bundle sits at `preview/` itself, as before; with several, each sits in its
+ * own folder (`preview/apps/<slug>/`, `preview/shared/`) behind a root
+ * `preview/index.html` that routes `?id=` to it.
+ */
+export function planPreviewGroups(components, rootDir) {
+  const byApp = groupByApp(
+    components.filter(
+      (c) => c.file && fs.existsSync(path.resolve(rootDir, c.file)),
+    ),
+  );
+  const single = byApp.size <= 1;
+  const usedDirs = new Set();
+  const groups = [];
+  for (const [key, members] of byApp) {
+    let dir = "";
+    if (!single) {
+      const base = key ? `apps/${kebabSlug(key)}` : "shared";
+      dir = base;
+      for (let n = 2; usedDirs.has(dir); n += 1) dir = `${base}-${n}`;
+      usedDirs.add(dir);
+    }
+    const appDir = key ? path.join(rootDir, "apps", key) : null;
+    groups.push({
+      key,
+      label: key ? `App ${key}` : "shared components",
+      dir,
+      appDir: appDir && fs.existsSync(appDir) ? appDir : null,
+      components: members,
+    });
+  }
+  return groups;
+}
+
+function dirBytes(dir) {
+  let total = 0;
+  if (!fs.existsSync(dir)) return 0;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, entry.name);
+    if (entry.isDirectory()) total += dirBytes(abs);
+    else if (entry.isFile()) total += fs.statSync(abs).size;
+  }
+  return total;
+}
+
+/** The page a component's preview loads, relative to `preview/`. */
+function groupEntryFile(dir) {
+  return dir ? `${dir}/index.html` : "index.html";
+}
+
+/**
+ * Root `preview/index.html` for a multi-group bundle: sends `?id=` to its
+ * group's page, keeping the query. It finds the bundle root from its own
+ * path, also when a server answers an unknown page with this file.
+ */
+function previewRouterHtml(routes) {
+  const json = JSON.stringify(routes).replace(/</g, "\\u003c");
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Component Preview</title>
+    <style>html,body{margin:0;padding:0;}</style>
+  </head>
+  <body>
+    <div id="cp-preview-root"></div>
+    <script>
+(function () {
+  var ROUTES = ${json};
+  var params = new URLSearchParams(window.location.search);
+  var raw = params.get("id") || "";
+  var stripped = raw.replace(/^component:/, "");
+  var own = function (key) {
+    return Object.prototype.hasOwnProperty.call(ROUTES, key) && typeof ROUTES[key] === "string"
+      ? ROUTES[key]
+      : null;
+  };
+  var dir = own(raw);
+  if (dir == null) dir = own("component:" + stripped);
+  var gateway = /^(\\/v\\d+\\/[^/]+\\/)/.exec(window.location.pathname);
+  var root = gateway ? gateway[1] : window.location.pathname.replace(/[^/]*$/, "");
+  var target = dir != null ? root + dir + "/index.html" : null;
+  if (target && target !== window.location.pathname) {
+    window.location.replace(target + window.location.search + window.location.hash);
+    return;
+  }
+  var message = "Unknown component id: " + (raw || "(none)");
+  window.__CP_PREVIEW_STATUS__ = { state: "error", error: message };
+  var el = document.getElementById("cp-preview-root");
+  if (el) {
+    el.setAttribute("data-cp-preview-error", "true");
+    el.textContent = message;
+  }
+})();
+    </script>
+  </body>
+</html>
+`;
+}
+
+/**
+ * Compile one group's preview into `groupOutDir`, trying the App's own Vite
+ * config, then the shared Vite build, then esbuild. A build error that names
+ * one component drops that component (`interactive: false`) and retries the
+ * same bundler; an error that names none moves to the next bundler. Throws
+ * when every bundler failed for the group.
+ */
+async function buildGroupBundle({
+  group,
+  groupOutDir,
+  rootDir,
+  cssFiles,
+  theme,
+  log,
+  vitePath,
+  appVitePath,
+  esbuildPath,
+  searchDirs,
+  runVite,
+  runEsbuild,
+  buildFailed,
+}) {
+  const tempDir = fs.mkdtempSync(
+    path.join(process.env.TMPDIR || os.tmpdir(), "design-kit-preview-"),
+  );
+  const shimDir = path.join(tempDir, "shims");
+  const viteConfigFile = findAppViteConfig(group.appDir);
+  const strategies = [];
+  if (viteConfigFile && (appVitePath || vitePath)) {
+    strategies.push({ kind: "app-vite", vitePath: appVitePath || vitePath });
+  }
+  if (vitePath) strategies.push({ kind: "vite", vitePath });
+  if (esbuildPath) strategies.push({ kind: "esbuild" });
+
+  let active = group.components;
+  let lastError = null;
+  try {
+    writeShims(shimDir, rootDir, group.key || null);
+    const resolvedCss = discoverGroupCss(rootDir, cssFiles, group.key || null);
+    const cssAliases = cssImportFallbackAliases(
+      resolvedCss,
+      searchDirs,
+      rootDir,
+    );
+    let si = 0;
+    for (
+      let attempt = 0;
+      attempt < MAX_GROUP_BUILD_ATTEMPTS &&
+      si < strategies.length &&
+      active.length;
+      attempt += 1
+    ) {
+      const strategy = strategies[si];
+      writePreviewHostFiles(tempDir, rootDir, active, resolvedCss, theme);
+      try {
+        const ctx = {
+          tempDir,
+          previewDir: groupOutDir,
+          rootDir,
+          shimDir,
+          active,
+          group: group.key,
+          appDir: group.appDir,
+          cssAliases,
+        };
+        const result =
+          strategy.kind === "esbuild"
+            ? await runEsbuild({ ...ctx, esbuildPath, searchDirs })
+            : await runVite({
+                ...ctx,
+                vitePath: strategy.vitePath,
+                viteConfigFile:
+                  strategy.kind === "app-vite" ? viteConfigFile : null,
+              });
+        return {
+          bundler:
+            strategy.kind === "app-vite"
+              ? `vite (${path.relative(rootDir, viteConfigFile).replace(/\\/g, "/")})`
+              : (result?.bundler ?? strategy.kind),
+          bundledIds: active.map((c) => c.id),
+        };
+      } catch (err) {
+        lastError = err;
+        const msg = String(err?.message ?? err);
+        const culprit = matchCulpritComponent(active, msg);
+        if (culprit && active.length > 1) {
+          buildFailed.set(
+            culprit.id,
+            `bundle error: ${msg.split("\n")[0].slice(0, 200)}`,
+          );
+          active = active.filter((c) => c.id !== culprit.id);
+          continue;
+        }
+        const next = strategies[si + 1];
+        if (next) {
+          log(
+            `${group.label}: ${strategy.kind} preview build failed (${msg.split("\n")[0].slice(0, 200)}); trying ${next.kind}`,
+          );
+        }
+        si += 1;
+      }
+    }
+    if (!active.length) return { bundler: null, bundledIds: [] };
+    const err = new Error(
+      `preview bundle for ${group.label} failed: ${String(
+        lastError?.message ?? lastError ?? "too many build attempts",
+      )
+        .split("\n")[0]
+        .slice(0, 200)}`,
+    );
+    err.remaining = active;
+    throw err;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Compile the stateful React preview bundle into `<out>/preview/`: one bundle
+ * per App group (see `planPreviewGroups`), each with its App's own Vite config
+ * when it has one, else the shared Vite build, else esbuild. A component that
+ * breaks its group's build is excluded with `interactive: false`; a group that
+ * cannot build at all marks only its own components `interactive: false`.
  */
 export async function buildPreviewBundle({
   rootDir,
@@ -2493,13 +3012,9 @@ export async function buildPreviewBundle({
   theme = null,
   log = () => {},
   bundlers = null,
+  maxPreviewBytes = DEFAULT_MAX_PREVIEW_BYTES,
 }) {
   const previewDir = path.join(out, "preview");
-  const tempDir = fs.mkdtempSync(
-    path.join(process.env.TMPDIR || os.tmpdir(), "design-kit-preview-"),
-  );
-  const shimDir = path.join(tempDir, "shims");
-  const resolvedCss = discoverGlobalCss(rootDir, cssFiles);
 
   // Search project root, configDir, any `apps/*` folder, and cwd for Vite/esbuild.
   const searchDirs = [rootDir, configDir, process.cwd()];
@@ -2520,6 +3035,16 @@ export async function buildPreviewBundle({
     bundlers?.esbuild !== undefined
       ? bundlers.esbuild
       : resolveModuleFrom("esbuild", uniqueSearchDirs);
+  // An App's own config loads with the Vite it installs, as its own build does.
+  const appVitePathFor = (appDir) => {
+    if (bundlers?.vite !== undefined) return bundlers.vite;
+    if (!appDir) return null;
+    try {
+      return createRequire(path.join(appDir, "package.json")).resolve("vite");
+    } catch {
+      return null;
+    }
+  };
 
   const runVite =
     typeof bundlers?.runVite === "function"
@@ -2530,86 +3055,116 @@ export async function buildPreviewBundle({
       ? bundlers.runEsbuild
       : (ctx) => bundleWithEsbuild(ctx);
 
-  let active = components.filter(
-    (c) => c.file && fs.existsSync(path.resolve(rootDir, c.file)),
-  );
   const buildFailed = new Map();
-
-  try {
-    writeShims(shimDir, rootDir);
-    if (!active.length) {
-      return { built: false, bundler: null, bundledIds: [], buildFailed };
-    }
-
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      writePreviewHostFiles(tempDir, rootDir, active, resolvedCss, theme);
-      try {
-        let result;
-        if (vitePath) {
-          try {
-            result = await runVite({
-              vitePath,
-              tempDir,
-              previewDir,
-              rootDir,
-              shimDir,
-              active,
-            });
-          } catch (viteErr) {
-            if (!esbuildPath) throw viteErr;
-            log(
-              `vite preview build failed (${String(viteErr?.message ?? viteErr).split("\n")[0]}); falling back to esbuild`,
-            );
-            result = await runEsbuild({
-              esbuildPath,
-              tempDir,
-              previewDir,
-              rootDir,
-              shimDir,
-              searchDirs: uniqueSearchDirs,
-              active,
-            });
-          }
-        } else if (esbuildPath) {
-          result = await runEsbuild({
-            esbuildPath,
-            tempDir,
-            previewDir,
-            rootDir,
-            shimDir,
-            searchDirs: uniqueSearchDirs,
-            active,
-          });
-        } else {
-          throw new Error(
-            "Neither vite nor esbuild is available to build the interactive preview bundle",
-          );
-        }
-        return {
-          built: true,
-          bundler: result.bundler,
-          bundledIds: active.map((c) => c.id),
-          buildFailed,
-        };
-      } catch (err) {
-        const msg = String(err?.message ?? err);
-        // Try to isolate a single broken component file from the error message.
-        const culprit = matchCulpritComponent(active, msg);
-        if (culprit && active.length > 1) {
-          buildFailed.set(
-            culprit.id,
-            `bundle error: ${msg.split("\n")[0].slice(0, 200)}`,
-          );
-          active = active.filter((c) => c.id !== culprit.id);
-          continue;
-        }
-        throw err;
-      }
-    }
-    return { built: false, bundler: null, bundledIds: [], buildFailed };
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+  const groups = planPreviewGroups(components, rootDir);
+  const empty = {
+    built: false,
+    bundler: null,
+    bundledIds: [],
+    buildFailed,
+    groups: [],
+  };
+  if (!groups.length) return empty;
+  if (!vitePath && !esbuildPath) {
+    throw new Error(
+      "Neither vite nor esbuild is available to build the interactive preview bundle",
+    );
   }
+
+  fs.rmSync(previewDir, { recursive: true, force: true });
+  const builtGroups = [];
+  for (const group of groups) {
+    const groupOutDir = group.dir
+      ? path.join(previewDir, ...group.dir.split("/"))
+      : previewDir;
+    try {
+      const result = await buildGroupBundle({
+        group,
+        groupOutDir,
+        rootDir,
+        cssFiles,
+        theme,
+        log,
+        vitePath,
+        appVitePath: appVitePathFor(group.appDir),
+        esbuildPath,
+        searchDirs: uniqueSearchDirs,
+        runVite,
+        runEsbuild,
+        buildFailed,
+      });
+      if (result.bundledIds.length) {
+        builtGroups.push({
+          key: group.key,
+          label: group.label,
+          dir: group.dir,
+          entry: groupEntryFile(group.dir),
+          bundler: result.bundler,
+          bundledIds: result.bundledIds,
+        });
+        log(
+          `${group.label}: built preview with ${result.bundler} (${result.bundledIds.length} of ${group.components.length} components)`,
+        );
+      }
+    } catch (err) {
+      const reason = String(err?.message ?? err)
+        .split("\n")[0]
+        .slice(0, 300);
+      for (const comp of err?.remaining ?? group.components) {
+        if (!buildFailed.has(comp.id)) buildFailed.set(comp.id, reason);
+      }
+      fs.rmSync(groupOutDir, { recursive: true, force: true });
+      log(`${group.label}: no interactive preview (${reason})`);
+    }
+  }
+
+  // Over the size budget, the largest group bundles go first; their
+  // components stay as static captures.
+  const sizes = new Map(
+    builtGroups.map((g) => [
+      g,
+      dirBytes(g.dir ? path.join(previewDir, ...g.dir.split("/")) : previewDir),
+    ]),
+  );
+  let total = [...sizes.values()].reduce((a, b) => a + b, 0);
+  for (const g of [...builtGroups].sort(
+    (a, b) => sizes.get(b) - sizes.get(a),
+  )) {
+    if (total <= maxPreviewBytes) break;
+    const reason = `preview bundle for ${g.label} left out: preview/ would pass its ${Math.round(maxPreviewBytes / 1024 / 1024)} MiB budget`;
+    for (const id of g.bundledIds) buildFailed.set(id, reason);
+    fs.rmSync(g.dir ? path.join(previewDir, ...g.dir.split("/")) : previewDir, {
+      recursive: true,
+      force: true,
+    });
+    total -= sizes.get(g);
+    builtGroups.splice(builtGroups.indexOf(g), 1);
+    log(`${reason} (${Math.round(sizes.get(g) / 1024 / 1024)} MiB)`);
+  }
+
+  if (!builtGroups.length) {
+    fs.rmSync(previewDir, { recursive: true, force: true });
+    return { ...empty, groups: builtGroups };
+  }
+  if (builtGroups.some((g) => g.dir)) {
+    const routes = {};
+    for (const g of builtGroups) {
+      for (const id of g.bundledIds) routes[id] = g.dir;
+    }
+    fs.mkdirSync(previewDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(previewDir, "index.html"),
+      previewRouterHtml(routes),
+    );
+  }
+  const bundlerNames = [...new Set(builtGroups.map((g) => g.bundler))];
+  return {
+    built: true,
+    bundler: bundlerNames.join(", "),
+    bundledIds: builtGroups.flatMap((g) => g.bundledIds),
+    buildFailed,
+    groups: builtGroups,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2668,20 +3223,27 @@ function startStaticPreviewServer(previewDir) {
 /**
  * Smoke-checks every bundled component inside headless Chromium:
  * - Mounts cleanly with zero uncaught errors -> `interactive: true` + `preview_entry`
+ *   (relative to `preview/`, the root the backend serves the bundle from)
  * - Throws into ErrorBoundary / uncaught error / timeout -> `interactive: false`
  *   with `interactive_reason` recorded; preserves existing `static_html` and
  *   never fails the run.
  * - For off-page components that mount cleanly without an existing `static_html`,
  *   snapshots their rendered HTML and CSS into `html/component--<slug>@<width>.html`
  *   and `css/components.css`.
+ *
+ * `entries` maps a component id to its group's page under `previewDir`
+ * (default `index.html`). Each group runs in its own browser context, so a
+ * group whose check breaks downgrades only its own components.
  */
 export async function smokeCheckPreview({
   previewDir,
   components,
   bundledIds,
+  entries = null,
   width = 1280,
   height = 800,
   timeoutMs = DEFAULT_SMOKE_TIMEOUT_MS,
+  concurrency = DEFAULT_SMOKE_CONCURRENCY,
   configDir,
   playwright = null,
   log = () => {},
@@ -2692,41 +3254,35 @@ export async function smokeCheckPreview({
   const css = new CssCollector();
   if (!toCheck.length) return { staticHtmlFiles, css: "" };
 
+  const entryOf = (comp) => entries?.get?.(comp.id) ?? "index.html";
+  const byEntry = new Map();
+  for (const comp of toCheck) {
+    const entry = entryOf(comp);
+    if (!byEntry.has(entry)) byEntry.set(entry, []);
+    byEntry.get(entry).push(comp);
+  }
+
+  const settled = new Set();
+  const downgrade = (comp, reason) => {
+    settled.add(comp.id);
+    comp.interactive = false;
+    comp.interactive_reason = String(reason).slice(0, 300);
+    delete comp.preview_entry;
+    log(`smoke-check downgraded: ${comp.id} (${comp.interactive_reason})`);
+  };
+
   const server = await startStaticPreviewServer(previewDir);
-  const { chromium } = playwright ?? loadPlaywright(configDir);
-  const browser = await chromium.launch({ headless: true });
-
+  let browser = null;
   try {
-    const context = await browser.newContext({
-      viewport: { width, height },
-      deviceScaleFactor: 1,
-      timezoneId: "UTC",
-      locale: "en-US",
-      colorScheme: "light",
-      reducedMotion: "reduce",
-    });
-    // Block all external network requests during smoke-check.
-    await context.route("**/*", (route) => {
-      const url = route.request().url();
-      if (
-        url.startsWith(server.baseUrl) ||
-        url.startsWith("data:") ||
-        url.startsWith("blob:")
-      ) {
-        return route.continue();
-      }
-      return route.abort("blockedbyclient");
-    });
+    const { chromium } = playwright ?? loadPlaywright(configDir);
+    browser = await chromium.launch({ headless: true });
 
-    const page = await context.newPage();
-    page.setDefaultTimeout(timeoutMs);
-
-    for (const comp of toCheck) {
+    const checkOne = async (page, comp, entry) => {
       const pageErrors = [];
       const onError = (err) => pageErrors.push(String(err?.message ?? err));
       page.on("pageerror", onError);
       try {
-        const url = `${server.baseUrl}/index.html?id=${encodeURIComponent(comp.id)}&theme=light`;
+        const url = `${server.baseUrl}/${entry}?id=${encodeURIComponent(comp.id)}&theme=light`;
         await page.goto(url, {
           waitUntil: "domcontentloaded",
           timeout: timeoutMs,
@@ -2761,60 +3317,126 @@ export async function smokeCheckPreview({
         }, !comp.static_html);
 
         if (result?.status?.state === "ready" && pageErrors.length === 0) {
-          comp.interactive = true;
-          comp.preview_entry = `preview/index.html?id=${comp.id}`;
-          delete comp.interactive_reason;
-
-          if (!comp.static_html && result.html?.trim()) {
-            const slug = comp._slug || comp.id.replace(/^component:/, "");
-            const htmlFile = componentHtmlFile(slug, width);
-            const cleanHtml = normalizeReactIds(result.html).replaceAll(
-              server.baseUrl,
-              "",
-            );
-            staticHtmlFiles.set(htmlFile, cleanHtml);
-            comp.static_html = htmlFile;
-            comp.css = "css/components.css";
-            comp.widths = [...new Set([...(comp.widths ?? []), width])].sort(
-              (a, b) => b - a,
-            );
-            if (comp.variants?.[0] && !comp.variants[0].static_html) {
-              comp.variants[0].static_html = htmlFile;
-              comp.variants[0].width = width;
-            }
-            if (result.sheets?.length) {
-              css.add(result.sheets, (rule) => rule);
-            }
-          }
-          log(`smoke-check ok: ${comp.id} (interactive: true)`);
-        } else {
-          const reason =
+          return { ok: true, result };
+        }
+        return {
+          ok: false,
+          reason:
             result?.status?.error ||
             pageErrors[0] ||
-            "component failed to render cleanly";
-          comp.interactive = false;
-          comp.interactive_reason = reason.slice(0, 300);
-          delete comp.preview_entry;
-          log(
-            `smoke-check downgraded: ${comp.id} (${comp.interactive_reason})`,
-          );
-        }
+            "component failed to render cleanly",
+        };
       } catch (err) {
-        const reason =
-          pageErrors[0] ||
-          String(err?.message ?? err).split("\n")[0] ||
-          "smoke-check timed out";
-        comp.interactive = false;
-        comp.interactive_reason = reason.slice(0, 300);
-        delete comp.preview_entry;
-        log(`smoke-check downgraded: ${comp.id} (${comp.interactive_reason})`);
+        return {
+          ok: false,
+          reason:
+            pageErrors[0] ||
+            String(err?.message ?? err).split("\n")[0] ||
+            "smoke-check timed out",
+        };
       } finally {
         page.off("pageerror", onError);
       }
+    };
+
+    for (const [entry, comps] of byEntry) {
+      const outcomes = new Map();
+      let context = null;
+      try {
+        context = await browser.newContext({
+          viewport: { width, height },
+          deviceScaleFactor: 1,
+          timezoneId: "UTC",
+          locale: "en-US",
+          colorScheme: "light",
+          reducedMotion: "reduce",
+        });
+        // Block all external network requests during smoke-check.
+        await context.route("**/*", (route) => {
+          const url = route.request().url();
+          if (
+            url.startsWith(server.baseUrl) ||
+            url.startsWith("data:") ||
+            url.startsWith("blob:")
+          ) {
+            return route.continue();
+          }
+          return route.abort("blockedbyclient");
+        });
+        let next = 0;
+        const worker = async () => {
+          const page = await context.newPage();
+          page.setDefaultTimeout(timeoutMs);
+          try {
+            while (next < comps.length) {
+              const comp = comps[next];
+              next += 1;
+              outcomes.set(comp.id, await checkOne(page, comp, entry));
+            }
+          } finally {
+            await page.close().catch(() => {});
+          }
+        };
+        const workers = Math.max(1, Math.min(concurrency, comps.length));
+        await Promise.all(Array.from({ length: workers }, worker));
+      } catch (err) {
+        const reason = `smoke-check of ${entry} failed: ${String(err?.message ?? err).split("\n")[0]}`;
+        for (const comp of comps) {
+          if (!outcomes.has(comp.id))
+            outcomes.set(comp.id, { ok: false, reason });
+        }
+      } finally {
+        await context?.close().catch(() => {});
+      }
+
+      // Apply in component order so the kit's bytes do not depend on timing.
+      for (const comp of comps) {
+        const outcome = outcomes.get(comp.id) ?? {
+          ok: false,
+          reason: "smoke-check did not run",
+        };
+        if (!outcome.ok) {
+          downgrade(comp, outcome.reason);
+          continue;
+        }
+        const { result } = outcome;
+        settled.add(comp.id);
+        comp.interactive = true;
+        comp.preview_entry = `${entry}?id=${comp.id}`;
+        delete comp.interactive_reason;
+        if (!comp.static_html && result.html?.trim()) {
+          const slug = comp._slug || comp.id.replace(/^component:/, "");
+          const htmlFile = componentHtmlFile(slug, width);
+          const cleanHtml = normalizeReactIds(result.html).replaceAll(
+            server.baseUrl,
+            "",
+          );
+          staticHtmlFiles.set(htmlFile, cleanHtml);
+          comp.static_html = htmlFile;
+          comp.css = "css/components.css";
+          comp.widths = [...new Set([...(comp.widths ?? []), width])].sort(
+            (a, b) => b - a,
+          );
+          if (comp.variants?.[0] && !comp.variants[0].static_html) {
+            comp.variants[0].static_html = htmlFile;
+            comp.variants[0].width = width;
+          }
+          if (result.sheets?.length) {
+            css.add(result.sheets, (rule) => rule);
+          }
+        }
+        log(`smoke-check ok: ${comp.id} (interactive: true)`);
+      }
     }
-    await context.close();
+  } catch (err) {
+    // Chromium itself would not start: nothing can be checked, but every
+    // component keeps the static capture it already has.
+    const reason = `smoke-check could not run: ${String(err?.message ?? err).split("\n")[0]}`;
+    for (const comp of toCheck) {
+      if (!settled.has(comp.id)) downgrade(comp, reason);
+    }
   } finally {
-    await browser.close().catch(() => {});
+    await browser?.close().catch(() => {});
     await server.close();
   }
 
@@ -3111,6 +3733,10 @@ export async function captureComponents(config, options = {}) {
       : Boolean(settings.interactive);
   const maxComponents =
     options.maxComponents ?? settings.maxComponents ?? DEFAULT_MAX_COMPONENTS;
+  const maxComponentsPerApp =
+    options.maxComponentsPerApp ??
+    settings.maxComponentsPerApp ??
+    DEFAULT_MAX_COMPONENTS_PER_APP;
   const smokeTimeoutMs =
     options.timeoutMs ?? settings.smokeTimeoutMs ?? DEFAULT_SMOKE_TIMEOUT_MS;
   const primaryViewport = settings.widths?.[0] ?? { width: 1280, height: 800 };
@@ -3146,11 +3772,21 @@ export async function captureComponents(config, options = {}) {
     );
   }
 
-  if (unified.length > maxComponents) {
+  const discovered = unified.length;
+  const capResult = capComponentsPerApp(unified, {
+    maxPerApp: maxComponentsPerApp,
+    maxTotal: maxComponents,
+  });
+  unified = capResult.components;
+  for (const { group, kept, total } of capResult.capped) {
     log(
-      `capping component capture to ${maxComponents} of ${unified.length} discovered components`,
+      `capped ${group ? `App ${group}` : "shared components"}: kept ${kept} of ${total} components`,
     );
-    unified = unified.slice(0, maxComponents);
+  }
+  if (unified.length < discovered) {
+    log(
+      `capping component capture to ${unified.length} of ${discovered} discovered components (at most ${maxComponentsPerApp} per App, ${maxComponents} in all)`,
+    );
   }
 
   const needles = forbiddenNeedles([
@@ -3175,9 +3811,14 @@ export async function captureComponents(config, options = {}) {
       theme: config?.theme ?? null,
       log,
       bundlers: options.bundlers ?? null,
+      maxPreviewBytes:
+        options.maxPreviewBytes ??
+        settings.maxPreviewBytes ??
+        DEFAULT_MAX_PREVIEW_BYTES,
     });
+    const byId = new Map(unified.map((c) => [c.id, c]));
     for (const [id, reason] of buildResult.buildFailed) {
-      const comp = unified.find((c) => c.id === id);
+      const comp = byId.get(id);
       if (comp) {
         comp.interactive = false;
         comp.interactive_reason = reason;
@@ -3195,12 +3836,18 @@ export async function captureComponents(config, options = {}) {
       }
       hasPreviewBundle = true;
       log(
-        `built preview/ with ${buildResult.bundler} (${buildResult.bundledIds.length} entries); running Playwright smoke-check...`,
+        `built preview/ for ${buildResult.groups.length} group${buildResult.groups.length === 1 ? "" : "s"} with ${buildResult.bundler} (${buildResult.bundledIds.length} entries); running Playwright smoke-check...`,
       );
+      const entries = new Map();
+      for (const group of buildResult.groups) {
+        for (const id of group.bundledIds) entries.set(id, group.entry);
+      }
       const smoke = await smokeCheckPreview({
         previewDir,
         components: unified,
         bundledIds: buildResult.bundledIds,
+        entries,
+        concurrency: options.smokeConcurrency ?? DEFAULT_SMOKE_CONCURRENCY,
         width: primaryViewport.width,
         height: primaryViewport.height,
         timeoutMs: smokeTimeoutMs,
