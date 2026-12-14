@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.27.2
+
+### Patch Changes
+
+- 553d38c: Keep desktop Static Twins painted across CSS transform pans and zooms (moving `content-visibility: auto` to touch screens only), retain already-mounted desktop twins in a bounded LRU cache (`PLAN_DESKTOP_TWIN_CAP = 16`) while keeping 4-per-frame mount pacing (`PLAN_TWINS_PER_FRAME = 4`), add an additive `loading?: boolean` prop on `PlanCanvasPage` so queued pages render `PendingPage` inside the twin engine, and eliminate twin-to-live and live-to-twin flashes with a 120 ms hover-intent debounce (`PLAN_HOVER_PROMOTE_MS`), load-gated reveal with a safety fallback timer, a 2-rAF twin cover overlap, and zero Shadow DOM teardown when evicting un-interacted live frames.
+
 ## 0.27.1
 
 ### Patch Changes
