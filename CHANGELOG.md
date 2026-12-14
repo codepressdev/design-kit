@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.28.0
+
+### Minor Changes
+
+- 42329de: The whole app on one canvas. A page in the config can name its `group` and capture its other `states` (`loading`, `empty`, `error`, or any name), each with its own `path`, `query`, `ready` and `hook` (passed to `hooks.page` as `info.state`); a state's row is `route:<name>:<state>@<width>` with `basePage` and `state`, and the kit stays `kit_version: 1`. `design-kit canvas --kit [kit-dir]` (or `design-kit kit canvas`) lays the kit out by group, each screen at every width, with a Components tab for the Storybook stories, a width filter, search, Light / Dark, and a Global State switch (Default, Loading, Empty, Error) that flips every screen that has the state at once; with no folder it fetches the newest kit from the configured store, and it reloads only the changed screens, zoom and pan kept, when the kit's `manifest.json` changes or `--poll <seconds>` finds a newer kit. `design-kit canvas build --kit --out <folder>` writes the same canvas as a static site with a versioned `canvas-index.json` (schema `@codepress/design-kit/canvas-index.schema.json`; `buildCanvasIndex` and `validateCanvasIndex` are exported). `init --pages` adds a GitHub Pages deploy of it, `design-kit upload --canvas` (or `storage.canvas: true`) publishes it to `<prefix>/<branch>/canvas/` in an S3 or R2 bucket, and `init` scaffolds a `group` and a starter for `states`. `design-kit canvas --live <local-url>` frames the configured pages and states straight from your dev server at each width; only that origin is framed, and `.url` files, URLs given and **+ Add** still never frame a loopback or private address.
+
 ## 0.27.4
 
 ### Patch Changes
