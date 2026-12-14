@@ -438,6 +438,12 @@ button.cpc-label-title:focus-visible {
   color: var(--cpc-muted-foreground);
 }
 
+/* #30659: set apart from the pills, so a pill fading under a cut edge never
+   reads as under Reset, nor takes a click meant for it. */
+.cpc-states-scroll + .cpc-state--reset {
+  margin-left: 0.25rem;
+}
+
 /* Inside the strip, which clips what is past its edge. */
 .cpc-state:focus-visible {
   outline: 2px solid var(--cpc-ring);

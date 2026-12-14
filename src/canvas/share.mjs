@@ -93,6 +93,8 @@ export function sharePayload(model, { runtimes = {} } = {}) {
   const pages = [];
   const failed = [];
   for (const entry of state.pages) {
+    // A `--live` page is this machine's dev server: nobody else can open it.
+    if (entry.live) continue;
     let html;
     try {
       if (entry.kind === "link") html = linkDocument(entry.title, entry.url);

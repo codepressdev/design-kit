@@ -28,12 +28,16 @@ const USAGE = `usage: design-kit <command> [options]
   init              set a kit up in this repository: the config, a daily
                     GitHub Actions build, and a skill for its agents
       [--root <dir>] [--dry-run] [--force] [--workflow-only]
-      [--storage github|codepress|s3|r2]
+      [--storage github|codepress|s3|r2] [--pages]
                     --workflow-only --force rewrites just the workflow;
-                    with --storage it also sets where the kit is stored
+                    with --storage it also sets where the kit is stored;
+                    --pages adds a job that deploys the kit canvas to
+                    GitHub Pages after each build
   upload            upload a built kit to the configured storage
                     (codepress, s3 or r2; github uploads in the workflow)
       --dir <kit> [--config <file>] [--branch <name>] [--sha <commit>]
+      [--canvas]    s3 and r2: also publish the static kit canvas to
+                    <prefix>/<branch>/canvas/ (or set storage.canvas: true)
   fetch             download the newest kit, once per commit (cached under
                     $TMPDIR/design-kit-<sha>); prints path=, sha=, branch=
                     and the kit's summary line
@@ -67,6 +71,16 @@ const USAGE = `usage: design-kit <command> [options]
                     share the canvas with your team on CodePress: sign in
                     in the browser if needed, then print the team link
   canvas logout     forget the CodePress sign-in kept on this machine
+  canvas --kit [kit folder] [--poll <seconds>]
+                    the whole app from its kit: every screen, grouped, at
+                    each width, with its captured states (Default, Loading,
+                    Empty, Error) flipped at once, and a Components view.
+                    Without a folder it fetches the newest kit from the
+                    config's storage. Alias: kit canvas [kit folder]
+  canvas build --kit [kit folder] --out <folder>
+                    the kit canvas as a static site (GitHub Pages, S3, R2…)
+  canvas --live <local-url> [--config <file>]
+                    the config's pages framed live from your dev server
   kit <info|find|show|compose> ...
                     look up and compose from a kit (\`design-kit kit --help\`)
       kit compose … --canvas <folder> [--out <file in it>]
@@ -381,6 +395,16 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       console.log(VERSION);
       return 0;
     }
+    // `kit canvas …` is `canvas --kit …`.
+    if (command === "kit" && sub === "canvas") {
+      const { CANVAS_USAGE, canvasCommand, kitCanvasArgs } =
+        await import("./canvas/cli.mjs");
+      if (rest.some((arg) => arg === "--help" || arg === "-h")) {
+        console.log(CANVAS_USAGE);
+        return 0;
+      }
+      return await canvasCommand(kitCanvasArgs(rest), { env });
+    }
     if (command === "kit") return await kitCommand(argv.slice(1), env);
     if (command === "init") {
       const options = parse(argv.slice(1), {
@@ -389,6 +413,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         force: "flag",
         "workflow-only": "flag",
         storage: "value",
+        pages: "flag",
       });
       const { init } = await import("./init.mjs");
       return init({
@@ -397,6 +422,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         force: Boolean(options.force),
         workflowOnly: Boolean(options["workflow-only"]),
         storage: options.storage,
+        pages: Boolean(options.pages),
       });
     }
     if (command === "ci-check") {
@@ -429,7 +455,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         branch: "value",
         repo: "value",
         ...(command === "upload"
-          ? { dir: "value", sha: "value" }
+          ? { dir: "value", sha: "value", canvas: "flag" }
           : { "token-file": "value" }),
         ...(command === "fetch"
           ? { out: "value", url: "value", sha: "value" }

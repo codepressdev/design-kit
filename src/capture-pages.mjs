@@ -35,11 +35,13 @@ import {
   mergeRoutes,
   normalizeReactIds,
   ownsRouteRow,
+  pageCaptures,
   rewriteCssUrls,
   routeCssFile,
   routeRowPage,
   selectPages,
   sourceCollisions,
+  stateTitle,
 } from "./pages.mjs";
 import { ConfigError } from "./config.mjs";
 import { kitText, kitTextJson, visibleText } from "./kit.mjs";
@@ -287,7 +289,7 @@ function extractPage({ slots, layoutSlots, layout, appOrigin, themeClasses }) {
   };
 }
 
-async function capturePage(context, page, viewport, theme, run) {
+async function capturePage(context, page, viewport, theme, run, state = null) {
   const { settings, baseUrl, shotPath, hooks, themeClasses } = run;
   const tab = await context.newPage();
   try {
@@ -306,7 +308,7 @@ async function capturePage(context, page, viewport, theme, run) {
       else document.addEventListener("DOMContentLoaded", add, { once: true });
     }, STILL_CSS);
     const pageHooks =
-      (await hooks.page?.(tab, { page, viewport, theme })) ?? {};
+      (await hooks.page?.(tab, { page, viewport, theme, state })) ?? {};
     tab.setDefaultTimeout(run.timeoutMs);
     await tab.goto(new URL(page.path, baseUrl).href, {
       waitUntil: "domcontentloaded",
@@ -623,12 +625,14 @@ export async function capturePages(config, options = {}) {
     }
     const captureStart = performance.now();
 
+    // Each page, then each of its states (route:<name>:<state>@<width>).
+    const targets = pages.flatMap(pageCaptures);
     for (const viewport of settings.widths) {
-      for (const page of pages) {
+      for (const { page, state } of targets) {
         for (const theme of themes) {
           if (session.interrupted) return 130;
           if (page.widths && !page.widths.includes(viewport.width)) continue;
-          const id = kitRouteId(page.name, viewport.width);
+          const id = kitRouteId(page.name, viewport.width, state?.name);
           const label = themed ? `${id} (${theme})` : id;
           const context = await session.browser.newContext({
             baseURL: baseUrl,
@@ -645,22 +649,33 @@ export async function capturePages(config, options = {}) {
           const pageStart = performance.now();
           try {
             cleanup =
-              (await hooks.context?.(context, { page, viewport, theme })) ??
-              null;
+              (await hooks.context?.(context, {
+                page,
+                viewport,
+                theme,
+                state,
+              })) ?? null;
             const file = themedHtmlFile(id, theme, themed);
             const shotPath = path.join(
               shotsDir,
               `${path.basename(file, ".html")}.png`,
             );
-            const capture = await capturePage(context, page, viewport, theme, {
-              settings,
-              baseUrl,
-              shotPath,
-              hooks,
-              themeClasses,
-              timeoutMs,
-              screenshots: Boolean(options.screenshots),
-            });
+            const capture = await capturePage(
+              context,
+              page,
+              viewport,
+              theme,
+              {
+                settings,
+                baseUrl,
+                shotPath,
+                hooks,
+                themeClasses,
+                timeoutMs,
+                screenshots: Boolean(options.screenshots),
+              },
+              state,
+            );
             if (!capture.slots.includes("main"))
               throw new Error(
                 `no non-empty main slot in the ${capture.layout} layout`,
@@ -740,7 +755,9 @@ export async function capturePages(config, options = {}) {
             const row = {
               id,
               kind: "route",
-              title: `${page.title ?? page.name} (${viewport.width})`,
+              title: state
+                ? `${page.title ?? page.name} · ${stateTitle(state)} (${viewport.width})`
+                : `${page.title ?? page.name} (${viewport.width})`,
               file,
               width: viewport.width,
               height: viewport.height,
@@ -752,6 +769,10 @@ export async function capturePages(config, options = {}) {
               body_class: capture.bodyAttrs.class ?? "",
               html_attrs: capture.htmlAttrs,
               body_attrs: capture.bodyAttrs,
+              // Only a config that sets them adds these, so an older config
+              // captures the same rows as before.
+              ...(page.group ? { group: page.group } : {}),
+              ...(state ? { basePage: page.name, state: state.name } : {}),
             };
             if (themed) {
               if (!captures.has(id)) captures.set(id, {});
@@ -773,6 +794,7 @@ export async function capturePages(config, options = {}) {
             gaps.push({
               id,
               route: page.name,
+              ...(state ? { state: state.name } : {}),
               ...(source ? { source } : {}),
               ...(themed ? { themes: [theme] } : {}),
               reason,
@@ -915,7 +937,8 @@ export function writePagesKit(
       if (!isRouteHtmlFile(name)) continue;
       const page = name
         .replace(/^route(?:--|:)/, "")
-        .replace(/@\d+(?:\.(?:light|dark))?\.html$/, "");
+        .replace(/@\d+(?:\.(?:light|dark))?\.html$/, "")
+        .replace(/\..*$/, "");
       if (pageNames.has(page)) stale.add(`html/${name}`);
     }
     for (const file of stale) fs.rmSync(path.join(out, file), { force: true });

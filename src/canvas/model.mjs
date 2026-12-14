@@ -32,7 +32,14 @@ function defaultTitle(roots, urls) {
 export class CanvasModel {
   /**
    * @param {{ roots: object[], urls?: string[], layoutFile: string,
-   *   title?: string, cwd?: string, lockOptions?: object }} options
+   *   title?: string, cwd?: string, lockOptions?: object,
+   *   live?: { key: string, title: string, url: string,
+   *     viewport: { width: number, height?: number },
+   *     placement?: { x: number, y: number } }[] }} options
+   *   `live`: the pages `design-kit canvas --live` frames from the app's
+   *   dev server (live-source.mjs). They are framed without asking the
+   *   site, which no other URL page is: a `.url` file or a URL page naming
+   *   the same address is still asked, and refused as a private address.
    */
   constructor({
     roots,
@@ -41,11 +48,13 @@ export class CanvasModel {
     title,
     cwd = process.cwd(),
     lockOptions = {},
+    live = [],
   }) {
     /** `withLayoutLock`'s options (tests). */
     this.lockOptions = lockOptions;
     this.roots = roots;
     this.urls = urls;
+    this.live = live;
     this.layoutFile = layoutFile;
     this.titleOverride = title;
     this.cwd = cwd;
@@ -84,11 +93,14 @@ export class CanvasModel {
     return changed;
   }
 
-  /** The URLs of the URL pages, each once. */
+  /** The URLs of the URL pages, each once: the ones the CLI asks whether
+   *  they may be framed. Never a live page's (see `live`). */
   linkUrls() {
     return [
       ...new Set(
-        this.pages.filter((page) => page.kind === "link").map((p) => p.url),
+        this.pages
+          .filter((page) => page.kind === "link" && !page.live)
+          .map((p) => p.url),
       ),
     ];
   }
@@ -100,7 +112,20 @@ export class CanvasModel {
       urls: this.urls,
       layoutFile: this.layoutFile,
     });
-    this.pages = found.pages;
+    this.pages = [
+      ...found.pages,
+      ...this.live.map((page) => ({
+        key: page.key,
+        kind: "link",
+        live: true,
+        url: page.url,
+        title: page.title,
+        viewport: page.viewport,
+        placement: page.placement ?? null,
+        mtimeMs: 0,
+        size: 0,
+      })),
+    ];
     this.skipped = found.skipped;
     this.truncated = found.truncated;
     for (const page of this.pages) {
@@ -169,8 +194,19 @@ export class CanvasModel {
     const pages = [];
     for (const { entry, page } of this.ordered()) {
       if (!page) continue;
-      const placement = this.unsaved.get(page.key) ?? entry?.placement ?? null;
-      const frame = page.url ? this.frames.get(page.url) : undefined;
+      const placement =
+        this.unsaved.get(page.key) ??
+        entry?.placement ??
+        (page.live ? page.placement : null) ??
+        null;
+      // A live page is the app's dev server, named on the command line:
+      // framed as it is, never asked (and never matched by URL to what a
+      // `.url` file's site said).
+      const frame = page.live
+        ? { frame: "allowed" }
+        : page.url
+          ? this.frames.get(page.url)
+          : undefined;
       pages.push({
         key: page.key,
         kind: page.kind,
@@ -187,6 +223,7 @@ export class CanvasModel {
         updatedAt: page.mtimeMs ? new Date(page.mtimeMs).toISOString() : null,
         version: this.versions.get(page.key)?.version ?? 1,
         ...(page.url ? { url: page.url } : {}),
+        ...(page.live ? { live: true } : {}),
         // A URL page: `checking` until its site has been asked.
         ...(page.kind === "link"
           ? {

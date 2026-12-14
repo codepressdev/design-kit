@@ -11,6 +11,9 @@ import { displayPath } from "./paths.mjs";
 
 export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n>] [--open] [--title <text>]
        design-kit canvas build [paths|urls…] --out <file.html> [--title <text>]
+       design-kit canvas --kit [kit folder] [--poll <seconds>] [--port <n>] [--open]
+       design-kit canvas build --kit [kit folder] --out <folder> [--no-components]
+       design-kit canvas --live <local-url> [paths…] [--config <file>] [--port <n>]
        design-kit canvas mcp [folder] [--port <n>]
 
   canvas            serve a canvas of a folder's pages at http://127.0.0.1:4747
@@ -25,6 +28,32 @@ export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n
       --title       the canvas's name (default: canvas.json's, else the folder's)
   canvas build      write the canvas as one self-contained HTML file that
                     opens offline, with no server
+  canvas --kit [kit folder]
+                    the whole app from its design kit: every captured page
+                    as a screen, grouped by its config "group", at each
+                    width, with Default / Loading / Empty / Error (each
+                    state captured) flipped on every screen at once, and a
+                    Components view of the Storybook stories. Without a
+                    folder: DESIGN_KIT_DIR, the config's "out", ./design-kit,
+                    else the newest kit fetched from the config's storage
+                    (github, codepress, s3 or r2). Reloads the screens that
+                    changed when manifest.json changes. Alias: design-kit kit
+                    canvas [kit folder]
+      --poll <s>    also ask the storage for a newer kit every <s> seconds
+      --branch <b>  the branch whose kit is fetched or polled
+      --config <f>  the design-kit.config.json to read (default: the nearest)
+  canvas build --kit [kit folder] --out <folder>
+                    the kit canvas as a static site (index.html,
+                    canvas-index.json, assets/ and one HTML file per screen
+                    and width) for GitHub Pages, Cloudflare Pages, Vercel or
+                    an S3/R2 bucket: no server needed
+      --no-components   leave the Storybook components out
+  canvas --live <local-url>
+                    the config's pages side by side, framed live from your
+                    app's dev server at each configured width, so hot reload
+                    shows on every screen. Only that origin is framed this
+                    way: .url files, URLs given and + Add never frame a
+                    loopback or private address
   canvas mcp [folder] [--port <n>]
                     an MCP server (stdio) for agents: canvas_add_page,
                     canvas_update_page, canvas_list_pages, canvas_remove_page
@@ -40,6 +69,20 @@ export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n
       --change-org  sign in again to share to another organization
   canvas logout     forget the CodePress sign-in kept on this machine
                     (CODEPRESS_API_URL picks another CodePress, e.g. staging)`;
+
+/**
+ * `design-kit kit canvas [kit folder] …` as `canvas --kit [kit folder] …`,
+ * and `kit canvas build …` as `canvas build --kit …`; a `--kit` given there
+ * is kept as it is.
+ */
+export function kitCanvasArgs(argv) {
+  const build = argv[0] === "build";
+  const rest = build ? argv.slice(1) : argv;
+  const given = rest.some((arg) => arg === "--kit" || arg.startsWith("--kit="));
+  // `--kit` takes the folder after it, when one is given first.
+  const args = given ? rest : ["--kit", ...rest];
+  return build ? ["build", ...args] : args;
+}
 
 /** Splits `argv` into positionals and the options `spec` names. */
 export function parseCanvasArgs(argv, spec) {
@@ -60,6 +103,16 @@ export function parseCanvasArgs(argv, spec) {
       throw new ConfigError(`unknown option ${arg}\n\n${CANVAS_USAGE}`);
     if (spec[name] === "flag") {
       options[name] = true;
+      continue;
+    }
+    // A value that may be left out (`--kit` alone): the next argument
+    // unless it is another option.
+    if (spec[name] === "optional") {
+      if (inline !== undefined) options[name] = inline;
+      else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith("--")) {
+        options[name] = argv[i + 1];
+        i += 1;
+      } else options[name] = true;
       continue;
     }
     const value = inline ?? argv[i + 1];
@@ -104,7 +157,16 @@ export async function canvasCommand(argv, io = {}) {
     const { options, positionals } = parseCanvasArgs(argv.slice(1), {
       out: "value",
       title: "value",
+      kit: "optional",
+      config: "value",
+      branch: "value",
+      "no-components": "flag",
     });
+    if (options.kit !== undefined)
+      return buildKitCommand({ options, positionals, cwd, io, out, err });
+    for (const name of ["config", "branch", "no-components"])
+      if (options[name] !== undefined)
+        throw new ConfigError(`--${name} goes with --kit\n\n${CANVAS_USAGE}`);
     if (!options.out)
       throw new ConfigError(
         `canvas build needs --out <file.html>\n\n${CANVAS_USAGE}`,
@@ -160,26 +222,81 @@ export async function canvasCommand(argv, io = {}) {
     port: "value",
     open: "flag",
     title: "value",
+    kit: "optional",
+    poll: "value",
+    live: "value",
+    config: "value",
+    branch: "value",
   });
   const port = portOption(options.port);
-  const { roots, urls } = rootsOf(positionals, cwd);
+  if (options.kit !== undefined && options.live !== undefined)
+    throw new ConfigError(
+      `--kit and --live are two canvases; give one\n\n${CANVAS_USAGE}`,
+    );
+  if (options.poll !== undefined && options.kit === undefined)
+    throw new ConfigError(`--poll goes with --kit\n\n${CANVAS_USAGE}`);
+  // `--kit --poll 30 ./kit`: the folder may come after the other options.
+  if (options.kit === true && positionals.length === 1)
+    options.kit = positionals.pop();
+  if (options.kit !== undefined && positionals.length)
+    throw new ConfigError(
+      `canvas --kit takes one kit folder (after --kit), not ${positionals.join(" ")}`,
+    );
+  const kitSetup =
+    options.kit !== undefined ? await kitFor(options, { cwd, io, err }) : null;
+  const liveSetup =
+    options.live !== undefined ? await liveFor(options, { cwd, io }) : null;
+  // `--kit` and `--live` alone show no folder; `--live` with paths shows
+  // them too (their .url files checked as always).
+  const { roots, urls } =
+    kitSetup || (liveSetup && !positionals.length)
+      ? { roots: [], urls: [] }
+      : rootsOf(positionals, cwd);
+  // `--live` alone keeps its moves beside the config.
+  if (liveSetup && !roots.length)
+    mkdirSync(nodePath.dirname(liveSetup.layoutFile), { recursive: true });
   const { DEFAULT_PORT, startCanvasServer } = await import("./server.mjs");
   const asked = port ?? DEFAULT_PORT;
   const server = await startCanvasServer({
     roots,
     urls,
-    layoutFile: layoutPath(roots, cwd),
-    title: options.title,
+    layoutFile:
+      liveSetup && !roots.length
+        ? liveSetup.layoutFile
+        : layoutPath(roots, cwd),
+    title: options.title ?? kitSetup?.source.title ?? liveSetup?.title,
     port: asked,
     viewerDir: io.viewerDir,
     ...(io.frameCheck ? { frameCheck: io.frameCheck } : {}),
+    ...(io.codepress ? { codepress: io.codepress } : {}),
+    ...(kitSetup
+      ? { kit: kitSetup.source, kitShareDir: kitSetup.shareDir }
+      : {}),
+    ...(liveSetup ? { live: liveSetup.pages } : {}),
     cwd,
     log: (line) => out(`  ${line}`),
   });
   const state = server.model.state();
-  out(
-    `design-kit canvas: ${plural(state.pages.length, "page")} from ${state.roots.join(", ")}`,
-  );
+  if (kitSetup) {
+    const index = kitSetup.source.index;
+    out(
+      `design-kit canvas: ${plural(index.counts.screens, "screen")} and ${plural(index.counts.components, "component")} from the kit of ${String(index.sha).slice(0, 7)} (${kitSetup.dir})`,
+    );
+    if (kitSetup.polling)
+      out(
+        `  asking ${kitSetup.polling} for a newer kit every ${options.poll}s`,
+      );
+    else out("  reloading screens when the kit's manifest.json changes");
+  } else if (liveSetup) {
+    out(
+      `design-kit canvas: ${plural(liveSetup.pages.length, "live page")} from ${liveSetup.origin}${roots.length ? `, and ${plural(state.pages.length - liveSetup.pages.length, "page")} from ${state.roots.join(", ")}` : ""}`,
+    );
+    for (const each of liveSetup.skipped)
+      err(`  left out ${each.name}: ${each.reason}`);
+  } else
+    out(
+      `design-kit canvas: ${plural(state.pages.length, "page")} from ${state.roots.join(", ")}`,
+    );
   printSkipped(state.skipped, out);
   for (const warning of state.warnings) err(`  warning: ${warning}`);
   out(`  layout: ${state.layoutFile}`);
@@ -196,6 +313,8 @@ export async function canvasCommand(argv, io = {}) {
   // A server the caller keeps (`waitForExit: false`, tests) is registered
   // only in the registry folder it names.
   const registered =
+    !kitSetup &&
+    !liveSetup &&
     roots.length === 1 &&
     roots[0].type === "dir" &&
     !urls.length &&
@@ -208,19 +327,159 @@ export async function canvasCommand(argv, io = {}) {
     out(
       `  another canvas is open on this folder at ${registered.other}; agents' pages go there, and show here too`,
     );
-  io.onServer?.(server);
+  io.onServer?.(server, kitSetup?.source ?? null);
   if (io.waitForExit === false) return 0;
   await new Promise((resolve) => {
     const stop = () => {
       for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
         process.off(signal, stop);
       claim?.release();
+      kitSetup?.source.close();
       server.close().then(resolve);
     };
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
       process.on(signal, stop);
   });
   return 0;
+}
+
+/**
+ * `--kit [folder]`: the kit found (or fetched) as a `KitSource`, read,
+ * watching its manifest.json, and polling the store with `--poll`.
+ * Resolves `{ source, dir, shareDir, polling }`.
+ */
+async function kitFor(options, { cwd, io, err }) {
+  const { KitSource, openStore, resolveKit } = await import("./kit-source.mjs");
+  const seconds = options.poll === undefined ? null : Number(options.poll);
+  if (seconds !== null && !(Number.isFinite(seconds) && seconds >= 5))
+    throw new ConfigError("--poll takes a number of seconds, 5 or more");
+  const io2 = {
+    cwd,
+    env: io.env ?? process.env,
+    config: options.config,
+    branch: options.branch,
+    openStore: io.openStore,
+    log: (line) => err(`design-kit canvas: ${line}`),
+  };
+  const found = await resolveKit(
+    typeof options.kit === "string" ? options.kit : undefined,
+    io2,
+  );
+  const source = new KitSource({
+    dir: found.dir,
+    branch: found.branch ?? options.branch,
+    title: options.title ?? (await kitTitle(found.config, cwd)),
+    components: options["no-components"] !== true,
+    log: (line) => err(`design-kit canvas: ${line}`),
+    ...(io.kitWatch ? { watch: io.kitWatch } : {}),
+    ...(io.timers ? { timers: io.timers } : {}),
+  });
+  source.load();
+  source.watch();
+  let polling = null;
+  if (seconds !== null) {
+    if (!found.config)
+      throw new ConfigError(
+        "--poll asks the storage design-kit.config.json names for a newer kit, and there is no config here; pass --config <file>",
+      );
+    const { store, branch, type } = await openStore(found.config, io2);
+    source.startPolling({ store, branch: options.branch ?? branch, seconds });
+    polling = `${type} storage`;
+  }
+  const { createHash } = await import("node:crypto");
+  const { tmpdir } = await import("node:os");
+  const identity = found.config?.file ?? found.dir;
+  const shareDir = nodePath.join(
+    (io.env ?? process.env).TMPDIR || tmpdir(),
+    `design-kit-kit-share-${createHash("sha1").update(identity).digest("hex").slice(0, 12)}`,
+  );
+  return { source, dir: found.dir, shareDir, polling };
+}
+
+/** The kit canvas's name: the repository (owner/name), else the config's
+ *  folder, else "Design Kit". */
+async function kitTitle(config, cwd) {
+  const { findRepo } = await import("../storage/common.mjs");
+  const repo = findRepo({ cwd: config?.configDir ?? cwd });
+  if (repo) return repo;
+  return config ? nodePath.basename(config.configDir) : "Design Kit";
+}
+
+/** `--live <url>`: the config's pages on that origin. */
+async function liveFor(options, { cwd, io }) {
+  const { liveOrigin, livePages } = await import("./live-source.mjs");
+  const { findConfig, loadConfig } = await import("../config.mjs");
+  const origin = liveOrigin(options.live);
+  const file = options.config
+    ? nodePath.resolve(cwd, options.config)
+    : findConfig(cwd);
+  if (!file)
+    throw new ConfigError(
+      "--live shows the pages design-kit.config.json lists, and there is none here; pass --config <file>",
+    );
+  const config = loadConfig(file);
+  const { pages, skipped } = livePages(config, origin);
+  const layoutDir =
+    io.liveLayoutDir ?? nodePath.join(config.configDir, ".design-kit");
+  return {
+    origin,
+    pages,
+    skipped,
+    title: options.title ?? `Live · ${new URL(origin).host}`,
+    // Where moves are kept when no folder is shown.
+    layoutFile: nodePath.join(layoutDir, "live-canvas.json"),
+  };
+}
+
+/** `canvas build --kit [folder] --out <folder>`: the static kit site. */
+async function buildKitCommand({ options, positionals, cwd, io, out, err }) {
+  if (!options.out)
+    throw new ConfigError(
+      `canvas build --kit needs --out <folder>\n\n${CANVAS_USAGE}`,
+    );
+  if (options.kit === true && positionals.length === 1)
+    options.kit = positionals.pop();
+  if (positionals.length)
+    throw new ConfigError(
+      `canvas build --kit takes one kit folder (after --kit), not ${positionals.join(" ")}`,
+    );
+  const outDir = nodePath.resolve(cwd, options.out);
+  if (/\.html?$/i.test(outDir))
+    throw new ConfigError(
+      `canvas build --kit writes a folder (index.html, canvas-index.json, screens/…); give --out a folder, not ${options.out}`,
+    );
+  const { KitSource, resolveKit } = await import("./kit-source.mjs");
+  const found = await resolveKit(
+    typeof options.kit === "string" ? options.kit : undefined,
+    {
+      cwd,
+      env: io.env ?? process.env,
+      config: options.config,
+      branch: options.branch,
+      openStore: io.openStore,
+      log: (line) => err(`design-kit canvas: ${line}`),
+    },
+  );
+  const source = new KitSource({
+    dir: found.dir,
+    branch: found.branch ?? options.branch ?? io.env?.GITHUB_REF_NAME,
+    title: options.title ?? (await kitTitle(found.config, cwd)),
+    components: options["no-components"] !== true,
+  });
+  source.load();
+  const { buildKitSite } = await import("./build.mjs");
+  const { index, written, failed } = await buildKitSite({
+    source,
+    out: outDir,
+    viewerDir: io.viewerDir,
+    log: (line) => out(`  ${line}`),
+  });
+  for (const each of failed)
+    err(`design-kit canvas: left out ${each.path}: ${each.reason}`);
+  out(
+    `Wrote ${displayPath(outDir, cwd)}: ${plural(index.counts.screens, "screen")}, ${plural(index.counts.components, "component")}, ${plural(written, "document")} (kit ${String(index.sha).slice(0, 7)})`,
+  );
+  return failed.length && !written ? 1 : 0;
 }
 
 function portOption(value) {

@@ -7,6 +7,8 @@
  *
  *     <prefix>/<branch>/<sha>.zip     each kit
  *     <prefix>/<branch>/latest.json   {sha, created_at, size_bytes, key, manifest}
+ *     <prefix>/<branch>/canvas/       the kit canvas's static site, with
+ *                                     `upload --canvas` (or storage.canvas)
  *
  * An upload writes the zip, then latest.json, so latest.json never names a
  * zip that is not there yet. `r2` is `s3` with the endpoint
@@ -232,6 +234,29 @@ export function bucketStorage(
       } finally {
         rmSync(scratch, { recursive: true, force: true });
       }
+    },
+    /**
+     * Publishes the kit canvas's static site (`dir`, as `canvas build
+     * --kit` wrote it) to `<prefix>/<branch>/canvas/`, removing what the
+     * last one had and this one does not. Resolves the folder's key.
+     */
+    async uploadCanvas({ dir, branch } = {}) {
+      const name = needBranch(branch);
+      const folder = `${key(name, "canvas")}/`;
+      try {
+        await call([
+          "s3",
+          "sync",
+          dir,
+          url(folder),
+          "--delete",
+          "--only-show-errors",
+        ]);
+      } catch (error) {
+        if (error instanceof StorageError) throw error;
+        throw failed(`Publishing the kit canvas to ${folder}`, error);
+      }
+      return { key: folder };
     },
   };
 }

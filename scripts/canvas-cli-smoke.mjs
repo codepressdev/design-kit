@@ -11,6 +11,10 @@
  *   into the folder appears in its state; the process stops;
  * - `design-kit canvas build --out canvas.html` writes one file holding the
  *   page and the viewer;
+ * - with this package's test kit (#30659): `design-kit kit canvas build`
+ *   writes the static kit site (index.html, canvas-index.json, a document
+ *   per screen and width), and `design-kit canvas --kit` serves the same
+ *   index and documents;
  * - `scripts/canvas-mcp-smoke.mjs` runs against the installed bin
  *   (`design-kit canvas mcp`: initialize, the tool list, a page added).
  *
@@ -195,6 +199,64 @@ try {
   if (!html.includes("Hello from the smoke test"))
     fail("the built canvas does not hold hello.html");
   console.log(`design-kit canvas build: ${built.stdout.trim()}`);
+
+  // The kit canvas, from the package's test kit.
+  const fixture = join(root, "test", "fixtures", "kit");
+  const site = join(scratch, "kit-site");
+  const kitBuilt = spawnSync(
+    process.execPath,
+    [bin, "kit", "canvas", "build", fixture, "--out", site],
+    { encoding: "utf8", windowsHide: true },
+  );
+  if (kitBuilt.status !== 0)
+    fail(`kit canvas build exited ${kitBuilt.status}:\n${kitBuilt.stderr}`);
+  const siteIndex = JSON.parse(
+    readFileSync(join(site, "canvas-index.json"), "utf8"),
+  );
+  if (siteIndex.schema_version !== 1 || !siteIndex.screens.length)
+    fail(
+      `the kit site's index is not one: ${JSON.stringify(siteIndex).slice(0, 300)}`,
+    );
+  const firstDoc =
+    siteIndex.screens[0].files[siteIndex.screens[0].widths[0]].light;
+  if (
+    !existsSync(join(site, firstDoc)) ||
+    !existsSync(join(site, "assets", "viewer.js"))
+  )
+    fail(`the kit site lacks ${firstDoc} or its viewer`);
+  console.log(`design-kit kit canvas build: ${kitBuilt.stdout.trim()}`);
+
+  canvas = spawn(
+    process.execPath,
+    [bin, "canvas", "--kit", fixture, "--port", "0"],
+    { cwd: empty, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+  );
+  let kitOutput = "";
+  const kitExited = new Promise((done) => canvas.on("exit", done));
+  for (const stream of [canvas.stdout, canvas.stderr])
+    stream.setEncoding("utf8").on("data", (chunk) => (kitOutput += chunk));
+  const kitAddress = await until(
+    "the kit canvas's address",
+    () => {
+      if (canvas.exitCode !== null)
+        fail(
+          `design-kit canvas --kit exited ${canvas.exitCode}:\n${kitOutput}`,
+        );
+      return /(http:\/\/127\.0\.0\.1:\d+)/.exec(kitOutput)?.[1];
+    },
+    30_000,
+  );
+  const served = JSON.parse(
+    (await getText(`${kitAddress}/canvas-index.json`)).body,
+  );
+  if (served.sha !== siteIndex.sha)
+    fail(`canvas --kit serves another kit: ${served.sha}`);
+  const doc = await getText(`${kitAddress}/${firstDoc}`);
+  if (doc.status !== 200 || !doc.body.includes("<html"))
+    fail(`GET /${firstDoc} answered ${doc.status}`);
+  canvas.kill();
+  await kitExited;
+  console.log(`design-kit canvas --kit: served ${kitAddress} and ${firstDoc}`);
 
   // `design-kit canvas mcp`, from the install.
   const mcp = spawnSync(

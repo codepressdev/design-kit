@@ -702,6 +702,9 @@ export function buildConfig(found, storage) {
         name: "home",
         title: "Home",
         path: "/",
+        // The kit canvas shows each group's screens together.
+        group: "Main",
+        $comment: STATES_STARTER,
         ready: `${TODO}: a selector that shows once the page has its content, such as "main h1"`,
         slots: {
           main: [
@@ -713,6 +716,14 @@ export function buildConfig(found, storage) {
   };
   return config;
 }
+
+/**
+ * The starter states, as the home page's `$comment` (JSON has no comments):
+ * how to capture a page's loading, empty and error states, which the kit
+ * canvas's Global State then flips every screen to.
+ */
+export const STATES_STARTER =
+  'Optional: capture this page\'s other states too, each its own screen the kit canvas\'s Global State flips to. Add "states": { "loading": { "query": { "demo": "loading" } }, "empty": { "path": "/?demo=empty", "ready": "main" }, "error": { "hook": "error" } }. A state takes a path or a query (merged into the page\'s), a ready selector and a title; its hook name reaches hooks.page as info.state, so a hook can stub the API for it.';
 
 /** The upload-artifact step and the cleanup job of `github` storage. */
 const ARTIFACT_STEPS = (kitDir) => `      - id: upload
@@ -822,7 +833,11 @@ function workflowStorage(type, kitDir) {
  * .github/workflows/design-kit.yml, as text. `storage` is the config's
  * storage object; without one (or with github) the kit is an artifact.
  */
-export function buildWorkflow(found, storage = { type: "github" }) {
+export function buildWorkflow(
+  found,
+  storage = { type: "github" },
+  { pages = false } = {},
+) {
   const pm = found.packageManager;
   const rel = (path) => posix(relative(found.repoRoot, path)) || ".";
   const projectDir = rel(found.project);
@@ -861,6 +876,59 @@ export function buildWorkflow(found, storage = { type: "github" }) {
       - name: Build Storybook and capture stories
         working-directory: \${{ runner.temp }}/design-kit-cli
         run: design-kit capture stories --config "$CONFIG"
+`
+    : "";
+
+  const kitDir = at("design-kit");
+  // The build job's outputs: the artifact's id (github storage) and whether
+  // a kit canvas was built for GitHub Pages.
+  const outputs = [
+    ...(artifact
+      ? ["artifact-id: ${{ steps.upload.outputs.artifact-id }}"]
+      : []),
+    ...(pages ? ["canvas: ${{ steps.canvas.outputs.built }}"] : []),
+  ];
+  const outputsBlock = outputs.length
+    ? `\n    outputs:${outputs.map((line) => `\n      ${line}`).join("")}`
+    : "";
+  const pagesSteps = pages
+    ? `
+      # The kit canvas as a static site for GitHub Pages: every screen,
+      # grouped, at each width, with its states, and the components.
+      - id: canvas
+        name: Build the kit canvas
+        if: hashFiles('${kitDir}/manifest.json') != ''
+        working-directory: \${{ runner.temp }}/design-kit-cli
+        run: |
+          design-kit canvas build --kit "$GITHUB_WORKSPACE/${kitDir}" --config "$CONFIG" --out "$RUNNER_TEMP/kit-canvas"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - if: steps.canvas.outputs.built == 'true'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: \${{ runner.temp }}/kit-canvas
+`
+    : "";
+  const pagesJob = pages
+    ? `
+  # Publishes the kit canvas to GitHub Pages. Turn Pages on once: Settings >
+  # Pages > Build and deployment > Source: GitHub Actions. The github-pages
+  # environment deploys from the default branch only, unless you change it.
+  pages:
+    name: Deploy the kit canvas to GitHub Pages
+    needs: build
+    if: needs.build.outputs.canvas == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: \${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
 `
     : "";
 
@@ -957,13 +1025,7 @@ jobs:
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60${
-      artifact
-        ? `
-    outputs:
-      artifact-id: \${{ steps.upload.outputs.artifact-id }}`
-        : store.buildPermissions
-    }
+    timeout-minutes: 60${artifact ? "" : store.buildPermissions}${outputsBlock}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1011,8 +1073,11 @@ ${storiesStep}
         run: |
           echo "::warning title=Design kit::Nothing to capture yet, so no kit was uploaded: ${at(CONFIG_NAME)} has no stories and its pages still have ${TODO} settings. Fill in the pages (or add Storybook) and run this workflow again."
 
-${artifact ? ARTIFACT_STEPS(at("design-kit")) : store.upload}`;
+${pagesSteps}${pages ? "\n" : ""}${artifact ? ARTIFACT_STEPS(kitDir) : store.upload}${pagesJob}`;
 }
+
+const PAGES_TODO =
+  "GitHub Pages: turn Pages on (Settings > Pages > Build and deployment > Source: GitHub Actions). After the next kit build the kit canvas is at the repository's Pages address.";
 
 /** Where the skill says the kit is, and how a reader signs in, per type. */
 const SKILL_STORAGE = {
@@ -1086,7 +1151,7 @@ function instructionsFile(repoRoot) {
  * The plan: every file init writes, with its content, and the notes for the
  * summary. Nothing is written here.
  */
-export function planInit(found, storage) {
+export function planInit(found, storage, { pages = false } = {}) {
   const at = (path) => join(found.repoRoot, path);
   const config = buildConfig(found, storage);
   const skill = buildSkill(found, config.storage);
@@ -1101,7 +1166,7 @@ export function planInit(found, storage) {
     {
       path: at(WORKFLOW_PATH),
       kind: "file",
-      content: buildWorkflow(found, config.storage),
+      content: buildWorkflow(found, config.storage, { pages }),
     },
     { path: at(`${SKILL_DIR}/SKILL.md`), kind: "file", content: skill },
     agentsSkillMode(found.repoRoot) === "symlink"
@@ -1212,8 +1277,8 @@ function storageTodo(storage) {
   return [];
 }
 
-function todo(found, storage) {
-  const items = [...storageTodo(storage)];
+function todo(found, storage, { pages = false } = {}) {
+  const items = [...storageTodo(storage), ...(pages ? [PAGES_TODO] : [])];
   const sb = found.storybook;
   if (!sb)
     items.push(
@@ -1224,7 +1289,7 @@ function todo(found, storage) {
       `Storybook ${sb.version}: captures are supported for Storybook 7, 8 and 9 static builds; check that \`capture stories\` works, or use page capture.`,
     );
   items.push(
-    `Pages: replace the ${TODO} selectors in ${CONFIG_NAME} (pages[].ready and slots.main), add the app's main screens, and check startCommand and waitUrl. Until then the workflow skips page capture.`,
+    `Pages: replace the ${TODO} selectors in ${CONFIG_NAME} (pages[].ready and slots.main), add the app's main screens with a "group" each, and check startCommand and waitUrl. Until then the workflow skips page capture. The home page's $comment shows how to capture its loading, empty and error states too.`,
   );
   if (!found.dev)
     items.push(
@@ -1243,7 +1308,7 @@ function todo(found, storage) {
   return items;
 }
 
-function summary(found, plan, { dryRun, workflowOnly, notes, storage }) {
+function summary(found, plan, { dryRun, workflowOnly, notes, storage, pages }) {
   const rel = (path) => posix(relative(found.repoRoot, path)) || ".";
   const lines = [
     `design-kit init${workflowOnly ? " --workflow-only" : ""}${dryRun ? " --dry-run" : ""}: ${found.project}`,
@@ -1269,7 +1334,8 @@ function summary(found, plan, { dryRun, workflowOnly, notes, storage }) {
     lines.push(`  ${rel(write.path)}${note}`);
   }
   lines.push("", "Still to decide");
-  for (const item of notes ?? todo(found, storage)) lines.push(`  - ${item}`);
+  for (const item of notes ?? todo(found, storage, { pages }))
+    lines.push(`  - ${item}`);
   return lines.join("\n");
 }
 
@@ -1283,7 +1349,7 @@ function summary(found, plan, { dryRun, workflowOnly, notes, storage }) {
  * older versions reject the key. When the config has no `watch` list, the
  * summary prints the one init would write.
  */
-function initWorkflowOnly(found, { dryRun, force, log, storage }) {
+function initWorkflowOnly(found, { dryRun, force, log, storage, pages }) {
   const configFile = join(found.project, CONFIG_NAME);
   if (!exists(configFile))
     throw new InitError(
@@ -1322,11 +1388,14 @@ function initWorkflowOnly(found, { dryRun, force, log, storage }) {
   writes.push({
     path,
     kind: "file",
-    content: buildWorkflow(found, configStorage),
+    content: buildWorkflow(found, configStorage, { pages }),
   });
   const plan = { writes };
   if (!dryRun) for (const write of writes) apply(write);
-  const notes = [...(storage ? storageTodo(configStorage) : [])];
+  const notes = [
+    ...(storage ? storageTodo(configStorage) : []),
+    ...(pages ? [PAGES_TODO] : []),
+  ];
   if (!Array.isArray(raw?.watch) || !raw.watch.length)
     notes.push(
       `${CONFIG_NAME} has no "watch" list, so the kit rebuilds after any commit. To rebuild only when the UI changes, add:\n    "watch": ${JSON.stringify(watchDefaults(found))}`,
@@ -1340,7 +1409,8 @@ function initWorkflowOnly(found, { dryRun, force, log, storage }) {
  * Runs init. Options: `root` (the project folder, default the working
  * directory), `dryRun`, `force`, `workflowOnly` (write just the workflow, for
  * a repository set up by an older version), `storage` (github, codepress,
- * s3 or r2: where the kit is stored), `log`. Returns the exit code: 0 done,
+ * s3 or r2: where the kit is stored), `pages` (also deploy the kit canvas
+ * to GitHub Pages), `log`. Returns the exit code: 0 done,
  * 1 already set up or another file in the way.
  */
 export function init({
@@ -1349,6 +1419,7 @@ export function init({
   force = false,
   workflowOnly = false,
   storage,
+  pages = false,
   log = console.log,
 } = {}) {
   if (storage !== undefined && !STORAGE_TYPES.includes(storage))
@@ -1357,8 +1428,8 @@ export function init({
     );
   const found = detectProject(root);
   if (workflowOnly)
-    return initWorkflowOnly(found, { dryRun, force, log, storage });
-  const plan = planInit(found, storage);
+    return initWorkflowOnly(found, { dryRun, force, log, storage, pages });
+  const plan = planInit(found, storage, { pages });
   if (!force) {
     const config = join(found.project, CONFIG_NAME);
     if (exists(config))
@@ -1388,6 +1459,7 @@ export function init({
     summary(found, plan, {
       dryRun,
       storage: storage && storageConfig(storage),
+      pages,
     }),
   );
   if (!dryRun) log(`\n${CALL_TO_ACTION}`);

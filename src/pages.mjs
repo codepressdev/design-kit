@@ -7,6 +7,9 @@
  * Kit files this half owns:
  *   html/route--<name>@<width>.html  body content of the page, scripts removed
  *                                    (id `route:<name>@<width>`; no ":" in paths)
+ *   html/route--<name>.<state>@<width>.html
+ *                                    one of the page's `states`
+ *                                    (id `route:<name>:<state>@<width>`)
  *   routes.json                      one row per capture
  *   css/routes.css                   every rule the captured pages loaded, deduped
  *                                    (css/routes--<source>.css for a page source)
@@ -21,17 +24,62 @@
  * capture without a source owns every route row, as before sources existed.
  */
 
-export function kitRouteId(name, width) {
-  return `route:${name}@${width}`;
+/** A page's row id: `route:<name>@<width>`, or `route:<name>:<state>@<width>`
+ *  for one of its `states`. */
+export function kitRouteId(name, width, state = null) {
+  return state ? `route:${name}:${state}@${width}` : `route:${name}@${width}`;
 }
 
 /**
  * The snippet's path in the kit. Ids keep `route:`, but file names use
  * `route--`: GitHub Actions artifacts reject ':' in paths, and kit.mjs finds
- * a snippet through the row's `file` only.
+ * a snippet through the row's `file` only. A state's `:` becomes `.`, which
+ * no page name holds: `route:home:empty@1280` is `route--home.empty@1280.html`.
  */
 export function kitHtmlFile(id) {
-  return `html/${id.replace(/^route:/, "route--")}.html`;
+  return `html/${id.replace(/^route:/, "route--").replace(/:/g, ".")}.html`;
+}
+
+/**
+ * What one configured page captures: the page itself (`state` null), then
+ * each of its `states` in the config's order, as a page with that state's
+ * path (its `query` added) and ready selector. `state` is what the hooks get:
+ * `{ name, hook, path, query, ready }`.
+ */
+export function pageCaptures(page) {
+  const out = [{ page, state: null }];
+  for (const [name, def] of Object.entries(page.states ?? {})) {
+    const spec = def && typeof def === "object" ? def : {};
+    let path = spec.path ?? page.path;
+    const query =
+      spec.query && typeof spec.query === "object" ? spec.query : null;
+    if (query && Object.keys(query).length) {
+      const url = new URL(path, "http://design-kit.invalid");
+      for (const [key, value] of Object.entries(query))
+        url.searchParams.set(key, String(value));
+      path = `${url.pathname}${url.search}${url.hash}`;
+    }
+    out.push({
+      page: { ...page, path, ready: spec.ready ?? page.ready },
+      state: {
+        name,
+        ...(spec.title ? { title: spec.title } : {}),
+        ...(spec.hook ? { hook: spec.hook } : {}),
+        path,
+        ...(query ? { query } : {}),
+        ready: spec.ready ?? page.ready,
+      },
+    });
+  }
+  return out;
+}
+
+/** "Loading" for a state named "loading", or its configured title. */
+export function stateTitle(state) {
+  if (!state) return "Default";
+  if (state.title) return state.title;
+  const name = String(state.name ?? state);
+  return name.charAt(0).toUpperCase() + name.slice(1).replace(/-/g, " ");
 }
 
 /** A file this half wrote into html/ (either naming), cleared before a run. */
@@ -239,9 +287,11 @@ export function isRouteGap(row) {
 /** The page a route row or route gap row is for. */
 export function routeRowPage(row) {
   if (row.route != null) return String(row.route);
+  if (row.basePage != null) return String(row.basePage);
   return String(row.id ?? "")
     .replace(/^route:/, "")
-    .replace(/@\d+$/, "");
+    .replace(/@\d+$/, "")
+    .replace(/:.*$/, "");
 }
 
 /** The stylesheet a page source's rows use: `css/routes.css` without one. */

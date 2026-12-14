@@ -2352,6 +2352,9 @@ export function compose(
     maxBytes = COMPOSE_MAX_BYTES,
     css: cssMode = "pruned",
     warn = () => {},
+    states,
+    stateGroup = "kitview",
+    stateName = "default",
   },
 ) {
   const found = requireRow(kit, frame, "frame");
@@ -2377,7 +2380,7 @@ export function compose(
     : slots;
   const filled = fillSlots(kit, row, readSnippet(kit, row), authored);
   const snippetIds = [];
-  const sanitized = sanitizeMarkup(
+  let sanitized = sanitizeMarkup(
     expandSnippets(
       kit,
       filled,
@@ -2387,6 +2390,17 @@ export function compose(
       snippetIds,
     ),
   );
+  if (Array.isArray(states) && states.length)
+    sanitized = stateBodies(kit, sanitized, {
+      states,
+      group: stateGroup,
+      name: stateName,
+      theme,
+      used,
+      maxBytes,
+      snippetIds,
+      warn,
+    });
   const bodyElements = elements(sanitized);
   // A CSS string's content: its quote, backslash, line breaks and any
   // "<" (so it cannot end the style element) escaped.
@@ -2503,6 +2517,56 @@ ${behaviourScript}</body>
 </html>
 `;
   return page;
+}
+
+/**
+ * `compose`'s `states` (#30659): the frame's body and each state frame's
+ * body in one page, as the states of one `data-kit-state` group, so the
+ * behaviour layer (and a plan canvas, through its bridge or a Static Twin)
+ * switches between them in place. `states` is `[{ name, frame }]`, the
+ * frame's own body being state `name`. Each body is wrapped in an element
+ * drawn as `display: contents`, so the page's own layout is unchanged; the
+ * first is shown and the rest written `hidden`. Every state frame's
+ * stylesheet is used, and pruning keeps what any state needs.
+ */
+function stateBodies(
+  kit,
+  first,
+  { states, group, name, theme, used, maxBytes, snippetIds, warn },
+) {
+  const safe = (value) => encodeAttr(String(value));
+  const wrap = (state, body, hidden) =>
+    `<div data-kit-state="${safe(`${group}:${state}`)}" style="display:contents"${hidden ? " hidden" : ""}>\n${body}\n</div>`;
+  const parts = [wrap(name, first, false)];
+  let total = first.length;
+  for (const state of states) {
+    if (!state || typeof state.name !== "string" || !state.name) continue;
+    const picked = themedFrame(
+      requireRow(kit, state.frame, "state frame"),
+      theme,
+    );
+    if (picked.warning) warn(picked.warning);
+    const row = picked.row;
+    used.add(rowCssFile(kit, row));
+    const html = readSnippet(kit, row);
+    const body = sanitizeMarkup(
+      expandSnippets(
+        kit,
+        html,
+        used,
+        { left: maxBytes - total - html.length, max: maxBytes },
+        0,
+        snippetIds,
+      ),
+    );
+    total += body.length;
+    if (total > maxBytes)
+      throw new KitError(
+        `the states of this page are over ${formatBytes(maxBytes)} together`,
+      );
+    parts.push(wrap(state.name, body, true));
+  }
+  return parts.join("\n");
 }
 
 // ── visible text (text.json) ────────────────────────────────────────────────

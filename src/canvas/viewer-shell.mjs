@@ -60,16 +60,23 @@ const FAVICON =
 /**
  * The viewer's HTML. `config` is what the bundle reads at start
  * (`cpc-viewer-config`); live, the bundle and stylesheet load from the
- * server, and with `assets` (an export) both are inlined. `headExtra` is
- * markup put at the end of `<head>`, before the viewer runs.
+ * server, and with `assets` (an export) both are inlined. `hrefs` says
+ * where they load from instead (a static kit site's relative paths).
+ * `headExtra` is markup put at the end of `<head>`, before the viewer runs.
  */
-export function viewerHtml({ title, config, assets, headExtra = "" }) {
+export function viewerHtml({
+  title,
+  config,
+  assets,
+  headExtra = "",
+  hrefs = { css: "/_canvas/viewer.css", js: "/_canvas/viewer.js" },
+}) {
   const head = assets
     ? `<style>${assets.css.replace(/<\/style/gi, "<\\/style")}</style>`
-    : '<link rel="stylesheet" href="/_canvas/viewer.css">';
+    : `<link rel="stylesheet" href="${escapeHtml(hrefs.css)}">`;
   const script = assets
     ? `<script type="module">${assets.js.replace(/<\/script/gi, "<\\/script").replace(/<!--/g, "<\\!--")}</script>`
-    : '<script type="module" src="/_canvas/viewer.js"></script>';
+    : `<script type="module" src="${escapeHtml(hrefs.js)}"></script>`;
   return `<!doctype html>
 <html lang="en">
 <head>

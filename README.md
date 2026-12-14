@@ -255,6 +255,17 @@ with a class or a `data-theme` attribute. Then it writes:
 - One line in `AGENTS.md`, or `CLAUDE.md` when only that exists (a new
   `AGENTS.md` when neither does), pointing at the skill.
 
+The home page in the config has a `group` and a `$comment` with a starter
+`states` object to copy in. `init --pages` (or `init --workflow-only --force
+--pages` later) adds a job that publishes the
+[kit canvas](#the-whole-app-on-one-canvas-design-kit-canvas---kit) to GitHub
+Pages after each build: the build job runs
+`design-kit canvas build --kit design-kit --out "$RUNNER_TEMP/kit-canvas"` and
+`actions/upload-pages-artifact`, and a `pages` job, the only one with
+`pages: write` and `id-token: write`, runs `actions/deploy-pages` in the
+`github-pages` environment. Turn Pages on once (Settings > Pages > Source:
+GitHub Actions).
+
 It prints what it found and what is still to decide: the page selectors, the
 start command, sign-in, a missing Storybook. It never overwrites an existing
 file without `--force` (a repository with a `design-kit.config.json` exits 1,
@@ -319,6 +330,13 @@ first and `latest.json` last. Older zips stay until you delete them, for
 example with a lifecycle rule on the prefix. `s3` and `r2` need the `aws` CLI,
 which GitHub's Ubuntu runners have; elsewhere a missing `aws` is an error
 that says so.
+
+**The kit canvas in the bucket.** With `"canvas": true` in an `s3` or `r2`
+`storage` (or `design-kit upload --canvas`), each upload also publishes the
+[kit canvas](#the-whole-app-on-one-canvas-design-kit-canvas---kit) as a static
+site at `<prefix>/<branch>/canvas/` (an `aws s3 sync --delete`, after the
+kit). Serve that folder (an R2 custom domain, or S3 static website hosting)
+to share it. Other storage types refuse `--canvas`; use `init --pages`.
 
 **GitHub Enterprise Server.** `codepress` storage works only for
 repositories on github.com: CodePress connects github.com repositories and
@@ -426,7 +444,20 @@ fresh browser context, signed in from `auth.storageState` (a Playwright
 storage state file) or from the state the `auth.setup` module's default
 export returns (`async ({ browser, baseUrl, config }) => state`).
 
-- `pages[]`: `{name, title?, path, ready, sourceFile?, slots, layoutSlots?, widths?}`. `widths` names which of `pages.widths` a page is captured at, for a view the app draws at some sizes only; it defaults to all of them.
+- `pages[]`: `{name, title?, path, ready, sourceFile?, slots, layoutSlots?, widths?, group?, states?}`. `widths` names which of `pages.widths` a page is captured at, for a view the app draws at some sizes only; it defaults to all of them.
+  `group` names the part of the app the page belongs to ("Core Workspace",
+  "Settings"); the [kit canvas](#the-whole-app-on-one-canvas-design-kit-canvas---kit)
+  shows each group's screens together.
+  `states` captures the page's other states as well, each its own row:
+  `{"loading": {"query": {"demo": "loading"}}, "empty": {"path": "/?demo=empty"}, "error": {"hook": "error"}}`.
+  A state's name is lower case letters, digits and dashes (not `default`,
+  which is the page itself); it takes `path` (instead of the page's), `query`
+  (merged into the path), `ready`, `title` and `hook`. Its row is
+  `route:<name>:<state>@<width>`, with `basePage` and `state`, in
+  `html/route--<name>.<state>@<width>.html`, and `hooks.page` gets
+  `{ ...info, state }` (the state's `name` and `hook`), so a hook can stub the
+  API for it. A state that fails is a gap row with its `state`; the page's
+  other captures go on.
   `ready` is a Playwright selector that shows once the page has its content.
   `slots` names the regions a mockup replaces: the first selector that matches
   a visible, non-empty element gets `data-kit-slot="<name>"`, and `main` is
@@ -471,8 +502,11 @@ export returns (`async ({ browser, baseUrl, config }) => state`).
 
 ```bash
 design-kit init            [--root dir] [--dry-run] [--force] [--workflow-only]
-                           [--storage github|codepress|s3|r2]
-design-kit upload          --dir kit [--config f] [--branch b] [--sha commit]
+                           [--storage github|codepress|s3|r2] [--pages]
+design-kit upload          --dir kit [--config f] [--branch b] [--sha commit] [--canvas]
+design-kit canvas --kit    [kit-dir] [--poll seconds] [--branch b] [--config f] [--port n]
+design-kit canvas build --kit [kit-dir] --out dir [--no-components]
+design-kit canvas --live   local-url [paths…] [--config f] [--port n]
 design-kit fetch           [--branch b] [--out dir] [--config f] [--repo owner/name]
                            [--token-file f]
 design-kit fetch           --url download-url --sha commit [--branch b] [--out dir]
@@ -856,7 +890,9 @@ A page on the plan canvas (`design-kit canvas`, and every host of
 `PlanCanvas`) shows its `data-kit-state` groups as a strip of pills at the end
 of its label: the shown state pressed, and Reset. A pill switches the page's
 live frame and its Static Twin alike; the pills scroll sideways (a mouse wheel
-too) and Reset stays at the end. The page's bridge says its groups to
+too) and Reset stays at the end, set apart from them. A state just chosen, by
+its pill or by the host (a `PlanCanvasPage`'s `kitState`, such as the kit
+canvas's Global State), is scrolled into the strip's view. The page's bridge says its groups to
 the canvas as `cp-plan-kit-states` (`{ groups: [{ group, states, active }] }`)
 at load and after each change, and takes `cp-plan-set-kit-state`
 (`{ group, state }`) and `cp-plan-reset-kit-state` (`{ group? }`); inside the
@@ -1032,7 +1068,8 @@ info popover. A page's key is its path relative to the folder.
   redirect's host, that resolves to a loopback, private, link-local or
   carrier-grade NAT address is not asked and shows as a card. So a local dev
   server's URL (`http://localhost:3000`) is a card too; open it in the
-  browser, or give the canvas the page's files instead.
+  browser, give the canvas the page's files instead, or frame your app's
+  configured pages with [`--live`](#live-pages-design-kit-canvas---live-local-url).
 
 - **Live reload.** Editing a file redraws its page in place; deleting it takes
   it off the canvas. A page keeps its place across edits, and across a delete
@@ -1096,6 +1133,59 @@ change files. The viewer is prebuilt into the package (`dist/canvas/viewer.js`),
 so `npx` needs no build step. The React and Mermaid runtimes are prebuilt too
 (`dist/canvas/runtime/`, stored compressed) and load only in the frames of the
 pages that need them, from the local server, never from a CDN.
+
+## The whole app on one canvas (`design-kit canvas --kit`)
+
+```bash
+npx @codepress/design-kit canvas --kit            # the newest kit, fetched if need be
+npx @codepress/design-kit kit canvas ./design-kit # the same (alias)
+```
+
+`design-kit canvas --kit [kit-dir]` lays out a design kit: every captured page
+as a screen, at each width side by side, in its config `group`, with the
+Storybook components on a second tab. Without a folder it uses
+`DESIGN_KIT_DIR`, the config's `out`, `./design-kit`, and otherwise fetches the
+newest kit from the config's storage (`github`, `codepress`, `s3` or `r2`),
+as `design-kit fetch` does.
+
+- **Controls.** App Screens or Components (with their counts), Both widths,
+  Desktop or Phone, a filter, Light or Dark (the dark capture when the kit has
+  one), the zoom, and **Share with your team** as on a folder's canvas.
+- **Global State.** Default, Loading, Empty and Error (every state the kit
+  captured) switch every screen that has that state at once; a screen
+  without it keeps its own page. Each screen's document holds all of its
+  states (`data-kit-state="kitview:<state>"`), so a switch reloads nothing,
+  and each card's own state strip still switches it alone. On the Components
+  tab a component's stories are its states.
+- **Reload.** It watches the kit's `manifest.json` (a capture writes it
+  last): when it changes, only the screens whose rows or CSS changed are read
+  again, in place, and the view keeps its zoom and pan. `--poll <seconds>`
+  (5 or more) also asks the storage for a newer kit and fetches it.
+- **Static site.** `design-kit canvas build --kit [kit-dir] --out <folder>`
+  writes the same canvas as plain files: `index.html`, `canvas-index.json`,
+  `assets/` (the viewer), `.nojekyll`, and `screens/<id>@<width>[.dark].html`
+  and `components/…` for every screen, width and theme. Every path is
+  relative, so it works from any host or sub-path (GitHub Pages, Cloudflare
+  Pages, Vercel, a bucket). `--no-components` leaves the stories out. It
+  replaces only `screens/`, `components/` and `assets/` in that folder.
+- **`canvas-index.json`** (`schema_version: 1`, schema
+  `@codepress/design-kit/canvas-index.schema.json`): the kit's commit,
+  branch and times, its groups and screens (each with its widths, states,
+  rows, documents and a revision per width), its component groups and
+  components, and its gaps. `buildCanvasIndex` and `validateCanvasIndex` are
+  exported for a hosted indexer.
+
+### Live pages (`design-kit canvas --live <local-url>`)
+
+`design-kit canvas --live http://localhost:3000` frames your app's dev server
+directly: every page in the config's `pages`, and every state with a `path`
+or `query` of its own, at each configured width, laid out like the kit
+canvas, so hot reload shows on every screen. A page whose path leaves that
+origin (`//other.host/x`) is left out and named. Only that exact origin is
+framed this way: a `.url` file, a URL given on the command line or one added
+with **+ Add** that names a loopback or private address is still not asked
+and stays a card. With no folder given, moves are kept in
+`.design-kit/live-canvas.json` beside the config.
 
 ## Agents on the canvas (`design-kit canvas mcp`)
 

@@ -26,12 +26,20 @@
  *   /_canvas/oauth/callback`, which only a sign-in this server started (its
  *   random `state`) is answered by. The share's status goes to the viewer
  *   as `share` events; it never carries a token.
+ * - A kit canvas (`design-kit canvas --kit`, `kit`: a `KitSource`) serves
+ *   `canvas-index.json` and each document it names (`screens/…`,
+ *   `components/…`, composed when asked), the same paths a static export
+ *   holds, and a `kit` event whenever the kit changes. Sharing it shares its
+ *   screens, composed into `kitShareDir` first.
+ * - `--live` pages (`live`) are framed from the app's dev server without
+ *   being asked (live-source.mjs); every other URL page still is.
  */
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
   createReadStream,
   existsSync,
+  mkdirSync,
   openSync,
   realpathSync,
   statSync,
@@ -49,7 +57,14 @@ import {
   callbackUri,
   redirectUrisFrom,
 } from "./codepress.mjs";
-import { LAYOUT_FILE, httpUrl, pageKind, urlFileText } from "./discover.mjs";
+import {
+  LAYOUT_FILE,
+  httpUrl,
+  pageKind,
+  resolveRoots,
+  urlFileText,
+} from "./discover.mjs";
+import { CANVAS_INDEX_FILE } from "./kit-index.mjs";
 import { mimeType, pageDocument } from "./documents.mjs";
 import { checkFraming } from "./framing.mjs";
 import { CanvasModel } from "./model.mjs";
@@ -210,9 +225,12 @@ export async function startCanvasServer({
   frameCheck = checkFraming,
   watch = fsWatch,
   codepress = () => new CodePressClient({ store: new AccountStore() }),
+  kit = null,
+  kitShareDir = null,
+  live = [],
 }) {
   const assets = await viewerAssets(viewerDir);
-  const model = new CanvasModel({ roots, urls, layoutFile, title, cwd });
+  const model = new CanvasModel({ roots, urls, layoutFile, title, cwd, live });
   model.scan();
   const fileToken = randomBytes(12).toString("hex");
   const writeToken = randomBytes(24).toString("hex");
@@ -227,6 +245,16 @@ export async function startCanvasServer({
     const data = `event: state\ndata: ${JSON.stringify(model.state())}\n\n`;
     for (const client of clients) client.write(data);
   };
+  // A kit canvas: each change of the kit (manifest.json, a newer kit
+  // polled) tells the viewer, which reads canvas-index.json again.
+  const kitEvent = () =>
+    `event: kit\ndata: ${JSON.stringify({ version: kit.version, sha: kit.sha })}\n\n`;
+  const stopKit = kit
+    ? kit.onChange(() => {
+        const data = kitEvent();
+        for (const client of clients) client.write(data);
+      })
+    : null;
 
   // Each URL page's site is asked once whether it may be framed; one that
   // could not be reached is asked again on a later read, a minute on.
@@ -283,7 +311,7 @@ export async function startCanvasServer({
       boundPort >= DEFAULT_PORT && boundPort < DEFAULT_PORT + PORT_ATTEMPTS;
     shareFlow = new ShareFlow({
       client: codepress(),
-      model,
+      model: kit ? kitShareModel() : model,
       redirectUri: callbackUri(boundPort),
       runtimeDir: assets.dir,
       registerUris: inRange
@@ -296,6 +324,22 @@ export async function startCanvasServer({
       },
     });
     return shareFlow;
+  };
+
+  // A kit canvas shares its screens: composed into a folder of their own,
+  // whose canvas.json keeps the team link, so sharing again updates it.
+  // Composed only when Share is pressed: reading the share's status does
+  // not compose the kit.
+  let shareModel = null;
+  const kitShareModel = () => {
+    if (shareModel) return shareModel;
+    mkdirSync(kitShareDir, { recursive: true });
+    shareModel = new CanvasModel({
+      roots: resolveRoots([kitShareDir]).roots,
+      layoutFile: nodePath.join(kitShareDir, LAYOUT_FILE),
+      title: kit.title,
+    });
+    return shareModel;
   };
 
   const rescan = () => {
@@ -353,6 +397,7 @@ export async function startCanvasServer({
     }
   }
   if (
+    !kit &&
     !roots.some(
       (root) => root.type === "dir" && isInside(root.path, layoutFile),
     )
@@ -461,6 +506,7 @@ export async function startCanvasServer({
               writeToken,
               shareUrl: SHARE_URL,
               canAdd: uploadDir !== null,
+              ...(kit ? { kit: { index: CANVAS_INDEX_FILE } } : {}),
             },
           }),
           {
@@ -481,6 +527,28 @@ export async function startCanvasServer({
           "Content-Type": "text/css; charset=utf-8",
         });
       if (path === "/_canvas/state") return json(response, 200, model.state());
+      if (kit && path === `/${CANVAS_INDEX_FILE}`)
+        return json(response, 200, kit.index);
+      if (
+        kit &&
+        (path.startsWith("/screens/") || path.startsWith("/components/"))
+      ) {
+        let doc;
+        try {
+          doc = kit.document(decodeURIComponentSafe(path.slice(1)) ?? "");
+        } catch (error) {
+          log(`could not compose ${path}: ${error?.message ?? error}`);
+          return send(response, 500, "This screen could not be composed.", {
+            "Content-Type": "text/plain; charset=utf-8",
+          });
+        }
+        if (doc === null) return notFound(response);
+        return send(response, 200, method === "HEAD" ? "" : doc, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": SANDBOX_CSP,
+          "Referrer-Policy": "no-referrer",
+        });
+      }
       // Who this is: another process (an agent's `design-kit canvas mcp`)
       // looking for a canvas already open on its folder asks here.
       if (path === "/_canvas/hello")
@@ -517,6 +585,7 @@ export async function startCanvasServer({
           `retry: 1000\nevent: state\ndata: ${JSON.stringify(model.state())}\n\n`,
         );
         response.write(shareEvent(shareStatus()));
+        if (kit) response.write(kitEvent());
         clients.add(response);
         request.on("close", () => clients.delete(response));
         return undefined;
@@ -625,6 +694,8 @@ export async function startCanvasServer({
           const body = await readJsonBody(request);
           let status;
           try {
+            // The screens as they are now go into the share's folder.
+            if (kit) kit.prepareShare(kitShareDir);
             status = await flow().start({
               changeOrg: body?.changeOrg === true,
             });
@@ -725,6 +796,7 @@ export async function startCanvasServer({
   const close = () =>
     new Promise((resolve) => {
       closed = true;
+      stopKit?.();
       if (timer) clearTimeout(timer);
       shareFlow?.close();
       clearInterval(heartbeat);

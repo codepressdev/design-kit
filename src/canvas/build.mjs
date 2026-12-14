@@ -19,7 +19,7 @@ import { checkFraming } from "./framing.mjs";
 import { CanvasModel } from "./model.mjs";
 import { jsxCompiler, runtimeAsset, runtimeFor } from "./runtime.mjs";
 import { SHARE_URL } from "./server.mjs";
-import { viewerAssets, viewerHtml } from "./viewer-shell.mjs";
+import { EXPORT_MARK, viewerAssets, viewerHtml } from "./viewer-shell.mjs";
 
 /**
  * The export's HTML, and what was left out. Resolves
@@ -102,4 +102,78 @@ export async function buildCanvasFile({ out, ...options }) {
   mkdirSync(nodePath.dirname(out), { recursive: true });
   writeFileSync(out, result.html);
   return result;
+}
+
+/**
+ * `design-kit canvas build --kit <dir> --out <dir>` (#30659): the kit canvas
+ * as a static folder any static host serves (GitHub Pages, Cloudflare
+ * Pages, Vercel, an S3 or R2 bucket), with no server of ours:
+ *
+ *     index.html            the viewer, loading assets/ and the index
+ *     assets/viewer.js|css  the prebuilt viewer
+ *     canvas-index.json     the shared index (kit-index.mjs)
+ *     screens/<id>@<w>.html every screen, each state in one document
+ *     components/…          every component card (unless `components` is false)
+ *     .nojekyll             so GitHub Pages serves every file as it is
+ *
+ * Every path is relative, so the site works under any base path (a
+ * project's GitHub Pages site is under /<repo>/). Only `screens/`,
+ * `components/` and `assets/` are emptied before writing: nothing else in
+ * `out` is removed. Resolves `{ index, written, failed }`.
+ */
+export async function buildKitSite({ source, out, viewerDir, log = () => {} }) {
+  const { CANVAS_INDEX_FILE, indexDocuments } = await import("./kit-index.mjs");
+  const { copyFileSync, rmSync } = await import("node:fs");
+  const assets = await viewerAssets(viewerDir);
+  const index = source.index;
+  for (const folder of ["screens", "components", "assets"])
+    rmSync(nodePath.join(out, folder), { recursive: true, force: true });
+  mkdirSync(nodePath.join(out, "assets"), { recursive: true });
+  copyFileSync(
+    nodePath.join(assets.dir, "viewer.js"),
+    nodePath.join(out, "assets", "viewer.js"),
+  );
+  copyFileSync(
+    nodePath.join(assets.dir, "viewer.css"),
+    nodePath.join(out, "assets", "viewer.css"),
+  );
+  const failed = [];
+  let written = 0;
+  const documents = indexDocuments(index);
+  for (const doc of documents) {
+    let html;
+    try {
+      html = source.compose(doc.item, doc.width, doc.theme);
+    } catch (error) {
+      failed.push({ path: doc.path, reason: String(error?.message ?? error) });
+      continue;
+    }
+    const file = nodePath.join(out, ...doc.path.split("/"));
+    mkdirSync(nodePath.dirname(file), { recursive: true });
+    writeFileSync(file, html);
+    written += 1;
+    if (written % 200 === 0) log(`${written} of ${documents.length} documents`);
+  }
+  writeFileSync(
+    nodePath.join(out, CANVAS_INDEX_FILE),
+    `${JSON.stringify(index)}\n`,
+  );
+  writeFileSync(nodePath.join(out, ".nojekyll"), "");
+  writeFileSync(
+    nodePath.join(out, "index.html"),
+    viewerHtml({
+      title: index.title,
+      config: {
+        mode: "static",
+        shareUrl: SHARE_URL,
+        canAdd: false,
+        exportedAt: index.built_at,
+        kit: { index: CANVAS_INDEX_FILE },
+      },
+      hrefs: { css: "assets/viewer.css", js: "assets/viewer.js" },
+      // A folder canvas that holds this site does not show it as a page.
+      headExtra: `<meta name="${EXPORT_MARK}" content="1">`,
+    }),
+  );
+  return { index, written, failed };
 }

@@ -18,6 +18,10 @@ export const DEFAULT_PAGE_WIDTHS = [
   { width: 390, height: 844 },
 ];
 
+/** A page state's name (`pages.pages[].states`): also part of its row id,
+ *  route:<name>:<state>@<width>, and of its file name. */
+export const STATE_NAME = /^[a-z0-9][a-z0-9-]*$/;
+
 /** A problem with the config or the command line: exit 2. */
 export class ConfigError extends Error {
   constructor(message) {
@@ -196,6 +200,18 @@ export function resolveConfig(raw, path) {
     if (names.has(page?.name))
       errors.push(`pages.pages[${index}].name: "${page.name}" is used twice`);
     names.add(page?.name);
+    const states = page?.states;
+    if (states && typeof states === "object" && !Array.isArray(states))
+      for (const state of Object.keys(states)) {
+        if (!STATE_NAME.test(state))
+          errors.push(
+            `pages.pages[${index}].states.${state}: a state name is lower case letters, digits and dashes`,
+          );
+        else if (state === "default")
+          errors.push(
+            `pages.pages[${index}].states.default: "default" is the page itself; name the state something else`,
+          );
+      }
   });
   if (!errors.length && raw.storage) errors.push(...storageErrors(raw.storage));
   if (errors.length) {
@@ -275,11 +291,11 @@ const STORAGE_KEYS = {
   github: { allowed: [], required: [] },
   codepress: { allowed: ["url", "apiUrl"], required: [] },
   s3: {
-    allowed: ["bucket", "prefix", "region", "endpoint"],
+    allowed: ["bucket", "prefix", "region", "endpoint", "canvas"],
     required: ["bucket"],
   },
   r2: {
-    allowed: ["accountId", "bucket", "prefix"],
+    allowed: ["accountId", "bucket", "prefix", "canvas"],
     required: ["accountId", "bucket"],
   },
 };

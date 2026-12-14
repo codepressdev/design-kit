@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { main } from "../src/cli.mjs";
 import { resolveConfig } from "../src/config.mjs";
+import { uploadCommand } from "../src/storage/index.mjs";
 import { readZip, unzipTo, zipDirectory } from "../src/storage/zip.mjs";
 
 const KIT = fileURLToPath(new URL("./fixtures/kit", import.meta.url));
@@ -524,6 +525,102 @@ test("storage config: r2 needs accountId, and each type takes only its own keys"
     resolveConfig({ version: 1, pages: PAGES }, "/x/design-kit.config.json")
       .storage,
     { type: "github" },
+  );
+});
+
+test("upload --canvas (or storage.canvas) publishes the kit canvas's static site to <prefix>/<branch>/canvas/ after the kit", async () => {
+  const viewerDir = fresh("viewer");
+  writeFileSync(join(viewerDir, "viewer.js"), "/* viewer */");
+  writeFileSync(join(viewerDir, "viewer.css"), "/* viewer */");
+  const config = configWith({
+    type: "r2",
+    accountId: "abc123",
+    bucket: "kits",
+    prefix: "kits",
+    canvas: true,
+  });
+  const awsCalls = [];
+  let published = null;
+  const aws = async (args) => {
+    awsCalls.push(args.slice(0, 2).join(" "));
+    // What `s3 sync` would send: the site, before it is removed.
+    if (args[1] === "sync")
+      published = {
+        from: args[2],
+        to: args[3],
+        files: files(args[2]),
+        delete: args.includes("--delete"),
+      };
+    return "";
+  };
+  const env = {
+    TMPDIR: fresh("tmp"),
+    GITHUB_REF_NAME: "main",
+    GITHUB_SHA: "d".repeat(40),
+    GITHUB_REPOSITORY: "acme/app",
+  };
+  const lines = [];
+  const spy = mock.method(console, "log", (text) => lines.push(String(text)));
+  try {
+    assert.equal(
+      await uploadCommand({ config, dir: KIT }, { env, aws, viewerDir }),
+      0,
+    );
+  } finally {
+    spy.mock.restore();
+  }
+  // The kit first (zip, then latest.json), then the site.
+  assert.deepEqual(awsCalls, ["s3 cp", "s3 cp", "s3 sync"]);
+  assert.equal(published.to, "s3://kits/kits/main/canvas/");
+  assert.equal(published.delete, true);
+  const names = Object.keys(published.files);
+  for (const name of [
+    "index.html",
+    "canvas-index.json",
+    ".nojekyll",
+    join("assets", "viewer.js"),
+  ])
+    assert.ok(names.includes(name), name);
+  assert.ok(names.some((name) => name.startsWith("screens")));
+  const index = JSON.parse(
+    Buffer.from(published.files["canvas-index.json"], "base64").toString(
+      "utf8",
+    ),
+  );
+  assert.equal(index.branch, "main");
+  assert.equal(index.title, "acme/app");
+  assert.match(lines.join("\n"), /^canvas=kits\/main\/canvas\/$/m);
+  // The scratch site is gone.
+  assert.deepEqual(readdirSync(env.TMPDIR), []);
+
+  // Only a bucket can hold it.
+  const result = await cli(
+    [
+      "upload",
+      "--canvas",
+      "--config",
+      configWith({ type: "codepress" }),
+      "--dir",
+      KIT,
+    ],
+    env,
+  );
+  assert.equal(result.code, 2);
+  assert.match(
+    result.output,
+    /upload --canvas publishes the kit canvas to an S3 or R2 bucket/,
+  );
+  assert.throws(
+    () =>
+      resolveConfig(
+        {
+          version: 1,
+          storage: { type: "codepress", canvas: true },
+          pages: PAGES,
+        },
+        "/x/design-kit.config.json",
+      ),
+    /storage\.canvas: not used by codepress storage/,
   );
 });
 

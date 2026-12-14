@@ -152,3 +152,105 @@ export function runKit(
   env?: Record<string, string | undefined>,
   defaultDir?: string,
 ): number;
+
+/**
+ * The kit canvas's index (#30659): `canvas-index.json`, version 1, as
+ * `design-kit canvas --kit`, `canvas build --kit` and a hosted indexer
+ * write it. Its JSON Schema is `@codepress/design-kit/canvas-index.schema.json`.
+ */
+export const CANVAS_INDEX_VERSION: 1;
+export const CANVAS_INDEX_FILE: "canvas-index.json";
+export const CANVAS_INDEX_SCHEMA_PATH: string;
+export type CanvasTheme = "light" | "dark";
+export interface CanvasIndexItem {
+  id: string;
+  title: string;
+  widths: number[];
+  viewports: Record<string, { width: number; height?: number }>;
+  /** Its states, `default` (the page itself) first. */
+  states: string[];
+  /** The state shown first, by width. */
+  main: Record<string, string>;
+  /** Each width's kit row ids, by state. */
+  rows: Record<string, Record<string, string>>;
+  /** Each width's document, relative to the index, by theme. */
+  files: Record<string, Partial<Record<CanvasTheme, string>>>;
+  /** Changes whenever that width's document does. */
+  rev: Record<string, string>;
+}
+export interface CanvasIndexScreen extends CanvasIndexItem {
+  path?: string;
+  group?: string;
+  source?: string;
+  gaps: { id: string; state: string; width?: number; reason: string }[];
+}
+export interface CanvasIndexComponent extends CanvasIndexItem {
+  group: string;
+  story_count: number;
+}
+export interface CanvasIndex {
+  schema_version: 1;
+  generator?: string;
+  kit_version: number;
+  sha: string;
+  branch?: string;
+  built_at: string;
+  kit_built_at?: string;
+  title: string;
+  /** The `data-kit-state` group every document's states are in. */
+  state_group: string;
+  states: string[];
+  themes: CanvasTheme[];
+  groups: { id: string; title: string; screens: string[] }[];
+  screens: CanvasIndexScreen[];
+  component_groups: { id: string; title: string; components: string[] }[];
+  components: CanvasIndexComponent[];
+  gaps: { id: string; reason: string }[];
+  counts: {
+    screens: number;
+    routes: number;
+    components: number;
+    stories: number;
+    gaps: number;
+  };
+}
+/** The index of a kit `loadKit` read. */
+export function buildCanvasIndex(
+  kit: unknown,
+  options?: {
+    branch?: string | null;
+    title?: string;
+    builtAt?: string;
+    gaps?: { id: string; reason?: string; state?: string }[];
+    generator?: string;
+    /** CSS file sizes by kit-relative path, for revisions. */
+    cssSize?: Record<string, number>;
+    /** False leaves the Storybook components out. */
+    components?: boolean;
+  },
+): CanvasIndex;
+/** The schema, parsed. */
+export function canvasIndexSchema(): Record<string, unknown>;
+/** What is wrong with `index`, one line each; empty when it is valid. */
+export function validateCanvasIndex(index: unknown): string[];
+/** `screens/<id>@<width>.html`, or `.dark.html`. */
+export function documentPath(
+  folder: "screens" | "components",
+  id: string,
+  width: number,
+  theme?: CanvasTheme,
+): string;
+export function parseDocumentPath(path: string): {
+  folder: "screens" | "components";
+  id: string;
+  width: number;
+  theme: CanvasTheme;
+} | null;
+/** Every document an index names, with the item and width it is of. */
+export function indexDocuments(index: CanvasIndex): {
+  path: string;
+  folder: "screens" | "components";
+  id: string;
+  width: number;
+  theme: CanvasTheme;
+}[];

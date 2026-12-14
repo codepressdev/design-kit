@@ -187,6 +187,15 @@ export interface PlanCanvasPage {
   /** #30016: keep this page's frame in the live pool (while it is being
    *  hand-edited, say). */
   pinnedLive?: boolean;
+  /**
+   * #30659: the state the host wants each of the page's `data-kit-state`
+   * groups in (group → state), such as a kit canvas's Global State. Each
+   * time it changes, every named group the page has, with that state, is
+   * switched as its strip would switch it: its live frame (through the
+   * bridge's `cp-plan-set-kit-state`) and its Static Twin, in place, with
+   * nothing mounted again. A group or state the page lacks is left as it is.
+   */
+  kitState?: Readonly<Record<string, string>> | null;
   /** #30711: the page's HTML is still being fetched: keep it inside the twin
    *  engine as its `PendingPage` placeholder ("Drawing…") with no iframe
    *  mount and no "Tap to load" box until `html` arrives. */
@@ -2898,6 +2907,23 @@ function CanvasPage({
       );
     onKitStateRef.current?.(pageRef.current, change);
   }, []);
+  // #30659: the host's states for this page (a Global State), each time
+  // they change: switched like a pill pressed in its strip.
+  const wantedKitState = page.kitState
+    ? JSON.stringify(Object.entries(page.kitState))
+    : null;
+  const kitGroupsRef = useRef(kitGroups);
+  kitGroupsRef.current = frameKitGroups ?? kitGroups;
+  useEffect(() => {
+    if (!wantedKitState) return;
+    const wanted = JSON.parse(wantedKitState) as [string, string][];
+    for (const [group, state] of wanted) {
+      const known = kitGroupsRef.current?.find((each) => each.group === group);
+      if (!known || !known.states.includes(state) || known.active === state)
+        continue;
+      chooseKitState({ group, state });
+    }
+  }, [wantedKitState, chooseKitState]);
   // The page's pinch in progress: how far apart its fingers were on the
   // canvas when it started.
   const pinchRef = useRef<{ spread: number } | null>(null);
@@ -4310,6 +4336,8 @@ function KitStateStrip({
   const testId = (id: string) => (copy ? undefined : id);
   const named = groups.length > 1;
   const scrollRef = useRef<HTMLDivElement>(null);
+  // Each group's state as last drawn: a change is brought into view.
+  const activeRef = useRef<Map<string, string | null> | null>(null);
   // Which ends of the pills are cut off, for a fade there.
   const [cut, setCut] = useState({ start: false, end: false });
   useLayoutEffect(() => {
@@ -4333,6 +4361,40 @@ function KitStateStrip({
       kitStripWheels.add(event);
       strip.scrollLeft += delta;
     };
+    // #30659: a state just chosen is brought into view, whoever chose it
+    // (its pill, or the host's `kitState`, such as a kit canvas's Global
+    // State); on a strip's first draw, a group not in its first state is.
+    // The strip scrolls itself, never the canvas or the page.
+    const was = activeRef.current;
+    const changed = groups.filter((group) =>
+      was
+        ? was.get(group.group) !== group.active
+        : group.active !== null && group.active !== group.states[0],
+    );
+    activeRef.current = new Map(
+      groups.map((group) => [group.group, group.active]),
+    );
+    const target = changed[changed.length - 1];
+    const shown = target
+      ? [...strip.querySelectorAll<HTMLElement>('[aria-pressed="true"]')].find(
+          (pill) => pill.dataset.group === target.group,
+        )
+      : undefined;
+    if (shown && strip.scrollWidth > strip.clientWidth) {
+      const box = strip.getBoundingClientRect();
+      const pill = shown.getBoundingClientRect();
+      // In the strip's own px, whatever scale draws it.
+      const scale = strip.offsetWidth ? box.width / strip.offsetWidth : 1;
+      const left = (pill.left - box.left) / (scale || 1) + strip.scrollLeft;
+      const right = left + pill.width / (scale || 1);
+      // Clear of the fade on a cut edge (1rem).
+      const room = 16;
+      if (left - room < strip.scrollLeft)
+        strip.scrollLeft = Math.max(0, left - room);
+      else if (right + room > strip.scrollLeft + strip.clientWidth)
+        strip.scrollLeft = right + room - strip.clientWidth;
+      look();
+    }
     strip.addEventListener("scroll", look, { passive: true });
     strip.addEventListener("wheel", onWheel, { passive: false });
     const observer =

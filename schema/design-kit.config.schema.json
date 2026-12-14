@@ -81,6 +81,10 @@
           "type": "string",
           "minLength": 1,
           "description": "r2: your Cloudflare account id (letters and digits). The endpoint https://<accountId>.r2.cloudflarestorage.com and region auto follow from it."
+        },
+        "canvas": {
+          "type": "boolean",
+          "description": "s3 and r2: true also publishes the kit canvas (a static site: every screen, grouped, with its states, and the components) to <prefix>/<branch>/canvas/ on each design-kit upload, as upload --canvas does. Serve that folder from the bucket (an R2 custom domain, or S3 static hosting) to share it."
         }
       }
     },
@@ -294,6 +298,52 @@
           "type": "object",
           "description": "Slots for a layout the detector reports, replacing `slots` there.",
           "additionalProperties": { "$ref": "#/$defs/slots" }
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Where this page sits on the kit canvas (`design-kit canvas --kit`), such as \"Core Workspace\" or \"Settings\". Recorded on its routes.json rows as `group`. Default: no group (the canvas lists it under Screens)."
+        },
+        "states": {
+          "type": "object",
+          "description": "More captures of this page in named states, such as loading, empty and error. Each is captured at every width as route:<name>:<state>@<width>, with `basePage` and `state` on its routes.json row; the page itself stays route:<name>@<width>. A state name is lower case letters, digits and dashes, and not \"default\".",
+          "additionalProperties": { "$ref": "#/$defs/pageState" }
+        },
+        "$comment": {
+          "type": "string",
+          "description": "A note for people editing the config; ignored."
+        }
+      }
+    },
+    "pageState": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One state of a page. Everything is optional: with nothing set, the page's own path and ready selector are used and only the hooks tell the states apart.",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The state's name on the canvas. Default: the state's key, capitalized."
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "The URL path for this state instead of the page's."
+        },
+        "query": {
+          "type": "object",
+          "description": "Query parameters added to the path, such as { \"state\": \"empty\" }.",
+          "additionalProperties": { "type": "string" }
+        },
+        "ready": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A selector visible once this state has rendered, instead of the page's `ready`."
+        },
+        "hook": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A key for your hooks module: `hooks.page(page, { ...info, state })` gets `state` as { name, hook, path, query, ready }, so it can mock a slow or failing request for this state."
         }
       }
     },

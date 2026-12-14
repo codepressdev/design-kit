@@ -629,3 +629,99 @@ test("init --workflow-only --force --storage sets the key in an existing config 
   assert.equal(bad.code, 2);
   assert.match(bad.output, /--storage takes github, codepress, s3, r2/);
 });
+
+test("init scaffolds a group and a starter for states on the home page, and the config validates once its TODOs are filled", async () => {
+  const root = storybookRepo();
+  assert.equal((await cli(["init", "--root", root])).code, 0);
+  const file = join(root, "design-kit.config.json");
+  const config = readJson(file);
+  const [home] = config.pages.pages;
+  assert.equal(home.group, "Main");
+  assert.equal(home.states, undefined);
+  assert.match(home.$comment, /"states": \{ "loading": \{ "query"/);
+  // The starter, as its comment spells it, is a valid states object.
+  const starter = JSON.parse(
+    `{${/("states": \{.*\})\. A state/.exec(home.$comment)[1]}}`,
+  );
+  const filled = structuredClone(config);
+  filled.pages.pages[0] = {
+    ...home,
+    ...starter,
+    ready: "main h1",
+    slots: { main: ["main"] },
+  };
+  const resolved = resolveConfig(filled, file);
+  assert.deepEqual(Object.keys(resolved.pages.pages[0].states), [
+    "loading",
+    "empty",
+    "error",
+  ]);
+});
+
+test("init --pages adds a GitHub Pages deploy of the kit canvas; --workflow-only --pages adds it to an existing setup", async () => {
+  const root = storybookRepo();
+  const result = await cli(["init", "--root", root, "--pages"]);
+  assert.equal(result.code, 0, result.output);
+  const workflow = workflowOf(root);
+  assert.deepEqual(Object.keys(workflow.jobs), [
+    "check",
+    "build",
+    "cleanup",
+    "pages",
+  ]);
+  const build = workflow.jobs.build;
+  assert.deepEqual(build.outputs, {
+    "artifact-id": "${{ steps.upload.outputs.artifact-id }}",
+    canvas: "${{ steps.canvas.outputs.built }}",
+  });
+  const site = build.steps.find((step) => step.id === "canvas");
+  assert.equal(site.if, "hashFiles('design-kit/manifest.json') != ''");
+  assert.match(
+    site.run,
+    /design-kit canvas build --kit "\$GITHUB_WORKSPACE\/design-kit" --config "\$CONFIG" --out "\$RUNNER_TEMP\/kit-canvas"/,
+  );
+  const [upload] = stepsUsing(workflow, /^actions\/upload-pages-artifact@/);
+  assert.equal(upload.with.path, "${{ runner.temp }}/kit-canvas");
+  // Only the deploy job may write Pages, and nothing else is widened.
+  const pages = workflow.jobs.pages;
+  assert.equal(pages.needs, "build");
+  assert.equal(pages.if, "needs.build.outputs.canvas == 'true'");
+  assert.deepEqual(pages.permissions, { pages: "write", "id-token": "write" });
+  assert.equal(pages.environment.name, "github-pages");
+  assert.equal(pages.steps[0].uses, "actions/deploy-pages@v4");
+  assert.deepEqual(workflow.permissions, { contents: "read" });
+  assert.equal(build.permissions, undefined);
+  assert.match(result.output, /GitHub Pages: turn Pages on/);
+
+  // A codepress-stored repository keeps its own build permissions.
+  const stored = storybookRepo();
+  assert.equal(
+    (await cli(["init", "--root", stored, "--storage", "codepress", "--pages"]))
+      .code,
+    0,
+  );
+  const storedFlow = workflowOf(stored);
+  assert.deepEqual(storedFlow.jobs.build.outputs, {
+    canvas: "${{ steps.canvas.outputs.built }}",
+  });
+  assert.deepEqual(storedFlow.jobs.build.permissions, {
+    contents: "read",
+    "id-token": "write",
+  });
+
+  // Without --pages, no Pages job; then --workflow-only --pages adds it.
+  const later = storybookRepo();
+  assert.equal((await cli(["init", "--root", later])).code, 0);
+  assert.equal("pages" in workflowOf(later).jobs, false);
+  const rewrite = await cli([
+    "init",
+    "--root",
+    later,
+    "--workflow-only",
+    "--force",
+    "--pages",
+  ]);
+  assert.equal(rewrite.code, 0, rewrite.output);
+  assert.ok("pages" in workflowOf(later).jobs);
+  assert.match(rewrite.output, /GitHub Pages: turn Pages on/);
+});

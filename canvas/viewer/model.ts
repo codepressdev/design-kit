@@ -103,6 +103,9 @@ export interface ViewerConfig {
   /** An export's page runtimes (JSX, Mermaid), each once, by name. */
   runtimes?: Record<string, string>;
   exportedAt?: string;
+  /** A kit canvas (#30659): where its `canvas-index.json` is, relative to
+   *  this page (`design-kit canvas --kit`, or a static kit site). */
+  kit?: { index: string };
 }
 
 export const EMPTY_STATE: ViewerState = {

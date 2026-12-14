@@ -41,6 +41,7 @@
     "./canvas/canvas.css": "./dist/canvas/canvas.css",
     "./canvas/src/*": "./canvas/src/*",
     "./schema.json": "./schema/design-kit.config.schema.json",
+    "./canvas-index.schema.json": "./schema/canvas-index.schema.json",
     "./package.json": "./package.json"
   },
   "files": [

@@ -194,7 +194,7 @@ function CopyPageLink({ url, title }: { url: string; title: string }) {
 }
 
 /** One page alone, over the canvas: Open on its label. */
-function PageAlone({
+export function PageAlone({
   page,
   doc,
   onClose,

@@ -921,3 +921,213 @@ body {
   align-items: center;
   justify-content: center;
 }
+
+/* ── The kit canvas (#30659) ──────────────────────────────────────────── */
+
+/* The bar: the kit's name, branch and commit shrink (each cut with an
+   ellipsis) before the filter or Share move; nothing wraps or spills. */
+.cpv-kit-bar {
+  gap: 8px;
+}
+
+.cpv-kit-chip {
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border: 1px solid var(--cpv-border);
+  border-radius: 6px;
+  background: var(--cpv-muted);
+  font-size: 12px;
+}
+
+.cpv-kit-branch {
+  max-width: 160px;
+  color: var(--cpv-muted-foreground);
+  background: transparent;
+}
+
+.cpv-kit-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklab, oklch(0.72 0.17 150) 40%, transparent);
+  background: color-mix(in oklab, oklch(0.72 0.17 150) 10%, transparent);
+  color: color-mix(in oklab, oklch(0.5 0.14 150) 100%, var(--cpv-foreground));
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.cpv-kit-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.cpv-kit-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: oklch(0.66 0.17 150);
+  flex-shrink: 0;
+}
+
+/* A newer kit just arrived: the chip says so in its own green, a ring
+   round the dot; the warning colour is kept for failures. */
+.cpv-kit-status--new .cpv-kit-dot {
+  box-shadow: 0 0 0 3px
+    color-mix(in oklab, oklch(0.66 0.17 150) 30%, transparent);
+}
+
+.cpv-kit-search {
+  width: 200px;
+  min-width: 120px;
+  flex: 0 1 200px;
+  height: 28px;
+}
+
+/* The controls: Surface, widths and theme at the start, the Global State
+   and the zoom at the end. A row too narrow for them wraps between groups,
+   never inside one. */
+.cpv-kitbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--cpv-border);
+  background: var(--cpv-card);
+  min-width: 0;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 20;
+}
+
+.cpv-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--cpv-border);
+  border-radius: 8px;
+  background: var(--cpv-muted);
+  flex-shrink: 0;
+}
+
+.cpv-segment {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cpv-muted-foreground);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cpv-segment:hover {
+  color: var(--cpv-foreground);
+}
+
+.cpv-segment[aria-pressed="true"] {
+  background: var(--cpv-card);
+  color: var(--cpv-foreground);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+.cpv-segment:focus-visible {
+  outline: 2px solid var(--cpv-ring);
+  outline-offset: 1px;
+}
+
+.cpv-kit-states {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cpv-kit-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--cpv-muted-foreground);
+  white-space: nowrap;
+}
+
+/* The state pills scroll sideways in their own rail when they do not fit. */
+.cpv-kit-rail {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.cpv-kit-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.cpv-kit-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cpv-kit .cpv-banner svg {
+  flex-shrink: 0;
+  color: var(--cpv-warning);
+}
+
+/* A phone: the name and Share on the first line, the Global State first
+   below it, the other controls after it in the same scrolling rail. */
+@media (max-width: 639.98px) {
+  .cpv-kit-bar .cpv-name,
+  .cpv-kit-branch,
+  .cpv-kit-search {
+    display: none;
+  }
+  .cpv-kit-status {
+    max-width: 40vw;
+  }
+  .cpv-kitbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 6px 12px 8px;
+  }
+  .cpv-kitbar::-webkit-scrollbar {
+    display: none;
+  }
+  .cpv-kit-states {
+    order: -1;
+    flex-shrink: 0;
+  }
+  .cpv-kit-label,
+  .cpv-kit-gap,
+  .cpv-kit-zoom {
+    display: none;
+  }
+  .cpv-kit-rail {
+    overflow: visible;
+  }
+}
+
+@media (pointer: coarse) {
+  .cpv-segment {
+    height: 32px;
+  }
+}

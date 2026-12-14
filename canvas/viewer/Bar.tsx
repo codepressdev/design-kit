@@ -642,7 +642,7 @@ function otherPanelOpen(own: HTMLElement | null): boolean {
   );
 }
 
-function ShareControl({
+export function ShareControl({
   config,
   state,
   status,
