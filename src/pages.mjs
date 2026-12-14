@@ -175,6 +175,52 @@ export function cssUrls(cssText, base) {
   return out;
 }
 
+/** react-native-web's empty rule that opens one of its ordered groups. */
+const STYLE_GROUP = /^\[stylesheet-group="(-?\d+(?:\.\d+)?)"\]\s*\{\s*\}$/;
+
+/**
+ * `sheets` with every react-native-web sheet of one media merged into one, in
+ * the place of the first: its groups in numeric order, each group's rules in
+ * the order captures first met them.
+ */
+function mergeStyleGroups(sheets) {
+  const merged = new Map();
+  const out = [];
+  for (const sheet of sheets) {
+    if (!sheet.rules.some((rule) => STYLE_GROUP.test(rule))) {
+      out.push(sheet);
+      continue;
+    }
+    let target = merged.get(sheet.media);
+    if (!target) {
+      target = { media: sheet.media, groups: new Map(), seen: new Set() };
+      merged.set(sheet.media, target);
+      out.push(target);
+    }
+    // Rules before the first marker (none, in react-native-web's own sheet)
+    // keep their place ahead of every group.
+    let group = -Infinity;
+    for (const rule of sheet.rules) {
+      const marker = rule.match(STYLE_GROUP);
+      if (marker) group = Number(marker[1]);
+      if (!target.groups.has(group)) target.groups.set(group, []);
+      if (target.seen.has(rule)) continue;
+      target.seen.add(rule);
+      target.groups.get(group).push(rule);
+    }
+  }
+  return out.map((sheet) =>
+    sheet.groups
+      ? {
+          media: sheet.media,
+          rules: [...sheet.groups.entries()]
+            .sort(([a], [b]) => a - b)
+            .flatMap(([, rules]) => rules),
+        }
+      : sheet,
+  );
+}
+
 /**
  * Accumulates sheets across pages into one ordered, deduplicated stylesheet
  * whose bytes do not depend on load timing.
@@ -187,6 +233,13 @@ export function cssUrls(cssText, base) {
  * timing, so their place in `document.styleSheets` varies between two
  * captures of one commit. A rule already emitted by an earlier sheet, in that
  * final order, is not repeated.
+ *
+ * react-native-web's sheet is the exception: it orders its rules in numbered
+ * groups, each opened by an empty `[stylesheet-group="N"]{}` rule, and a later
+ * group overrides an earlier one (paddingLeft over paddingHorizontal). Pages
+ * that create styles lazily each hold a different set of rules, so their
+ * sheets (one media at a time) are merged group by group: a rule only one page
+ * inserted lands in its own group, never after another page's later groups.
  */
 export class CssCollector {
   linked = new Map();
@@ -207,12 +260,12 @@ export class CssCollector {
   }
 
   toString() {
-    const ordered = [
+    const ordered = mergeStyleGroups([
       ...this.linked.values(),
       ...[...this.inline.entries()]
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([, sheet]) => sheet),
-    ];
+    ]);
     const seenRules = new Set();
     const chunks = [];
     for (const { media, rules } of ordered) {

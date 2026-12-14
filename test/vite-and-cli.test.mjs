@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -40,6 +41,7 @@ import {
   writeRedlinePacket,
 } from "../src/annotate/fix-receiver.mjs";
 import { createNextFixHandler, getNextAnnotatorScript } from "../src/next.mjs";
+import { resolveStaticFile } from "../src/serve.mjs";
 import { designKitAnnotate, getAnnotatorScriptHtml } from "../src/vite.mjs";
 import { TestDeadlineError, withTestDeadline } from "./helpers/deadline.mjs";
 
@@ -831,5 +833,43 @@ test("CLI `design-kit annotate <url> --no-open` starts proxy and exits cleanly o
     if (child.exitCode === null) child.kill("SIGKILL");
     await upstream.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("design-kit serve answers an Expo export's routes: the file, <path>.html, <path>/index.html, else index.html for a path with no extension", () => {
+  const root = makeTempDir("dk-serve-");
+  try {
+    mkdirSync(join(root, "blog"), { recursive: true });
+    mkdirSync(join(root, "_expo"), { recursive: true });
+    for (const file of [
+      "index.html",
+      "about.html",
+      "blog/index.html",
+      "_expo/entry.js",
+    ])
+      writeFileSync(join(root, file), file);
+    const at = (path) => {
+      const file = resolveStaticFile(root, path);
+      return (
+        file &&
+        file
+          .slice(root.length + 1)
+          .split("\\")
+          .join("/")
+      );
+    };
+    assert.equal(at("/"), "index.html");
+    assert.equal(at("/about"), "about.html");
+    assert.equal(at("/blog"), "blog/index.html");
+    assert.equal(at("/_expo/entry.js"), "_expo/entry.js");
+    // A single-page app's route, and a missing asset.
+    assert.equal(at("/settings/profile"), "index.html");
+    assert.equal(at("/_expo/missing.js"), null);
+    // Never a file outside the folder.
+    assert.equal(at("/../outside.txt"), null);
+    assert.equal(at("/%2e%2e/outside.txt"), null);
+    assert.equal(at("/%E0%A4%A"), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

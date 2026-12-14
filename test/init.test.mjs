@@ -725,3 +725,153 @@ test("init --pages adds a GitHub Pages deploy of the kit canvas; --workflow-only
   assert.ok("pages" in workflowOf(later).jobs);
   assert.match(rewrite.output, /GitHub Pages: turn Pages on/);
 });
+
+/** An Expo app's package.json: its web packages unless `web` is false. */
+const expoPackage = ({ web = true, ...extra } = {}) => ({
+  name: "pocket",
+  main: "expo-router/entry",
+  scripts: { start: "expo start", web: "expo start --web" },
+  dependencies: {
+    expo: "~58.1.3",
+    "expo-router": "~58.0.11",
+    react: "19.3.0",
+    "react-native": "0.88.2",
+    ...(web ? { "react-dom": "19.3.0", "react-native-web": "0.22.0" } : {}),
+  },
+  ...extra,
+});
+
+test("init on an Expo app proposes its static web export, served by design-kit serve, at 390x844", async () => {
+  const root = repo({
+    "package.json": expoPackage({ packageManager: "pnpm@9.15.0" }),
+    "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+    "app/index.tsx": "export default function Home() { return null; }",
+    "app.json": '{ "expo": { "web": { "output": "static" } } }',
+  });
+  const result = await cli(["init", "--root", root]);
+  assert.equal(result.code, 0, result.output);
+  const file = join(root, "design-kit.config.json");
+  const config = readJson(file);
+  assert.equal(
+    config.pages.startCommand,
+    "pnpm exec expo export --platform web && design-kit serve dist --port 8090",
+  );
+  assert.equal(config.pages.waitUrl, "http://127.0.0.1:8090/");
+  assert.deepEqual(config.pages.widths, [{ width: 390, height: 844 }]);
+  assert.deepEqual(config.watch.slice(0, 3), [
+    "app",
+    "app.json",
+    "package.json",
+  ]);
+  assert.match(config.pages.pages[0].ready, /^TODO: .*\[data-testid=/);
+  assert.match(config.pages.pages[0].slots.main[0], /^TODO: .*\[data-testid=/);
+  resolveConfig(structuredClone(config), file);
+  assert.match(
+    result.output,
+    /Framework\s+Expo in \. \(static web export at 390x844\)/,
+  );
+  assert.match(result.output, /not iOS or Android: no native chrome/);
+
+  // In a workspace, the export runs in the app's folder.
+  const mono = repo({
+    "package.json": {
+      name: "mono",
+      private: true,
+      packageManager: "pnpm@9.15.0",
+    },
+    "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+    "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+    "apps/mobile/package.json": expoPackage(),
+  });
+  assert.equal((await cli(["init", "--root", mono])).code, 0);
+  assert.equal(
+    readJson(join(mono, "design-kit.config.json")).pages.startCommand,
+    "cd apps/mobile && pnpm exec expo export --platform web && design-kit serve dist --port 8090",
+  );
+});
+
+test("init on an Expo app without react-native-web names what to add and writes no pages section", async () => {
+  const root = repo({
+    "package.json": expoPackage({
+      web: false,
+      dependencies: {
+        expo: "~58.1.3",
+        "expo-router": "~58.0.11",
+        react: "19.3.0",
+        "react-dom": "19.3.0",
+        "react-native": "0.88.2",
+      },
+    }),
+    "package-lock.json": "{}",
+    "components/Card.tsx": "export const Card = () => null;",
+  });
+  const result = await cli(["init", "--root", root]);
+  assert.equal(result.code, 0, result.output);
+  const file = join(root, "design-kit.config.json");
+  const config = readJson(file);
+  assert.equal(config.pages, undefined);
+  // The components still make it a config that loads.
+  assert.deepEqual(config.components.include, ["components/**/*.{tsx,jsx}"]);
+  resolveConfig(structuredClone(config), file);
+  assert.match(
+    result.output,
+    /Framework\s+Expo in \. \(no web support: react-native-web missing\)/,
+  );
+  assert.match(
+    result.output,
+    /Expo: the app has no web support, so design-kit\.config\.json has no pages section\. Add react-native-web \(`npx expo install react-native-web`\)/,
+  );
+  assert.doesNotMatch(result.output, /Pages: replace the TODO selectors/);
+  assert.doesNotMatch(
+    result.output,
+    /the pages are the app's static web export/,
+  );
+  // The workflow skips page capture for a config without pages.
+  const workflow = readFileSync(
+    join(root, ".github/workflows/design-kit.yml"),
+    "utf8",
+  );
+  assert.match(
+    workflow,
+    /if ! grep -Eq '"pages"\[\[:space:\]\]\*:' "\$CONFIG"; then\n\s+echo "design-kit\.config\.json has no pages section/,
+  );
+
+  // With nothing else to capture either, init writes nothing and says why.
+  const bare = repo({
+    "package.json": expoPackage({ web: false }),
+    "package-lock.json": "{}",
+  });
+  const refused = await cli(["init", "--root", bare]);
+  assert.equal(refused.code, 1);
+  assert.match(
+    refused.output,
+    /no web support.*Add react-native-web and react-dom \(`npx expo install react-native-web react-dom`\).*Nothing was written\./,
+  );
+  assert.deepEqual(Object.keys(snapshot(bare)).sort(), [
+    "package-lock.json",
+    "package.json",
+  ]);
+});
+
+test("a Vite app that lists react-native-web but not expo is still Vite", async () => {
+  const root = repo({
+    "package.json": {
+      name: "rnw-vite",
+      scripts: { dev: "vite" },
+      dependencies: {
+        react: "19.3.0",
+        "react-dom": "19.3.0",
+        "react-native-web": "0.22.0",
+      },
+      devDependencies: { vite: "^6.0.0" },
+    },
+    "package-lock.json": "{}",
+  });
+  const result = await cli(["init", "--root", root]);
+  assert.equal(result.code, 0, result.output);
+  const config = readJson(join(root, "design-kit.config.json"));
+  assert.equal(config.pages.startCommand, "npm run dev");
+  assert.equal(config.pages.waitUrl, "http://localhost:5173/");
+  assert.equal(config.pages.widths, undefined);
+  assert.match(result.output, /Framework\s+Vite in \.\n/);
+});

@@ -1,0 +1,7 @@
+{
+  "expo": {
+    "name": "design-kit-expo-web-fixture",
+    "slug": "design-kit-expo-web-fixture",
+    "web": { "output": "single" }
+  }
+}

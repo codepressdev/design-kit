@@ -62,6 +62,10 @@ const USAGE = `usage: design-kit <command> [options]
                     compile and smoke-check a stateful JS preview bundle
       [--config <file>] [--out <dir>] [--root <dir>] [--interactive]
       [--no-interactive] [--only <id,...>] [--timeout <ms>]
+  serve <dir>       serve a static web build (an Expo app's
+                    \`expo export --platform web\` output) for capture pages:
+                    <path>, <path>.html, <path>/index.html, else index.html
+      [--port <n>] [--host <h>]   default 127.0.0.1:8090
   annotate [<url>]  attach live in-app annotation and Send to Fix to a running
                     local server (zero code changes); writes .design-kit/redlines/
                     and optionally spawns a local coding agent
@@ -542,6 +546,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       const config = loadConfig(options.config);
       console.log(`${config.file}: valid (version 1)`);
       return 0;
+    }
+    if (command === "serve") {
+      const { serveCommand } = await import("./serve.mjs");
+      return await serveCommand(argv.slice(1));
     }
     if (command === "capture" && sub === "stories")
       return await captureStories(rest);

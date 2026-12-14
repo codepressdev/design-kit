@@ -1,0 +1,17 @@
+{
+  "name": "design-kit-expo-web-fixture",
+  "private": true,
+  "main": "index.js",
+  "description": "A minimal Expo app (react-native-web, no CodePress code) whose static web export, in ./build, the package's browser tests capture. Kept as package.fixture.json, never package.json, so no package manager or Expo tool in this repository ever resolves react-native-web or expo from it; ./build.sh copies it to package.json in a scratch folder and rebuilds.",
+  "scripts": {
+    "export": "expo export --platform web --output-dir build"
+  },
+  "dependencies": {
+    "@expo/metro-runtime": "~58.0.10",
+    "expo": "~58.1.3",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "react-native": "0.88.2",
+    "react-native-web": "0.22.0"
+  }
+}

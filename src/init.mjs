@@ -222,6 +222,17 @@ function storybookIn(dir, repoRoot) {
   };
 }
 
+/**
+ * An Expo app's pages: its static web export (react-native-web), served by
+ * `design-kit serve`, at phone width. Needs react-native-web and react-dom.
+ */
+const EXPO = {
+  port: 8090,
+  out: "dist",
+  web: ["react-native-web", "react-dom"],
+  width: { width: 390, height: 844 },
+};
+
 const FRAMEWORKS = [
   { name: "Next.js", deps: ["next"], port: 3000, configs: ["next.config"] },
   {
@@ -237,14 +248,36 @@ const FRAMEWORKS = [
     port: 3000,
     configs: [],
   },
+  // Before Vite: an Expo app may list vite too. `expo` alone is also a native
+  // library's dev dependency, so an app has expo-router or react-native-web.
+  {
+    name: "Expo",
+    deps: ["expo"],
+    with: ["expo-router", "react-native-web"],
+    port: EXPO.port,
+    configs: [],
+  },
   { name: "Vite", deps: ["vite"], port: 5173, configs: ["vite.config"] },
 ];
 
 function frameworkIn(dir) {
   const all = deps(readJson(join(dir, "package.json")));
-  return FRAMEWORKS.find((framework) =>
-    framework.deps.some((name) => name in all),
+  return FRAMEWORKS.find(
+    (framework) =>
+      framework.deps.some((name) => name in all) &&
+      (!framework.with || framework.with.some((name) => name in all)),
   );
+}
+
+/** The web packages an Expo app still needs for `expo export --platform web`. */
+function expoWebMissing(dir) {
+  const all = deps(readJson(join(dir, "package.json")));
+  return EXPO.web.filter((name) => !(name in all));
+}
+
+/** Exports the Expo app in `dir` for the web and serves the export. */
+function expoStartCommand(pm, dir) {
+  return `${dir ? `cd ${posix(dir)} && ` : ""}${execBin(pm)} expo export --platform web && design-kit serve ${EXPO.out} --port ${EXPO.port}`;
 }
 
 function scriptsIn(dir) {
@@ -329,6 +362,11 @@ function playwrightOf(project, repoRoot) {
 
 /** The app's local URL: a Playwright baseURL, a configured port, or the framework's default. */
 function appUrlOf(project, appDir, framework, repoRoot) {
+  if (framework?.name === "Expo")
+    return {
+      url: `http://127.0.0.1:${EXPO.port}/`,
+      source: "design-kit serve",
+    };
   for (const dir of [...new Set([project, appDir, repoRoot])]) {
     for (const entry of safeReaddir(dir)) {
       if (!/^playwright\.config\.(m?[jt]s|cjs)$/.test(entry.name)) continue;
@@ -490,11 +528,21 @@ export function detectProject(root) {
   }
   const framework = app?.framework ?? frameworkIn(project) ?? null;
   const appDir = app?.dir ?? project;
+  const expoMissing =
+    framework?.name === "Expo" ? expoWebMissing(appDir) : null;
 
   const pm = packageManagerOf(project, repoRoot);
   const rootScript = devScriptName(scriptsIn(project));
   let dev = null;
-  if (rootScript && !/storybook/.test(scriptsIn(project)[rootScript]))
+  // Expo's dev server is Metro; the kit captures the static web export.
+  if (expoMissing) {
+    if (!expoMissing.length)
+      dev = {
+        dir: appDir,
+        script: null,
+        command: expoStartCommand(pm, relative(project, appDir)),
+      };
+  } else if (rootScript && !/storybook/.test(scriptsIn(project)[rootScript]))
     dev = {
       dir: project,
       script: rootScript,
@@ -518,7 +566,13 @@ export function detectProject(root) {
     workspaces,
     storybook,
     otherStorybooks: storybooks.slice(1).map((sb) => sb.dir),
-    framework: framework ? { name: framework.name, dir: appDir } : null,
+    framework: framework
+      ? {
+          name: framework.name,
+          dir: appDir,
+          ...(expoMissing ? { missing: expoMissing } : {}),
+        }
+      : null,
     packageManager: pm,
     dev,
     appUrl: appUrlOf(project, appDir, framework, repoRoot),
@@ -607,6 +661,9 @@ const ROOT_UI_DIRS = new Set([
 const ROOT_STYLE_DIRS = new Set(["design-tokens", "styles", "theme", "tokens"]);
 const UI_CONFIG_FILE =
   /^(tailwind|postcss|vite|next|astro|remix|svelte|nuxt|uno|panda)\.config\.[cm]?[jt]s$/;
+/** An Expo app's root component and app config, at its package root. */
+const EXPO_ROOT_FILE =
+  /^(App\.[cm]?[jt]sx?|app\.json|app\.config\.[cm]?[jt]s)$/;
 
 /**
  * What to watch for one package folder: the folder itself, or, when the
@@ -622,6 +679,7 @@ function packageWatch(dir, repoRoot) {
     else if (
       entry.isFile() &&
       (UI_CONFIG_FILE.test(entry.name) ||
+        EXPO_ROOT_FILE.test(entry.name) ||
         entry.name === "package.json" ||
         entry.name === "index.html")
     )
@@ -722,27 +780,35 @@ export function buildConfig(found, storage) {
         : {}),
     };
   }
-  config.pages = {
-    startCommand:
-      found.dev?.command ?? `${TODO}: the command that starts the app`,
-    waitUrl: found.appUrl.url,
-    pages: [
-      {
-        name: "home",
-        title: "Home",
-        path: "/",
-        // The kit canvas shows each group's screens together.
-        group: "Main",
-        $comment: STATES_STARTER,
-        ready: `${TODO}: a selector that shows once the page has its content, such as "main h1"`,
-        slots: {
-          main: [
-            `${TODO}: the selector of the page's main content region, such as "main"`,
-          ],
+  const expo = found.framework?.name === "Expo";
+  // An Expo app without its web packages has no web export to capture yet.
+  if (!found.framework?.missing?.length)
+    config.pages = {
+      startCommand:
+        found.dev?.command ?? `${TODO}: the command that starts the app`,
+      waitUrl: found.appUrl.url,
+      ...(expo ? { widths: [EXPO.width] } : {}),
+      pages: [
+        {
+          name: "home",
+          title: "Home",
+          path: "/",
+          // The kit canvas shows each group's screens together.
+          group: "Main",
+          $comment: STATES_STARTER,
+          ready: expo
+            ? `${TODO}: a selector that shows once the screen has its content, such as a testID: [data-testid="home-screen"]`
+            : `${TODO}: a selector that shows once the page has its content, such as "main h1"`,
+          slots: {
+            main: [
+              expo
+                ? `${TODO}: the selector of the screen's main content region, such as a testID: [data-testid="main"]`
+                : `${TODO}: the selector of the page's main content region, such as "main"`,
+            ],
+          },
         },
-      },
-    ],
-  };
+      ],
+    };
   if (found.components?.include?.length) {
     config.components = {
       include: found.components.include,
@@ -1103,7 +1169,9 @@ ${storiesStep}
           DESIGN_KIT_USERNAME: \${{ secrets.DESIGN_KIT_USERNAME }}
           DESIGN_KIT_PASSWORD: \${{ secrets.DESIGN_KIT_PASSWORD }}
         run: |
-          if grep -q '"${TODO}' "$CONFIG"; then
+          if ! grep -Eq '"pages"[[:space:]]*:' "$CONFIG"; then
+            echo "${at(CONFIG_NAME)} has no pages section, so no pages were captured."
+          elif grep -q '"${TODO}' "$CONFIG"; then
             echo "::warning title=Design kit::${at(CONFIG_NAME)} still has ${TODO} page settings, so no pages were captured. Fill them in, or remove the pages section."
           else
             design-kit capture pages --config "$CONFIG"
@@ -1273,7 +1341,7 @@ function describe(found) {
     [
       "Framework",
       found.framework
-        ? `${found.framework.name} in ${rel(found.framework.dir)}`
+        ? `${found.framework.name} in ${rel(found.framework.dir)}${found.framework.missing ? (found.framework.missing.length ? ` (no web support: ${found.framework.missing.join(" and ")} missing)` : " (static web export at 390x844)") : ""}`
         : "not recognized (other)",
     ],
     [
@@ -1331,10 +1399,21 @@ function todo(found, storage, { pages = false } = {}) {
     items.push(
       `Storybook ${sb.version}: captures are supported for Storybook 7, 8 and 9 static builds; check that \`capture stories\` works, or use page capture.`,
     );
-  items.push(
-    `Pages: replace the ${TODO} selectors in ${CONFIG_NAME} (pages[].ready and slots.main), add the app's main screens with a "group" each, and check startCommand and waitUrl. Until then the workflow skips page capture. The home page's $comment shows how to capture its loading, empty and error states too.`,
-  );
-  if (!found.dev)
+  const missing = found.framework?.missing;
+  if (missing?.length)
+    items.push(
+      `Expo: the app has no web support, so ${CONFIG_NAME} has no pages section. Add ${missing.join(" and ")} (\`npx expo install ${missing.join(" ")}\`), check that \`npx expo export --platform web\` builds, then run init --force again to add the pages.`,
+    );
+  else
+    items.push(
+      `Pages: replace the ${TODO} selectors in ${CONFIG_NAME} (pages[].ready and slots.main), add the app's main screens with a "group" each, and check startCommand and waitUrl. Until then the workflow skips page capture. The home page's $comment shows how to capture its loading, empty and error states too.`,
+    );
+  if (missing) {
+    if (!missing.length)
+      items.push(
+        "Expo: the pages are the app's static web export (react-native-web) at 390x844, not iOS or Android: no native chrome, no simulator. A testID renders as data-testid, so name the ready selector and slots by testID.",
+      );
+  } else if (!found.dev)
     items.push(
       "No dev or start script found: set pages.startCommand to the command that serves the app.",
     );
@@ -1472,6 +1551,13 @@ export function init({
   const found = detectProject(root);
   if (workflowOnly)
     return initWorkflowOnly(found, { dryRun, force, log, storage, pages });
+  // An Expo app without its web packages, and nothing else to capture: a
+  // config with no section would not load, so nothing is written.
+  const missing = found.framework?.missing;
+  if (missing?.length && !found.storybook && !found.components)
+    throw new InitError(
+      `this Expo app has no web support, so there is nothing to capture yet. Add ${missing.join(" and ")} (\`npx expo install ${missing.join(" ")}\`), check that \`npx expo export --platform web\` builds, then run init again. Nothing was written.`,
+    );
   const plan = planInit(found, storage, { pages });
   if (!force) {
     const config = join(found.project, CONFIG_NAME);

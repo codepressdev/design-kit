@@ -1,8 +1,9 @@
 /**
  * The captures against real inputs, in Chromium: a Storybook 8 static build
  * of a small React + Vite project (../fixtures/storybook-react, built into
- * ../fixtures/storybook-react/build), and a small signed-in app
- * (../fixtures/static-app). Run with `pnpm test:browser`; it needs
+ * ../fixtures/storybook-react/build), a small signed-in app
+ * (../fixtures/static-app), and an Expo app's react-native-web export
+ * (../fixtures/expo-web, built into ../fixtures/expo-web/build). Run with `pnpm test:browser`; it needs
  * Playwright's Chromium (`pnpm exec playwright install chromium`).
  */
 import assert from "node:assert/strict";
@@ -18,7 +19,9 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, mock, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { chromium } from "@playwright/test";
 
 import { main } from "../../src/cli.mjs";
 import { run } from "../../src/kit.mjs";
@@ -566,4 +569,136 @@ test("a retry whose deadline has passed is skipped, and the story that timed out
       .map((row) => [row.id, row.reason, row.attempts]),
     [["story:hostile-card--busy@1280", "timeout", undefined]],
   );
+});
+
+test("an Expo react-native-web export captures through design-kit serve, keeps its late and grouped class rules, and composes with them", async () => {
+  const out = join(scratch, "expo-kit");
+  const port = await freePort();
+  const bin = fileURLToPath(
+    new URL("../../bin/design-kit.mjs", import.meta.url),
+  );
+  const main = ['[data-testid="main"]'];
+  const config = writeConfig("expo", {
+    version: 1,
+    pages: {
+      startCommand: `"${process.execPath}" "${bin}" serve "${join(fixture("expo-web"), "build")}" --port ${port}`,
+      waitUrl: `http://127.0.0.1:${port}/`,
+      widths: [{ width: 390, height: 844 }],
+      timeoutMs: 10000,
+      pages: [
+        // Each ready selector is a testID, which react-native-web renders
+        // as data-testid, on what each screen renders after first paint.
+        {
+          name: "home",
+          path: "/",
+          ready: '[data-testid="synced"]',
+          slots: { main },
+        },
+        {
+          name: "settings",
+          path: "/settings",
+          ready: '[data-testid="settings-card"]',
+          slots: { main },
+        },
+      ],
+    },
+  });
+  const result = await cli([
+    "capture",
+    "pages",
+    "--config",
+    config,
+    "--out",
+    out,
+    "--no-extract-components",
+  ]);
+  assert.equal(result.code, 0, result.output);
+  assert.deepEqual(readJson(join(out, "gaps.json")), []);
+  const rows = readJson(join(out, "routes.json"));
+  assert.deepEqual(
+    rows.map((row) => [row.id, row.slots]),
+    [
+      ["route:home@390", ["main"]],
+      ["route:settings@390", ["main"]],
+    ],
+  );
+  const home = readFileSync(join(out, rows[0].file), "utf8");
+  assert.match(home, />Inbox</);
+  assert.match(home, />Synced</);
+  assert.match(home, /data-kit-slot="main" data-testid="main"/);
+  assert.doesNotMatch(home, /<script|127\.0\.0\.1/);
+
+  // react-native-web writes every rule with insertRule (its <style> has no
+  // text); the badge's rules were inserted after first paint.
+  const css = readFileSync(join(out, "css/routes.css"), "utf8");
+  assert.match(css, /\.css-[a-z0-9]+ \{ align-content: flex-start;/);
+  assert.match(
+    css,
+    /\.r-[a-z0-9]+ \{ background-color: rgb\(10, 125, 79\); \}/,
+  );
+  // Settings' late paddingHorizontal rule stays in its group, ahead of the
+  // paddingLeft rule of the later group that overrides it.
+  const late = css.indexOf("padding-left: 32px; padding-right: 32px;");
+  assert.ok(late > 0, css);
+  assert.ok(late < css.indexOf('[stylesheet-group="3"]'), css);
+
+  const fragment = join(scratch, "expo-fragment.html");
+  writeFileSync(
+    fragment,
+    '<p data-testid="drafted" data-kit-new>Drafted with the kit</p>',
+  );
+  const composed = (name) => join(scratch, `expo-${name}.html`);
+  for (const [name, args] of [
+    ["home", ["--slot", `main=${fragment}`]],
+    ["settings", []],
+  ]) {
+    const composedResult = await cli([
+      "kit",
+      "compose",
+      "--kit",
+      out,
+      "--frame",
+      `route:${name}@390`,
+      ...args,
+      "--out",
+      composed(name),
+    ]);
+    assert.equal(composedResult.code, 0, composedResult.output);
+  }
+
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+    });
+    await page.goto(pathToFileURL(composed("home")).href);
+    const drawn = await page.evaluate(() => {
+      const style = (selector, property) =>
+        getComputedStyle(document.querySelector(selector))[property];
+      return {
+        drafted: document.querySelector('[data-kit-slot="main"]').innerText,
+        screen: style('[data-testid="home-screen"]', "backgroundColor"),
+        badge: style('[data-testid="synced"]', "backgroundColor"),
+        title: style("h1", "fontSize"),
+      };
+    });
+    assert.deepEqual(drawn, {
+      drafted: "Drafted with the kit",
+      screen: "rgb(246, 247, 249)",
+      badge: "rgb(10, 125, 79)",
+      title: "28px",
+    });
+    await page.goto(pathToFileURL(composed("settings")).href);
+    assert.equal(
+      await page.evaluate(
+        () =>
+          getComputedStyle(
+            document.querySelector('[data-testid="settings-card"]'),
+          ).paddingLeft,
+      ),
+      "4px",
+    );
+  } finally {
+    await browser.close();
+  }
 });

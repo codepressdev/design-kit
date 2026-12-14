@@ -94,6 +94,30 @@ Replace the `TODO`s in `pages`:
 
 The workflow skips page capture while any `TODO` is left.
 
+### React Native and Expo
+
+`init` recognises an Expo app (`expo` with `expo-router` or
+`react-native-web`) and proposes its static web export:
+`startCommand` runs `expo export --platform web` and `design-kit serve dist`,
+`waitUrl` is `http://127.0.0.1:8090/`, and `widths` is 390×844 only.
+
+- When it says the app has no web support, add what it names
+  (`npx expo install react-native-web react-dom`), check that
+  `npx expo export --platform web` builds, and run `init --force` again. Ask
+  the person first when adding web support changes their app.
+- react-native-web renders `testID` as `data-testid` and generates its class
+  names, so write `ready` and the slots as `[data-testid="…"]`. Add a
+  `testID` to each screen's root and its main content region where one is
+  missing; that is the one change to the app this needs.
+- Make `ready` a testID that shows once the screen has its data, not the
+  screen's root: what renders later is missing from the frame.
+- With `web.output: "server"` in `app.json`, replace `design-kit serve dist`
+  with `npx expo serve`; `"static"` and `"single"` work as proposed.
+- Say in the pull request what the frames are not: the web rendering at
+  phone width, with no pixel-exact iOS or Android chrome (status bar,
+  navigation bar, native controls) and no simulator or device screenshots. A
+  screen built on a native-only module shows its web fallback.
+
 ## 4. Signing in
 
 When the pages need a signed-in user:

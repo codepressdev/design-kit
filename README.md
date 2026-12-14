@@ -498,6 +498,46 @@ export returns (`async ({ browser, baseUrl, config }) => state`).
   before `ready` is awaited) or adding checks.
 - `timeoutMs`, `startTimeoutMs`, `fixedTime`.
 
+### React Native and Expo
+
+An Expo app is captured as its web build: `expo export --platform web` turns
+the app into a static site that renders through react-native-web, and
+`design-kit serve` serves that folder while the pages are captured. `init`
+recognises an Expo app (`expo` with `expo-router` or `react-native-web`) and
+proposes:
+
+```json
+"pages": {
+  "startCommand": "npx expo export --platform web && design-kit serve dist --port 8090",
+  "waitUrl": "http://127.0.0.1:8090/",
+  "widths": [{ "width": 390, "height": 844 }],
+  "pages": [{ "name": "home", "path": "/", "ready": "[data-testid=\"home-screen\"]", "slots": { "main": ["[data-testid=\"main\"]"] } }]
+}
+```
+
+- **Web support first.** The export needs `react-native-web` and `react-dom`
+  (`npx expo install react-native-web react-dom`). Without them, `init` names
+  what to add and writes no `pages` section; with nothing else to capture
+  either, it writes nothing.
+- **`design-kit serve <dir> [--port n] [--host h]`** answers `<path>`, then
+  `<path>.html` (an Expo Router static route), then `<path>/index.html`, and
+  sends a path with no extension that matches none of them to `index.html`
+  (a single-page export, `web.output: "single"`). Use `web.output` `"static"`
+  or `"single"`. A `"server"` export renders pages on request, so serve it with
+  `npx expo serve` instead. `design-kit` is on the command's PATH when the
+  capture runs through `npx`, `pnpm exec` or the workflow `init` writes.
+- **Selectors are testIDs.** react-native-web renders `testID` as
+  `data-testid` and generates its class names, so name `ready` and the slots
+  with `[data-testid="…"]`. Pick a `ready` that shows once the screen has its
+  content: the capture keeps every rule react-native-web inserts up to then,
+  including those of styles a screen creates after first paint.
+- **Phone width only.** 390×844 is the default; add widths for a tablet or
+  web layout.
+- **Not in scope.** The frames are the web rendering at phone width: no
+  pixel-exact iOS or Android chrome (status bar, navigation bar, native
+  controls) and no simulator or device screenshots. A screen that uses a
+  native-only module renders whatever its web fallback draws.
+
 ## Commands
 
 ```bash
@@ -515,6 +555,7 @@ design-kit capture stories [--config f] [--out dir] [--storybook-dir dir]
                            [--only id,... | --only-file f] [--base previous-kit]
 design-kit capture pages   [--config f] [--out dir] [--base-url url] [--only name,...]
                            [--ready name=selector] [--screenshots dir] [--timeout ms]
+design-kit serve           dir [--port n] [--host h]
 design-kit annotate [url]  [--agent claude|codex|agy|<cmd>] [--agent-arg arg]
                            [--port n] [--root dir] [--endpoint url] [--no-open]
 design-kit kit info|find|show|compose ...   [--kit dir]

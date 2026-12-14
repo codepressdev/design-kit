@@ -112,6 +112,58 @@ test("CssCollector adds a shared sheet once and orders inline styles by content"
   assert.equal(media.toString(), "@media print {\na{x:1}\n}\n");
 });
 
+test("CssCollector merges react-native-web sheets group by group, so a rule one page inserted late keeps its group's precedence", () => {
+  const same = (rule) => rule;
+  const group = (n) => `[stylesheet-group="${n}"] { }`;
+  // Both pages share the module-level rules; each inserted one more rule
+  // after first paint into group 2.1 (paddingHorizontal), which group 3
+  // (paddingLeft) must still override.
+  const home = {
+    href: null,
+    media: "",
+    rules: [
+      group(1),
+      ".css-view { display: flex; }",
+      group(2.1),
+      ".r-home { padding-top: 4px; padding-bottom: 4px; }",
+      group(3),
+      ".r-pl { padding-left: 4px; }",
+    ],
+  };
+  const settings = {
+    href: null,
+    media: "",
+    rules: [
+      group(1),
+      ".css-view { display: flex; }",
+      group(2.1),
+      ".r-settings { padding-left: 32px; padding-right: 32px; }",
+      group(3),
+      ".r-pl { padding-left: 4px; }",
+    ],
+  };
+  const reset = { href: null, media: "", rules: ["#root { flex: 1; }"] };
+  // Inline sheets sort by content, so the reset ("#root") comes first.
+  const expected = [
+    "#root { flex: 1; }",
+    group(1),
+    ".css-view { display: flex; }",
+    group(2.1),
+    ".r-home { padding-top: 4px; padding-bottom: 4px; }",
+    ".r-settings { padding-left: 32px; padding-right: 32px; }",
+    group(3),
+    ".r-pl { padding-left: 4px; }",
+  ].join("\n");
+  for (const order of [
+    [home, settings],
+    [settings, home],
+  ]) {
+    const collector = new CssCollector();
+    for (const sheet of order) collector.add([sheet, reset], same);
+    assert.equal(collector.toString(), `${expected}\n`);
+  }
+});
+
 test("forbidden strings are found as written, as token segments and escaped", () => {
   const token =
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2lnbmF0dXJlLXZhbHVl";

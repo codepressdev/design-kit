@@ -1,4 +1,5 @@
 test/fixtures/storybook-react/build/
+test/fixtures/expo-web/build/
 test/fixtures/kit/
 dist/
 # Local builds of the README demo (docs/media/README.md), never committed.

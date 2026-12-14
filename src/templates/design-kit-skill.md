@@ -203,6 +203,20 @@ Add the staleness line from step 2 when it applies. For other widths, compose
 the capture on the same side of the breakpoint and say that layout decided in
 script stays as captured.
 
+## React Native and Expo apps
+
+When this app is an Expo app, its `route:` frames are its static web export
+(`expo export --platform web`, rendered by react-native-web) at 390 wide:
+
+- Slots and ready selectors are testIDs (`[data-testid="main"]`). Class
+  names such as `css-g5y9jx` and `r-1w914xz` are generated from style values:
+  reuse one only when it is in the kit's CSS (the `grep` in step 4), and
+  style everything else new with an inline `style`.
+- The frames are not iOS or Android: no pixel-exact native chrome (status
+  bar, navigation bar, native controls) and no simulator or device
+  screenshots. Caption a mockup as the web rendering at phone width, and say
+  so when a native-only part (a native module's view) is approximated.
+
 ## When there is no kit
 
 1. **Build it locally** from an up-to-date checkout with dependencies
