@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.32.0
+
+### Minor Changes
+
+- 0d4334b: Capture React Native components without a web build. When a project depends on `react-native`, `capture components --interactive` renders its components through react-native-web. In a repository with one preview per App, this is decided per App from its own `package.json` (else the root's), so a React Native App under `apps/<slug>` renders through react-native-web and a web App beside it builds as before. react-native-web is found in the project or installed (0.21.3, with npm) into the kit's cache folder (`DESIGN_KIT_CACHE_DIR`, else the OS cache folder). In that build, `react-native` resolves to react-native-web, `.web.*` files win over plain ones, and `__DEV__`, `process.env.NODE_ENV` and `global` are defined. Packages under `node_modules` that ship JSX or Flow are transpiled, a package with a web build is bundled from its browser or ESM build, and a Node built-in it imports is stood in. When the project has neither Vite nor esbuild (a Metro app), the kit installs esbuild 0.27.4 into the same cache folder. A dependency that does not build leaves out only the components that import it, each static-only with the reason. A package with native code and no web entry is never bundled: its functions and constants are inert, and its components render a sized, labelled placeholder. A replica at `.design-kit/replicas/<package>/<Export>.web.tsx` (or in the kit's `src/replicas/`) is used instead of the placeholder. Each component row lists what was stood in under `native_stand_ins: [{ package, export, kind: "placeholder" | "replica" }]`, and `kit.mjs show` prints it. If the install fails, every row stays static-only with the reason, and the rest of the kit is still written. `init` recognises a React Native project without react-native-web (Framework: React Native (no web)) and writes a `components` section at 390×844 and no `pages` block. Projects that do not use `react-native` are unchanged. A failed esbuild preview build no longer ends the process: the build drops its metafile, which esbuild 0.27 could not return for a failed build, so a broken component is left out as intended.
+
 ## 0.31.0
 
 ### Minor Changes
