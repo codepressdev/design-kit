@@ -597,10 +597,15 @@ button.cpc-label-title:focus-visible {
   position: absolute;
   left: 0;
   top: 0;
-  /* #30019: a twin away from the screen is not drawn, so WebKit keeps no
-     backing store for it (six pages of charts cost ~200 MB in the iOS
-     Simulator at 25%). Its box is its inline size, so nothing moves, and
-     one near the screen draws as before. */
+}
+
+/* #30019, #30711: on touch screens, a twin away from the screen is not drawn,
+   so iOS WebKit keeps no backing store for it (six pages of charts cost ~200 MB
+   in the iOS Simulator at 25%). Its box is its inline size, so nothing moves,
+   and one near the screen draws as before. Desktop twins stay painted across
+   CSS transform pans and zooms instead of flashing black while re-evaluating
+   content-visibility relevance. */
+.cpc-canvas--touch .cpc-twin {
   content-visibility: auto;
 }
 

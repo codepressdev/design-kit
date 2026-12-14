@@ -193,6 +193,12 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
   ) {
     const hostRef = useRef<HTMLDivElement | null>(null);
     const drawnRef = useRef<{ html: string; key: string } | null>(null);
+    const appliedScrollRef = useRef<{
+      html: string;
+      key: string;
+      scrollY: number;
+      innerKey: string;
+    } | null>(null);
     const onSizeRef = useRef(onSize);
     onSizeRef.current = onSize;
     const onDrawnRef = useRef(onDrawn);
@@ -236,6 +242,7 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
       renderTwin(root, compileCached(html, boxWidth, boxHeight));
       drawnRef.current = { html, key };
+      appliedScrollRef.current = null;
       paintRootBackground(host, root, paperRef.current);
       onDrawnRef.current?.(html);
       measure();
@@ -246,18 +253,33 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
     const innerKey = JSON.stringify(scroll?.inner ?? []);
     useLayoutEffect(() => {
       const root = hostRef.current?.shadowRoot;
-      const box = root?.querySelector<HTMLElement>("[data-cp-twin-box]");
-      if (!root || !box || hold) return;
+      const drawn = drawnRef.current;
+      const key = `${boxWidth}x${boxHeight}`;
+      if (!root || !drawn || hold) return;
+      if (drawn.html !== html || drawn.key !== key) return;
+      const applied = appliedScrollRef.current;
+      if (
+        applied &&
+        applied.html === html &&
+        applied.key === key &&
+        applied.scrollY === scrollY &&
+        applied.innerKey === innerKey
+      )
+        return;
+      const box = root.querySelector<HTMLElement>("[data-cp-twin-box]");
+      if (!box) return;
       box.style.top = scrollY > 0 ? `${-scrollY}px` : "";
       const body = root.querySelector("cp-page-body");
-      if (!body) return;
-      for (const area of JSON.parse(innerKey) as PlanScrollState["inner"]) {
-        const element = elementAtPath(body, area.path);
-        if (!element) continue;
-        element.scrollTop = area.top;
-        element.scrollLeft = area.left;
+      if (body && innerKey !== "[]") {
+        for (const area of JSON.parse(innerKey) as PlanScrollState["inner"]) {
+          const element = elementAtPath(body, area.path);
+          if (!element) continue;
+          element.scrollTop = area.top;
+          element.scrollLeft = area.left;
+        }
       }
-    }, [html, scrollY, innerKey, covered, hold]);
+      appliedScrollRef.current = { html, key, scrollY, innerKey };
+    }, [html, boxWidth, boxHeight, scrollY, innerKey, covered, hold]);
     // #30019: the canvas page's theme can change under a drawn twin; its
     // backdrop (the frame's own, when their schemes differ) follows.
     useEffect(() => {

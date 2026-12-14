@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { loadCanvas } from "./helpers/canvas.mjs";
@@ -27,8 +30,11 @@ const {
   twinHash,
   TWIN_INERT_CSS,
   PLAN_DESKTOP_LIVE_POOL,
+  PLAN_DESKTOP_TWIN_CAP,
+  PLAN_TWINS_PER_FRAME,
   PLAN_TOUCH_LIVE_POOL,
   PLAN_HOVER_HALO_PX,
+  PLAN_HOVER_PROMOTE_MS,
   twinWindow,
   keepWindow,
   sliceTwinMounts,
@@ -678,6 +684,83 @@ test("held twins (#30586): a mounted twin within the keep window stays past the 
   assert.equal(step(1500, [true], false), false);
   // Past two viewports: out of the keep window too.
   assert.equal(step(2500, [true], true), false);
+});
+
+test("desktop bounded-LRU twin retention (#30711): keeps keepWindow plus up to PLAN_DESKTOP_TWIN_CAP (16) most-recently-visible mounted twins while pacing new mounts at 4/frame", () => {
+  assert.equal(PLAN_DESKTOP_TWIN_CAP, 16);
+  assert.equal(PLAN_TWINS_PER_FRAME, 4);
+  assert.equal(PLAN_HOVER_PROMOTE_MS, 120);
+  // 32 pages in one row, 500 px apart.
+  const row32 = Array.from({ length: 32 }, (_, index) => ({
+    x: index * 500,
+    y: 0,
+    width: 400,
+    height: 300,
+  }));
+  const view = { x: 11_000, y: 0, width: 1000, height: 700 };
+  const wanted = twinWindow(row32, view);
+  const held = keepWindow(row32, view);
+  // Suppose pages 0..23 were previously mounted (0..17 are outside keepWindow;
+  // 18..23 are inside keepWindow, 24..27 are wanted and not yet mounted).
+  const mounted = row32.map((_, i) => i < 24);
+  // LRU says 5, 2, 10, 1 were most recently visible among the old pages.
+  const lru = [23, 22, 21, 20, 19, 18, 5, 2, 10, 1, 0, 3, 4, 6, 7, 8, 9];
+  const next = sliceTwinMounts(wanted, mounted, row32, view, {
+    held,
+    lru,
+    maxMounted: PLAN_DESKTOP_TWIN_CAP,
+  });
+  // Total mounted is capped at 16 (unless keepWindow + new wanted exceeds 16).
+  assert.equal(next.filter(Boolean).length, PLAN_DESKTOP_TWIN_CAP);
+  // Every previously mounted page inside keepWindow stays mounted.
+  row32.forEach((_, i) => {
+    if (mounted[i] && held[i]) assert.equal(next[i], true, `keepWindow ${i}`);
+  });
+  // New wanted pages mount at most 4 per step.
+  const newlyMounted = row32
+    .map((_, i) => i)
+    .filter((i) => !mounted[i] && next[i]);
+  assert.ok(newlyMounted.length <= PLAN_TWINS_PER_FRAME);
+  assert.ok(newlyMounted.length > 0);
+  // Among off-keepWindow already-mounted pages, LRU order wins: 5, 2, 10, 1
+  // are kept ahead of older pages like 11..17; unmounted pages (28..31) are
+  // never mounted by LRU.
+  assert.equal(next[5], true);
+  assert.equal(next[2], true);
+  assert.equal(next[17], false);
+  for (let i = 28; i < 32; i += 1) assert.equal(next[i], false);
+  // Never evicts keepWindow even when keepWindow alone has > 16 mounted pages.
+  const wideView = { x: 0, y: 0, width: 5000, height: 700 };
+  const wideHeld = keepWindow(row32, wideView);
+  const allMounted = row32.map(() => true);
+  const wideNext = sliceTwinMounts(
+    twinWindow(row32, wideView),
+    allMounted,
+    row32,
+    wideView,
+    { held: wideHeld, lru, maxMounted: PLAN_DESKTOP_TWIN_CAP },
+  );
+  const heldCount = wideHeld.filter(Boolean).length;
+  assert.ok(heldCount > PLAN_DESKTOP_TWIN_CAP);
+  row32.forEach((_, i) => {
+    assert.equal(wideNext[i], wideHeld[i]);
+  });
+});
+
+test("canvas.css applies content-visibility: auto only on touch (.cpc-canvas--touch .cpc-twin), never on desktop .cpc-twin (#30711)", () => {
+  const cssPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    "../canvas/src/canvas.css",
+  );
+  const css = readFileSync(cssPath, "utf8");
+  const baseTwin = css.match(/(?:^|\n)\.cpc-twin\s*\{([^}]*)\}/);
+  assert.ok(baseTwin, "expected base .cpc-twin rule");
+  assert.doesNotMatch(baseTwin[1], /content-visibility\s*:/);
+  const touchTwin = css.match(
+    /(?:^|\n)\.cpc-canvas--touch\s+\.cpc-twin\s*\{([^}]*)\}/,
+  );
+  assert.ok(touchTwin, "expected .cpc-canvas--touch .cpc-twin rule");
+  assert.match(touchTwin[1], /content-visibility\s*:\s*auto\s*;/);
 });
 
 test("the pointer's halo: pages within 140 screen px of their edge, nearest first, with the zoom accounted for (#30016)", () => {

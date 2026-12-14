@@ -951,9 +951,20 @@ export const PLAN_TOUCH_LIVE_POOL = 1;
 /** How many twins mount in one animation frame (#30016), nearest first. */
 export const PLAN_TWINS_PER_FRAME = 4;
 
+/** Maximum number of already-mounted twins retained on desktop via LRU
+ *  (#30711): covers every 12-page Orchestrator plan with zero eviction on
+ *  zoom/pan, fits inside `ShadowTwinView`'s `MAX_COMPILED` (24) cache, and
+ *  bounds 40+ page local folders while never evicting `keepWindow`. */
+export const PLAN_DESKTOP_TWIN_CAP = 16;
+
 /** How near the pointer (screen px from a card's edge) starts a page's
  *  frame before the pointer reaches it (#30016). */
 export const PLAN_HOVER_HALO_PX = 140;
+
+/** How long a mouse pointer must dwell before hover/halo promotes a twin
+ *  to a live frame (#30711), in ms; clicks, taps, focus, Pages menu and
+ *  pinnedLive remain immediate. */
+export const PLAN_HOVER_PROMOTE_MS = 120;
 
 /** How long a page the person used is never let go by nearness alone
  *  (#30016), in ms. */
@@ -997,6 +1008,12 @@ export function twinWindow(
  * #30586: a page `held` (on a fine pointer, a twin page within
  * `keepWindow`) that is mounted stays mounted though no longer `wanted`, so
  * pages just panned past stay drawn; it is never mounted for being held.
+ *
+ * #30711: when `maxMounted` is given (desktop: `PLAN_DESKTOP_TWIN_CAP`),
+ * already-mounted twins outside `wanted` and `held` are also retained up to
+ * `maxMounted` total, ordered by `lru` (most-recently-visible page indexes
+ * first) and then distance to the view's centre. `wanted` and `held` twins
+ * are never evicted by `maxMounted`.
  */
 export function sliceTwinMounts(
   wanted: readonly boolean[],
@@ -1006,7 +1023,14 @@ export function sliceTwinMounts(
   {
     perFrame = PLAN_TWINS_PER_FRAME,
     held,
-  }: { perFrame?: number; held?: readonly boolean[] } = {},
+    lru,
+    maxMounted,
+  }: {
+    perFrame?: number;
+    held?: readonly boolean[];
+    lru?: readonly number[];
+    maxMounted?: number;
+  } = {},
 ): boolean[] {
   const next = wanted.map(
     (on, index) => (on || held?.[index] === true) && mounted[index] === true,
@@ -1027,6 +1051,36 @@ export function sliceTwinMounts(
     .forEach(({ index }) => {
       next[index] = true;
     });
+  if (maxMounted !== undefined) {
+    const keptCount = next.filter(Boolean).length;
+    const room = Math.max(0, maxMounted - keptCount);
+    if (room > 0) {
+      const rank = new Map<number, number>();
+      if (lru) {
+        lru.forEach((index, position) => {
+          if (!rank.has(index)) rank.set(index, position);
+        });
+      }
+      wanted
+        .map((_, index) => index)
+        .filter((index) => mounted[index] === true && !next[index])
+        .map((index) => ({
+          index,
+          recency: rank.get(index) ?? Infinity,
+          distance: distanceTo(boxes[index]!, centre),
+        }))
+        .sort(
+          (a, b) =>
+            a.recency - b.recency ||
+            a.distance - b.distance ||
+            a.index - b.index,
+        )
+        .slice(0, room)
+        .forEach(({ index }) => {
+          next[index] = true;
+        });
+    }
+  }
   return next;
 }
 
