@@ -1545,34 +1545,132 @@ export function twinSheetCount(): number {
   return sheets.size;
 }
 
-const hoistedFonts = new Set<string>();
+/** #30849: how many `@font-face` rules the document's
+ *  `<style data-cpc-twin-fonts>` holds at most: the oldest goes first. */
+export const MAX_HOISTED_FONT_RULES = 32;
+/** #30849: a rule longer than this (a font inlined as a multi-MB `data:`
+ *  URI) is not hoisted: the twin draws in a fallback face rather than the
+ *  document holding the font's text and the browser decoding it. */
+export const MAX_HOISTED_FONT_RULE_CHARS = 256 * 1024;
 
-/**
- * `fonts` (`@font-face` rules, which a shadow root does not load) in the
- * document's `<style data-cpc-twin-fonts>`, each distinct rule once.
- */
-export function hoistTwinFonts(
-  fonts: readonly string[],
-  doc: Document = document,
-): void {
-  if (fonts.length === 0) return;
+/** The hoisted rules, oldest first, by their hash (#30849). */
+const hoistedFonts = new Map<string, string>();
+/** The twin roots that drew with each rule, held weakly: a rule a twin on
+ *  the page still draws with is never let go (#30849). */
+const fontUsers = new Map<string, WeakRef<ShadowRoot>[]>();
+/** The rules each twin root drew with last: a root drawn again with another
+ *  page no longer holds the first page's rules. */
+const rootFonts = new WeakMap<ShadowRoot, ReadonlySet<string>>();
+
+/** Whether a twin still on the page draws with the rule `key`. Forgets the
+ *  roots that have gone (collected, off the page, or drawn anew). */
+function fontInUse(key: string): boolean {
+  return liveFontUsers(key).length > 0;
+}
+
+/** The twin roots on the page still drawing with the rule `key`; the rest
+ *  are forgotten, so the list never outgrows the twins on the page. */
+function liveFontUsers(key: string): WeakRef<ShadowRoot>[] {
+  const users = fontUsers.get(key);
+  if (!users) return [];
+  const live = users.filter((ref) => {
+    const root = ref.deref();
+    return (
+      root !== undefined &&
+      root.host.isConnected &&
+      rootFonts.get(root)?.has(key) === true
+    );
+  });
+  if (live.length === 0) fontUsers.delete(key);
+  else fontUsers.set(key, live);
+  return live;
+}
+
+/** The document's `<style data-cpc-twin-fonts>`, made when absent. */
+function twinFontsStyle(doc: Document): HTMLStyleElement {
   let style = doc.head?.querySelector<HTMLStyleElement>(
     "style[data-cpc-twin-fonts]",
   );
-  const added: string[] = [];
-  for (const rule of fonts) {
-    const key = twinHash(rule);
-    if (hoistedFonts.has(key) && style) continue;
-    hoistedFonts.add(key);
-    added.push(rule);
-  }
-  if (added.length === 0) return;
   if (!style) {
     style = doc.createElement("style");
     style.setAttribute("data-cpc-twin-fonts", "");
     (doc.head ?? doc.documentElement).appendChild(style);
   }
-  style.appendChild(doc.createTextNode(`${added.join("\n")}\n`));
+  return style;
+}
+
+/**
+ * `fonts` (`@font-face` rules, which a shadow root does not load) in the
+ * document's `<style data-cpc-twin-fonts>`, each distinct rule once, at most
+ * `MAX_HOISTED_FONT_RULES` of them (#30849): a rule used again moves to the
+ * newest end, and the oldest go when new ones pass the cap, except a rule a
+ * twin still on the page draws with (`root`, the twin drawing with `fonts`)
+ * or one this call hoists: those stay, past the cap if they must. The sheet
+ * is written again only when a rule new to it is added (or one goes), so a
+ * twin that mounts again with fonts already there changes nothing in the
+ * document's font set. A rule over `MAX_HOISTED_FONT_RULE_CHARS` is skipped.
+ */
+export function hoistTwinFonts(
+  fonts: readonly string[],
+  doc: Document = document,
+  root?: ShadowRoot,
+): void {
+  const existing = doc.head?.querySelector<HTMLStyleElement>(
+    "style[data-cpc-twin-fonts]",
+  );
+  // The document's sheet went (a test, or a host that cleared its head):
+  // what was hoisted is no longer there.
+  if (!existing) {
+    hoistedFonts.clear();
+    fontUsers.clear();
+  }
+  const keys = new Set<string>();
+  let changed = false;
+  for (const rule of fonts) {
+    if (rule.length > MAX_HOISTED_FONT_RULE_CHARS) continue;
+    const key = twinHash(rule);
+    keys.add(key);
+    if (hoistedFonts.has(key)) {
+      hoistedFonts.delete(key);
+      hoistedFonts.set(key, rule);
+      continue;
+    }
+    hoistedFonts.set(key, rule);
+    changed = true;
+  }
+  if (root) {
+    rootFonts.set(root, keys);
+    for (const key of keys) {
+      const users = liveFontUsers(key).filter((ref) => ref.deref() !== root);
+      users.push(new WeakRef(root));
+      fontUsers.set(key, users);
+    }
+  }
+  if (hoistedFonts.size > MAX_HOISTED_FONT_RULES) {
+    for (const key of [...hoistedFonts.keys()]) {
+      if (hoistedFonts.size <= MAX_HOISTED_FONT_RULES) break;
+      if (keys.has(key) || fontInUse(key)) continue;
+      hoistedFonts.delete(key);
+      fontUsers.delete(key);
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  const style = existing ?? twinFontsStyle(doc);
+  style.textContent = `${[...hoistedFonts.values()].join("\n")}\n`;
+}
+
+/** #30849: how many `@font-face` rules are hoisted now (for tests). */
+export function hoistedTwinFontCount(): number {
+  return hoistedFonts.size;
+}
+
+/** #30849: how many twin roots are held as users of hoisted rules, counted
+ *  once per rule (for tests). */
+export function hoistedTwinFontUserCount(): number {
+  let count = 0;
+  for (const users of fontUsers.values()) count += users.length;
+  return count;
 }
 
 /** Whether a parsed `<template>` is a kit figure's shadow root (#30585),
@@ -1683,7 +1781,7 @@ export function attachTwinFigures(root: ParentNode): void {
  */
 export function renderTwin(root: ShadowRoot, compiled: CompiledTwin): void {
   const doc = root.ownerDocument;
-  hoistTwinFonts(compiled.fonts, doc);
+  hoistTwinFonts(compiled.fonts, doc, root);
   const sheet = twinSheet(compiled.css, compiled.cssKey);
   const host = hostSheet();
   const template = doc.createElement("template");

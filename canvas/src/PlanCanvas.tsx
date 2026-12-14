@@ -1,6 +1,8 @@
 import {
   Fragment,
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -121,6 +123,7 @@ import {
 import {
   isScriptRenderedHtml,
   twinDrawsSomething,
+  twinHash,
   twinElementAt,
   type PlanPagePaper,
 } from "./shadowTwin.ts";
@@ -218,18 +221,45 @@ export interface PlanKitStateChange {
   state: string | null;
 }
 
-/** #30658: the state groups of the last pages' HTML read, by HTML: a page's
- *  twin is not read again on each render. */
+/**
+ * #30849: the key the canvas's per-HTML caches use for a page's HTML: its
+ * length and `twinHash`, never the text itself, so a cache holds no page's
+ * multi-MB HTML after the page is gone. The length beside the hash keeps two
+ * texts of different lengths apart even where their hashes meet.
+ */
+export function planHtmlKey(html: string): string {
+  return `${html.length}:${twinHash(html)}`;
+}
+
+/** #30849: a small least-recently-used map: a read moves its entry to the
+ *  newest end, and a write past `max` drops the oldest. */
+function lruGet<V>(map: Map<string, V>, key: string): V | undefined {
+  const value = map.get(key);
+  if (value === undefined) return undefined;
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+function lruSet<V>(map: Map<string, V>, key: string, value: V, max: number) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value as string);
+}
+
+/** #30658: the state groups of the last pages' HTML read, by the HTML's key
+ *  (`planHtmlKey`, #30849): a page's twin is not read again on each render. */
 const kitGroupsRead = new Map<string, PlanKitGroup[]>();
 const MAX_KIT_GROUPS_READ = 64;
-function kitGroupsOf(html: string | null): PlanKitGroup[] {
+function kitGroupsOf(
+  html: string | null,
+  keyOf: (html: string) => string = planHtmlKey,
+): PlanKitGroup[] {
   if (!html || !html.includes("data-kit-state")) return [];
-  const known = kitGroupsRead.get(html);
+  const key = keyOf(html);
+  const known = lruGet(kitGroupsRead, key);
   if (known) return known;
   const groups = kitGroupsOfHtml(html);
-  kitGroupsRead.set(html, groups);
-  if (kitGroupsRead.size > MAX_KIT_GROUPS_READ)
-    kitGroupsRead.delete(kitGroupsRead.keys().next().value as string);
+  lruSet(kitGroupsRead, key, groups, MAX_KIT_GROUPS_READ);
   return groups;
 }
 
@@ -250,26 +280,53 @@ const EMPTY_KIT_STATES: PlanKitStates = {
 };
 
 /** Whether each page's HTML has a script a browser would run (and whether it
- *  is script-only), by its text: read once per text. */
+ *  is script-only), by the HTML's key (`planHtmlKey`, #30849): read once per
+ *  text. */
 const scriptInfoCache = new Map<
   string,
   { runsScripts: boolean; scriptOnly: boolean }
 >();
-function scriptInfoOf(html: string): {
+const MAX_SCRIPT_INFO = 64;
+function scriptInfoOf(
+  html: string,
+  keyOf: (html: string) => string = planHtmlKey,
+): {
   runsScripts: boolean;
   scriptOnly: boolean;
 } {
-  const known = scriptInfoCache.get(html);
+  const key = keyOf(html);
+  const known = lruGet(scriptInfoCache, key);
   if (known !== undefined) return known;
   const { runsScripts, scriptOnly } = isScriptRenderedHtml(html);
   const value = { runsScripts, scriptOnly };
-  scriptInfoCache.set(html, value);
-  if (scriptInfoCache.size > 64)
-    scriptInfoCache.delete(scriptInfoCache.keys().next().value as string);
+  lruSet(scriptInfoCache, key, value, MAX_SCRIPT_INFO);
   return value;
 }
-function runsScriptsOf(html: string): boolean {
-  return scriptInfoOf(html).runsScripts;
+
+/** #30849: what the canvas's per-HTML caches hold now, for tests: their keys
+ *  (never a page's HTML) and how many entries each has. */
+export function planHtmlCachesForTest(): {
+  kitGroups: string[];
+  scriptInfo: string[];
+} {
+  return {
+    kitGroups: [...kitGroupsRead.keys()],
+    scriptInfo: [...scriptInfoCache.keys()],
+  };
+}
+
+/** #30849: the canvas's per-HTML caches read for a page's HTML, for tests:
+ *  as a render reads them. */
+export function readPlanHtmlCachesForTest(html: string): void {
+  kitGroupsOf(html);
+  scriptInfoOf(html);
+}
+
+function runsScriptsOf(
+  html: string,
+  keyOf: (html: string) => string = planHtmlKey,
+): boolean {
+  return scriptInfoOf(html, keyOf).runsScripts;
 }
 function scriptOnlyOf(html: string): boolean {
   return scriptInfoOf(html).scriptOnly;
@@ -413,16 +470,88 @@ export type PlanCanvasController = PanZoomController<CanvasMetrics> & {
 };
 
 /**
- * The canvas's view state for the session. A new `resetKey` (a new publish)
- * keeps the zoom and goes back to the top. Never stored.
+ * #30849: whether the canvas is on screen. A host that keeps the canvas
+ * mounted while it is hidden (the Plans view behind the thread) says false:
+ * the canvas then mounts no page's live frame (no `<iframe>`, no bake), and
+ * its twins stay as they were. True again, the frames come back as before.
  */
-export function usePlanCanvasView(resetKey = ""): PlanCanvasController {
+export const PlanCanvasActiveContext = createContext(true);
+
+/**
+ * #30849: told whether the canvas holds a page pinned live (a page being
+ * hand-edited: `pinnedLive`), keyed by the canvas. A host that lets a hidden
+ * canvas go keeps it while it holds one, so no unsaved edit is dropped; such
+ * a page also keeps its live frame while hidden.
+ */
+export const PlanCanvasHoldContext = createContext<
+  ((canvas: object, held: boolean) => void) | null
+>(null);
+
+/**
+ * #30849: where a canvas's view was when it was last drawn, kept by its host
+ * so a canvas that is unmounted (the hidden Plans view let go) and mounted
+ * again opens at the same pan and zoom. Only the view's few numbers are kept.
+ */
+export interface PlanCanvasViewMemory {
+  current: { view: CanvasView; resetKey: string } | null;
+}
+
+/** #30849: the memory the canvases under it open from and write back to. */
+export const PlanCanvasViewMemoryContext =
+  createContext<PlanCanvasViewMemory | null>(null);
+
+/**
+ * The canvas's view state for the session. A new `resetKey` (a new publish)
+ * keeps the zoom and goes back to the top. Never stored, apart from a host's
+ * `PlanCanvasViewMemoryContext` (#30849): with one (and `remember`), the view
+ * opens where the memory says, for the same `resetKey`, and is written back.
+ */
+export function usePlanCanvasView(
+  resetKey = "",
+  remember = true,
+): PlanCanvasController {
+  const memoryContext = useContext(PlanCanvasViewMemoryContext);
+  const memory = remember ? memoryContext : null;
+  const [initialView] = useState(() => {
+    const kept = memory?.current;
+    return kept && kept.resetKey === resetKey ? kept.view : INITIAL_CANVAS_VIEW;
+  });
   const view = usePanZoomView(
     PLAN_OPS,
-    INITIAL_CANVAS_VIEW,
+    initialView,
     EMPTY_CANVAS_METRICS,
     resetKey,
   );
+  // #30849: the view, with a scroll not yet taken in, written back as it
+  // changes and once more as the canvas goes.
+  const viewForMemory = useRef({ view: view.view, resetKey });
+  viewForMemory.current = { view: view.view, resetKey };
+  const { pendingScroll, metrics: viewMetrics } = view;
+  const metricsForMemory = useRef(viewMetrics);
+  metricsForMemory.current = viewMetrics;
+  useEffect(() => {
+    if (memory) memory.current = { view: view.view, resetKey };
+  }, [memory, view.view, resetKey]);
+  useEffect(() => {
+    if (!memory) return;
+    // The latest scroll not yet taken in, read as the canvas goes: the ref
+    // is the view's, not a node's, and its value then is the one wanted.
+    const pending = pendingScroll;
+    return () => {
+      const scrolled = pending?.current ?? null;
+      const latest = viewForMemory.current;
+      memory.current = {
+        view: scrolled
+          ? PLAN_OPS.viewAtScroll(
+              latest.view,
+              metricsForMemory.current,
+              scrolled,
+            )
+          : latest.view,
+        resetKey: latest.resetKey,
+      };
+    };
+  }, [memory, pendingScroll]);
   const [pageSizes, setPageSizes] = useState<Record<string, PageSize>>({});
   const [measuredPages, setMeasuredPages] = useState<Record<string, true>>({});
   const focuser = useRef<PageFocuser | null>(null);
@@ -785,8 +914,41 @@ export function PlanCanvas({
    *  mouse or trackpad (`PLAN_DESKTOP_LIVE_POOL`); the rest are twins. */
   desktopLivePool?: number;
 }) {
-  const ownView = usePlanCanvasView();
+  // A held view writes the host's memory (#30849); the canvas's own only
+  // when it is the one drawn.
+  const ownView = usePlanCanvasView("", heldView === undefined);
   const controller = heldView ?? ownView;
+  // #30849: hidden by its host, the canvas mounts no live frame.
+  const active = useContext(PlanCanvasActiveContext);
+  const reportHeld = useContext(PlanCanvasHoldContext);
+  const holdToken = useRef({}).current;
+  const holdsEdit = pages.some((page) => page.pinnedLive === true);
+  useEffect(() => {
+    if (!reportHeld) return;
+    reportHeld(holdToken, holdsEdit);
+    return () => reportHeld(holdToken, false);
+  }, [reportHeld, holdToken, holdsEdit]);
+  // #30849: each page's HTML key (`planHtmlKey`) for this render, from the
+  // last committed render's when the text is the same string: a multi-MB
+  // page is hashed once, not on every render. Only the texts the last render
+  // drew are held, and none once the canvas goes.
+  const htmlKeys = useRef(new Map<string, string>());
+  const renderHtmlKeys = new Map<string, string>();
+  const keyOfHtml = (html: string): string => {
+    let key = renderHtmlKeys.get(html) ?? htmlKeys.current.get(html);
+    if (key === undefined) key = planHtmlKey(html);
+    renderHtmlKeys.set(html, key);
+    return key;
+  };
+  useLayoutEffect(() => {
+    htmlKeys.current = renderHtmlKeys;
+  });
+  useEffect(
+    () => () => {
+      htmlKeys.current = new Map();
+    },
+    [],
+  );
   const { metrics, setMetrics, update } = controller;
   const linked =
     linkedPageId !== undefined ? linkedPageId : (controller.linked ?? null);
@@ -1847,7 +2009,7 @@ export function PlanCanvas({
   const [bakeFailed, setBakeFailed] = useState<Record<string, string>>({});
   const [bakingKey, setBakingKey] = useState<string | null>(null);
   const needsBake = pages.map((page, index) => {
-    if (typeof page.html !== "string" || !runsScriptsOf(page.html))
+    if (typeof page.html !== "string" || !runsScriptsOf(page.html, keyOfHtml))
       return false;
     const snapshot = snapshotOf(page);
     const baked =
@@ -2505,13 +2667,16 @@ export function PlanCanvas({
             // #22281: a carried page keeps its frame wherever it is carried.
             // Below 50% on a touch screen (#23116) the budget alone decides:
             // a carried page that is not live is carried as its placeholder.
+            // #30849: a canvas its host hides mounts no live frame, except
+            // a page being edited, whose edits live in it.
             mounted={
-              twinBacked[index]
+              (active || page.pinnedLive === true) &&
+              (twinBacked[index]
                 ? livePool[index] === true || bakingIndex === index
                 : page.loading === true
                   ? false
                   : (pageDrag?.index === index && !lowZoom) ||
-                    (near[index] ?? true)
+                    (near[index] ?? true))
             }
             // #23116: on a touch screen, a titled "Tap to load" placeholder
             // instead of an empty box.
@@ -2561,7 +2726,7 @@ export function PlanCanvas({
               const snapshot = snapshotOf(page);
               return snapshot?.useHtml ? snapshot : null;
             })()}
-            kitGroups={kitGroupsOf(twinHtml[index] ?? null)}
+            kitGroups={kitGroupsOf(twinHtml[index] ?? null, keyOfHtml)}
             onKitState={onKitState}
             baking={twinBacked[index] === true && bakingIndex === index}
             onBakeFailed={onBakeFailed}
