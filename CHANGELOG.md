@@ -1,5 +1,14 @@
 # @codepress/design-kit
 
+## 0.29.0
+
+### Minor Changes
+
+- e2317c2: Add route-time React component extraction (`capture pages`) and a zero-Storybook stateful JS preview bundler (`capture components --interactive`).
+  - Extract rendered PascalCase React component DOM (`html/component--<slug>@<width>.html`) and sanitized runtime fiber props (redacting sensitive keys, stripping functions to `{"__cpFn":"<name>"}`, dropping DOM nodes, React elements, and circular references, and enforcing depth and byte caps) during `capture pages`.
+  - Add `design-kit capture components --interactive` to discover source components and CSF 3 `*.stories.*` files with zero Storybook dependencies, compile a standalone stateful React preview bundle under `preview/` via Vite or an esbuild fallback (with lightweight shims for Next.js and SDK modules), and Playwright smoke-check every entry so context-coupled components degrade cleanly to `interactive: false` while preserving their static HTML capture.
+  - Emit unified `components.json` (`schema_version: 1`), add optional `components` config schema support and `design-kit init` scaffolding, and extend `kit.mjs` `find`, `show`, `compose`, and `info` to support `component:*` rows backwards-compatibly.
+
 ## 0.28.0
 
 ### Minor Changes
