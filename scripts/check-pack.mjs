@@ -55,6 +55,7 @@ try {
   const required = [
     "bin/design-kit.mjs",
     "src/cli.mjs",
+    "src/capture-components.mjs",
     "src/kit.mjs",
     "src/kit.d.ts",
     "src/init.mjs",

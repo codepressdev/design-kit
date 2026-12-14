@@ -48,6 +48,20 @@ export interface DesignKitConfig {
     pages: PageConfig[];
     [key: string]: unknown;
   };
+  components?: {
+    enabled: boolean;
+    root: string;
+    extractFromPages: boolean;
+    interactive: boolean;
+    include: string[] | null;
+    exclude: string[];
+    css: string[] | null;
+    widths: Size[];
+    maxComponents: number;
+    smokeTimeoutMs: number;
+    propsMaxBytes: number;
+    propsMaxDepth: number;
+  };
 }
 
 export function findConfig(from?: string): string | null;
@@ -112,6 +126,8 @@ export interface CapturePagesOptions {
   /** The Playwright to drive; default the project's own. */
   playwright?: { chromium: unknown };
   log?: (message: string) => void;
+  /** Extract rendered React components and sanitized fiber props during page capture. */
+  extractComponents?: boolean;
   /** Set `interrupted` to stop between pages; `browser` is set once launched. */
   session?: { interrupted: boolean; browser: unknown };
 }
@@ -121,6 +137,81 @@ export function capturePages(
   config: DesignKitConfig,
   options?: CapturePagesOptions,
 ): Promise<number>;
+
+export const COMPONENTS_SCHEMA_VERSION: 1;
+
+export interface ComponentVariant {
+  name: string;
+  label: string;
+  width?: number;
+  route?: string;
+  props?: Record<string, unknown>;
+  static_html?: string;
+  story_id?: string;
+  story_file?: string;
+  story_export?: string;
+}
+
+export interface KitComponentEntry {
+  id: string;
+  name: string;
+  file: string;
+  export: string;
+  app_slug?: string;
+  group: string;
+  props?: Record<string, unknown>;
+  variants: ComponentVariant[];
+  interactive: boolean;
+  static_html: string | null;
+  preview_entry?: string;
+  interactive_reason?: string;
+  css?: string;
+  routes?: string[];
+  widths?: number[];
+}
+
+export interface CaptureComponentsOptions {
+  out?: string;
+  root?: string;
+  interactive?: boolean;
+  only?: string[];
+  timeoutMs?: number;
+  maxComponents?: number;
+  forbidStrings?: string[];
+  playwright?: { chromium: unknown };
+  log?: (message: string) => void;
+}
+
+export function captureComponents(
+  config: DesignKitConfig,
+  options?: CaptureComponentsOptions,
+): Promise<{
+  out: string;
+  total: number;
+  interactive: number;
+  staticOnly: number;
+  hasPreviewBundle: boolean;
+}>;
+
+export function sanitizeProps(
+  props: unknown,
+  options?: { maxDepth?: number; maxBytes?: number },
+): Record<string, unknown>;
+
+export function discoverSourceComponents(
+  rootDir: string,
+  options?: { include?: string[] | null; exclude?: string[] },
+): {
+  components: Record<string, unknown>[];
+  stories: Record<string, unknown>[];
+};
+
+export function unifyComponents(options?: {
+  routeComponents?: Record<string, unknown>[];
+  sourceComponents?: Record<string, unknown>[];
+  csfStories?: Record<string, unknown>[];
+  storyRows?: Record<string, unknown>[];
+}): KitComponentEntry[];
 
 /**
  * Throws a ConfigError (exitCode 2) when a page the config declares is already

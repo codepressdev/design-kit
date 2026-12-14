@@ -1,0 +1,721 @@
+/**
+ * Real Chromium browser tests for route-time React component extraction and
+ * zero-Storybook stateful JS preview bundling (`design-kit capture pages` +
+ * `design-kit capture components --interactive`).
+ *
+ * Covers:
+ * 1. Standalone React fixture with zero Storybook installed:
+ *    - Route-time fiber DOM + sanitized prop extraction (`__cpFn`, sensitive key stripping)
+ *    - Off-page component + native CSF 3 story execution
+ *    - Interactive `useState` toggle click, `postMessage` theme toggle & reset in Chromium
+ *    - Negative case: context-coupled component throws into ErrorBoundary during
+ *      smoke-check, becomes `interactive: false`, preserves static HTML, never fails run
+ * 2. App-repo-shaped fixture (`apps/billing/...`, `packages/ui/...`, CodePress SDK stub,
+ *    Next.js shims, context-coupled downgrade).
+ */
+import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import path, { join } from "node:path";
+import { after, mock, test } from "node:test";
+
+import { build as esbuild } from "esbuild";
+
+import { main } from "../../src/cli.mjs";
+import { loadPlaywright } from "../../src/playwright.mjs";
+
+const require = createRequire(import.meta.url);
+const scratch = mkdtempSync(
+  join(process.env.TMPDIR || tmpdir(), "design-kit-components-browser-"),
+);
+after(() => rmSync(scratch, { recursive: true, force: true }));
+
+const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
+
+async function cli(args) {
+  const lines = [];
+  const quiet = (text) => lines.push(String(text));
+  const spies = [
+    mock.method(console, "log", quiet),
+    mock.method(console, "error", quiet),
+    mock.method(process.stderr, "write", (text) => (quiet(text), true)),
+  ];
+  try {
+    return { code: await main(args), output: lines.join("\n") };
+  } finally {
+    for (const spy of spies) spy.mock.restore();
+  }
+}
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+};
+
+function serveDir(dir) {
+  const root = path.resolve(dir);
+  const server = http.createServer((req, res) => {
+    const pathname = decodeURIComponent(
+      new URL(req.url || "/", "http://127.0.0.1").pathname,
+    );
+    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    const abs = path.resolve(root, rel);
+    if (!abs.startsWith(root + path.sep) && abs !== root) {
+      res.writeHead(403).end("Forbidden");
+      return;
+    }
+    if (!existsSync(abs)) {
+      res.writeHead(404).end("Not found");
+      return;
+    }
+    const ext = path.extname(abs).toLowerCase();
+    res.writeHead(200, {
+      "content-type": MIME[ext] || "application/octet-stream",
+    });
+    res.end(readFileSync(abs));
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({
+        baseUrl: `http://127.0.0.1:${port}`,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+/** Build a small React fixture app into `distDir` using esbuild (no Vite/Storybook needed). */
+async function buildFixtureApp(entryFile, distDir, cssFile, aliasRoot = null) {
+  mkdirSync(distDir, { recursive: true });
+  const reactPath = require.resolve("react");
+  const reactDomClient = require.resolve("react-dom/client");
+  const jsxRuntime = require.resolve("react/jsx-runtime");
+  const jsxDevRuntime = require.resolve("react/jsx-dev-runtime");
+
+  await esbuild({
+    entryPoints: [entryFile],
+    bundle: true,
+    format: "esm",
+    jsx: "automatic",
+    outfile: join(distDir, "app.js"),
+    define: { "process.env.NODE_ENV": '"development"' },
+    plugins: [
+      {
+        name: "resolve-fixture-react",
+        setup(b) {
+          b.onResolve({ filter: /^react$/ }, () => ({ path: reactPath }));
+          b.onResolve({ filter: /^react-dom\/client$/ }, () => ({
+            path: reactDomClient,
+          }));
+          b.onResolve({ filter: /^react\/jsx-runtime$/ }, () => ({
+            path: jsxRuntime,
+          }));
+          b.onResolve({ filter: /^react\/jsx-dev-runtime$/ }, () => ({
+            path: jsxDevRuntime,
+          }));
+          if (aliasRoot) {
+            b.onResolve({ filter: /^@\// }, (args) => {
+              const sub = args.path.slice(2);
+              for (const ext of ["", ".tsx", ".ts", ".jsx", ".js"]) {
+                const candidate = join(aliasRoot, `${sub}${ext}`);
+                if (existsSync(candidate)) return { path: candidate };
+              }
+              return null;
+            });
+          }
+        },
+      },
+    ],
+  });
+  if (cssFile && existsSync(cssFile)) {
+    writeFileSync(join(distDir, "app.css"), readFileSync(cssFile, "utf8"));
+  }
+  writeFileSync(
+    join(distDir, "index.html"),
+    `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fixture App</title>
+    ${cssFile ? '<link rel="stylesheet" href="/app.css" />' : ""}
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
+`,
+  );
+}
+
+test("standalone React fixture (zero Storybook): extracts fiber props & HTML, builds stateful preview/, toggles useState live, and downgrades context-coupled component", async () => {
+  const repo = join(scratch, "standalone-react");
+  const srcComp = join(repo, "src/components");
+  mkdirSync(srcComp, { recursive: true });
+
+  writeFileSync(
+    join(repo, "package.json"),
+    JSON.stringify({ name: "standalone-fixture", private: true }),
+  );
+  writeFileSync(
+    join(repo, "src/index.css"),
+    `body { font-family: system-ui, sans-serif; background: #ffffff; color: #111827; }
+html.dark body { background: #0f172a; color: #f8fafc; }
+.pricing-card { border: 1px solid #e5e7eb; padding: 12px; border-radius: 8px; }
+.ctx-card { border: 1px solid #cbd5e1; padding: 12px; }
+.metric-badge { display: inline-flex; padding: 4px 10px; border-radius: 999px; font-weight: 600; }
+`,
+  );
+
+  // 1. Stateful component rendered on the route (receives callback + sensitive prop)
+  writeFileSync(
+    join(srcComp, "PricingToggle.tsx"),
+    `import React, { useState } from "react";
+
+export function PricingToggle({
+  defaultAnnual = false,
+  planName = "Pro",
+  onChange,
+  apiKey,
+}: {
+  defaultAnnual?: boolean;
+  planName?: string;
+  onChange?: (annual: boolean) => void;
+  apiKey?: string;
+}) {
+  const [annual, setAnnual] = useState(defaultAnnual);
+  return (
+    <div className="pricing-card" data-testid="pricing-toggle">
+      <strong data-testid="plan-name">{planName}</strong>
+      <span data-testid="billing-mode">{annual ? "Annual" : "Monthly"}</span>
+      <button
+        type="button"
+        data-testid="toggle-btn"
+        onClick={() => {
+          const next = !annual;
+          setAnnual(next);
+          onChange?.(next);
+        }}
+      >
+        Switch billing
+      </button>
+      {apiKey ? <span data-has-key="yes" /> : null}
+    </div>
+  );
+}
+`,
+  );
+
+  // 2. Context-coupled component (works on route inside Provider, throws in isolation)
+  writeFileSync(
+    join(srcComp, "WorkspaceContext.tsx"),
+    `import React, { createContext, useContext } from "react";
+export const WorkspaceContext = createContext<{ workspaceName: string } | null>(null);
+export function useWorkspace() {
+  const ctx = useContext(WorkspaceContext);
+  if (!ctx) throw new Error("WorkspaceProvider is required");
+  return ctx;
+}
+`,
+  );
+  writeFileSync(
+    join(srcComp, "ContextOnlyCard.tsx"),
+    `import React from "react";
+import { useWorkspace } from "./WorkspaceContext";
+
+export function ContextOnlyCard() {
+  const { workspaceName } = useWorkspace();
+  return (
+    <section className="ctx-card" data-testid="ctx-card">
+      <h2>Workspace: {workspaceName}</h2>
+    </section>
+  );
+}
+`,
+  );
+
+  // 3. Off-page component with native CSF 3 stories (zero Storybook installed!)
+  writeFileSync(
+    join(srcComp, "MetricBadge.tsx"),
+    `import React from "react";
+
+export function MetricBadge({ label = "Healthy", tone = "ok" }: { label?: string; tone?: string }) {
+  return (
+    <span className="metric-badge" data-tone={tone} data-testid="metric-badge">
+      {label}
+    </span>
+  );
+}
+`,
+  );
+  writeFileSync(
+    join(srcComp, "MetricBadge.stories.tsx"),
+    `import { MetricBadge } from "./MetricBadge";
+
+const meta = {
+  title: "Status/MetricBadge",
+  component: MetricBadge,
+  args: { label: "All systems operational", tone: "ok" },
+};
+export default meta;
+
+export const Default = {};
+export const Alert = {
+  args: { label: "Degraded latency", tone: "alert" },
+};
+`,
+  );
+
+  // App root rendering PricingToggle + ContextOnlyCard inside WorkspaceContext.Provider
+  writeFileSync(
+    join(repo, "src/main.tsx"),
+    `import React from "react";
+import { createRoot } from "react-dom/client";
+import { PricingToggle } from "./components/PricingToggle";
+import { WorkspaceContext } from "./components/WorkspaceContext";
+import { ContextOnlyCard } from "./components/ContextOnlyCard";
+
+function handlePlanChange(_annual: boolean) {}
+
+function App() {
+  return (
+    <WorkspaceContext.Provider value={{ workspaceName: "Acme Corp" }}>
+      <main>
+        <h1>Billing</h1>
+        <PricingToggle
+          planName="Pro"
+          defaultAnnual={false}
+          onChange={handlePlanChange}
+          apiKey="sk-live-secret-should-be-stripped"
+        />
+        <ContextOnlyCard />
+      </main>
+    </WorkspaceContext.Provider>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<App />);
+`,
+  );
+
+  const distDir = join(repo, "dist");
+  await buildFixtureApp(
+    join(repo, "src/main.tsx"),
+    distDir,
+    join(repo, "src/index.css"),
+  );
+  const appServer = await serveDir(distDir);
+  const out = join(scratch, "standalone-kit");
+  const configPath = join(repo, "design-kit.config.json");
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      version: 1,
+      out,
+      theme: { attribute: "class", dark: "dark" },
+      pages: {
+        baseUrl: appServer.baseUrl,
+        widths: [{ width: 1280, height: 800 }],
+        pages: [
+          {
+            name: "home",
+            title: "Home",
+            path: "/",
+            ready: "main h1",
+            slots: { main: ["main"] },
+          },
+        ],
+      },
+      components: {
+        include: ["src/components/**/*.{tsx,jsx}"],
+        exclude: ["src/components/WorkspaceContext.tsx"],
+        extractFromPages: true,
+        interactive: true,
+      },
+    }),
+  );
+
+  try {
+    // Step 1: capture pages (extracts rendered React components + sanitized fiber props)
+    const pagesRes = await cli(["capture", "pages", "--config", configPath]);
+    assert.equal(pagesRes.code, 0, pagesRes.output);
+
+    const afterPages = readJson(join(out, "components.json"));
+    assert.equal(afterPages.schema_version, 1);
+    const extractedToggle = afterPages.components.find(
+      (c) => c.name === "PricingToggle",
+    );
+    assert.ok(extractedToggle, JSON.stringify(afterPages));
+    assert.equal(
+      extractedToggle.static_html,
+      "html/component--pricing-toggle@1280.html",
+    );
+    assert.ok(existsSync(join(out, extractedToggle.static_html)));
+    assert.match(
+      readFileSync(join(out, extractedToggle.static_html), "utf8"),
+      /Monthly/,
+    );
+    assert.equal(extractedToggle.props.planName, "Pro");
+    assert.equal(extractedToggle.props.defaultAnnual, false);
+    assert.deepEqual(extractedToggle.props.onChange, {
+      __cpFn: "handlePlanChange",
+    });
+    assert.equal("apiKey" in extractedToggle.props, false);
+    assert.equal(
+      JSON.stringify(afterPages).includes("sk-live-secret-should-be-stripped"),
+      false,
+    );
+
+    const extractedCtx = afterPages.components.find(
+      (c) => c.name === "ContextOnlyCard",
+    );
+    assert.ok(extractedCtx, JSON.stringify(afterPages));
+    assert.ok(existsSync(join(out, extractedCtx.static_html)));
+    assert.match(
+      readFileSync(join(out, extractedCtx.static_html), "utf8"),
+      /Workspace: Acme Corp/,
+    );
+
+    // Step 2: capture components --interactive (compiles preview/ + smoke-checks in Chromium)
+    const compRes = await cli([
+      "capture",
+      "components",
+      "--interactive",
+      "--config",
+      configPath,
+    ]);
+    assert.equal(compRes.code, 0, compRes.output);
+    assert.ok(existsSync(join(out, "preview/index.html")));
+
+    const finalDoc = readJson(join(out, "components.json"));
+    assert.equal(finalDoc.schema_version, 1);
+
+    const pricing = finalDoc.components.find((c) => c.name === "PricingToggle");
+    assert.equal(pricing.interactive, true, JSON.stringify(pricing));
+    assert.equal(
+      pricing.preview_entry,
+      "preview/index.html?id=component:pricing-toggle",
+    );
+    assert.equal(
+      pricing.static_html,
+      "html/component--pricing-toggle@1280.html",
+    );
+
+    // Negative case: context-coupled component throws into ErrorBoundary -> interactive: false,
+    // static HTML preserved, capture succeeded!
+    const ctxCard = finalDoc.components.find(
+      (c) => c.name === "ContextOnlyCard",
+    );
+    assert.equal(ctxCard.interactive, false, JSON.stringify(ctxCard));
+    assert.match(
+      ctxCard.interactive_reason ?? "",
+      /WorkspaceProvider is required/,
+    );
+    assert.equal(ctxCard.preview_entry, undefined);
+    assert.equal(
+      ctxCard.static_html,
+      "html/component--context-only-card@1280.html",
+    );
+    assert.ok(existsSync(join(out, ctxCard.static_html)));
+
+    // Off-page CSF 3 component discovered, bundled, smoke-checked, and static-snapshotted
+    const badge = finalDoc.components.find((c) => c.name === "MetricBadge");
+    assert.equal(badge.interactive, true, JSON.stringify(badge));
+    assert.equal(badge.group, "Status");
+    assert.ok(badge.static_html && existsSync(join(out, badge.static_html)));
+    assert.ok(badge.variants.some((v) => v.name === "alert"));
+
+    // Step 3: Verify live stateful useState interaction + theme/reset postMessage in Chromium!
+    const previewServer = await serveDir(join(out, "preview"));
+    const { chromium } = loadPlaywright(repo);
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage();
+      await page.goto(
+        `${previewServer.baseUrl}/index.html?id=${encodeURIComponent(pricing.id)}&theme=light`,
+        { waitUntil: "domcontentloaded" },
+      );
+      await page
+        .locator('[data-testid="billing-mode"]')
+        .waitFor({ state: "visible" });
+      assert.equal(
+        await page.locator('[data-testid="billing-mode"]').textContent(),
+        "Monthly",
+      );
+
+      // Click the stateful useState toggle -> live DOM updates to "Annual"!
+      await page.locator('[data-testid="toggle-btn"]').click();
+      assert.equal(
+        await page.locator('[data-testid="billing-mode"]').textContent(),
+        "Annual",
+      );
+
+      // Theme postMessage toggles dark class on html
+      await page.evaluate(() => {
+        window.postMessage({ type: "cp:theme", theme: "dark" }, "*");
+      });
+      await page.waitForFunction(() =>
+        document.documentElement.classList.contains("dark"),
+      );
+
+      // Reset postMessage resets React state back to "Monthly"
+      await page.evaluate(() => {
+        window.postMessage({ type: "cp:reset" }, "*");
+      });
+      await page.waitForFunction(
+        () =>
+          document.querySelector('[data-testid="billing-mode"]')
+            ?.textContent === "Monthly",
+      );
+
+      // Native CSF 3 story variant renders without Storybook installed
+      await page.goto(
+        `${previewServer.baseUrl}/index.html?id=${encodeURIComponent(badge.id)}&variant=alert`,
+        { waitUntil: "domcontentloaded" },
+      );
+      await page
+        .locator('[data-testid="metric-badge"]')
+        .waitFor({ state: "visible" });
+      assert.equal(
+        await page.locator('[data-testid="metric-badge"]').textContent(),
+        "Degraded latency",
+      );
+    } finally {
+      await browser.close();
+      await previewServer.close();
+    }
+  } finally {
+    await appServer.close();
+  }
+});
+
+test("App-repo-shaped fixture: shims CodePress SDK and Next.js imports, preserves app_slug/group, and downgrades context-coupled component", async () => {
+  const repo = join(scratch, "app-repo-fixture");
+  mkdirSync(join(repo, "apps/billing/src/components"), { recursive: true });
+  mkdirSync(join(repo, "apps/billing/src/lib"), { recursive: true });
+  mkdirSync(join(repo, "packages/ui/src/primitives"), { recursive: true });
+
+  writeFileSync(
+    join(repo, "package.json"),
+    JSON.stringify({ name: "codepress-app-acme", private: true }),
+  );
+  writeFileSync(
+    join(repo, "apps/billing/package.json"),
+    JSON.stringify({ name: "@app/billing", private: true }),
+  );
+  writeFileSync(
+    join(repo, "apps/billing/design-kit.fixtures.json"),
+    JSON.stringify({
+      api: {
+        "GET /invoices": {
+          status: 200,
+          body: { count: 4 },
+        },
+      },
+    }),
+  );
+  writeFileSync(
+    join(repo, "apps/billing/src/lib/codepress.ts"),
+    `export const CodePress = {
+  async api() { throw new Error("live network must never be called"); },
+};
+`,
+  );
+  writeFileSync(
+    join(repo, "apps/billing/src/index.css"),
+    `.invoice-widget { padding: 8px; border: 1px solid #ddd; }\n`,
+  );
+
+  // Component importing @/lib/codepress (shimmed to fixtures) + useState
+  writeFileSync(
+    join(repo, "apps/billing/src/components/InvoiceWidget.tsx"),
+    `import React, { useEffect, useState } from "react";
+import { CodePress } from "@/lib/codepress";
+
+export function InvoiceWidget() {
+  const [count, setCount] = useState<number | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    CodePress.api("api", "/invoices").then((res) => {
+      if (res.ok && res.body) setCount(res.body.count);
+    });
+  }, []);
+  return (
+    <div className="invoice-widget" data-testid="invoice-widget">
+      <span>Invoices: {count ?? "..."}</span>
+      <button type="button" onClick={() => setExpanded((e) => !e)}>
+        {expanded ? "Hide" : "Show"}
+      </button>
+    </div>
+  );
+}
+`,
+  );
+
+  // Component using next/link + next/image shims
+  writeFileSync(
+    join(repo, "apps/billing/src/components/NavPromo.tsx"),
+    `import React from "react";
+import Link from "next/link";
+import Image from "next/image";
+
+export function NavPromo() {
+  return (
+    <div data-testid="nav-promo">
+      <Image src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="Logo" width={16} height={16} />
+      <Link href="/upgrade">Upgrade plan</Link>
+    </div>
+  );
+}
+`,
+  );
+
+  // Context-coupled component inside apps/billing
+  writeFileSync(
+    join(repo, "apps/billing/src/components/NeedsHostContext.tsx"),
+    `import React, { createContext, useContext } from "react";
+export const HostCtx = createContext<string | null>(null);
+export function NeedsHostContext() {
+  const val = useContext(HostCtx);
+  if (!val) throw new Error("Missing HostCtx");
+  return <div data-testid="host-ctx">{val}</div>;
+}
+`,
+  );
+
+  // Shared UI library primitive + CSF 3 story
+  writeFileSync(
+    join(repo, "packages/ui/src/primitives/Pill.tsx"),
+    `import React from "react";
+export function Pill({ children = "Active" }: { children?: React.ReactNode }) {
+  return <span data-testid="ui-pill">{children}</span>;
+}
+`,
+  );
+  writeFileSync(
+    join(repo, "packages/ui/src/primitives/Pill.stories.tsx"),
+    `import { Pill } from "./Pill";
+export default { title: "Primitives/Pill", component: Pill };
+export const Default = { args: { children: "Active" } };
+`,
+  );
+
+  // Minimal route page rendering NeedsHostContext inside HostCtx.Provider
+  writeFileSync(
+    join(repo, "apps/billing/src/main.tsx"),
+    `import React from "react";
+import { createRoot } from "react-dom/client";
+import { HostCtx, NeedsHostContext } from "./components/NeedsHostContext";
+
+function App() {
+  return (
+    <HostCtx.Provider value="Acme Host">
+      <main>
+        <h1>Billing App</h1>
+        <NeedsHostContext />
+      </main>
+    </HostCtx.Provider>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<App />);
+`,
+  );
+
+  const distDir = join(repo, "dist");
+  await buildFixtureApp(
+    join(repo, "apps/billing/src/main.tsx"),
+    distDir,
+    join(repo, "apps/billing/src/index.css"),
+    join(repo, "apps/billing/src"),
+  );
+  const appServer = await serveDir(distDir);
+  const out = join(scratch, "app-repo-kit");
+  const configPath = join(repo, "design-kit.config.json");
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      version: 1,
+      out,
+      pages: {
+        baseUrl: appServer.baseUrl,
+        widths: [{ width: 1280, height: 800 }],
+        pages: [
+          {
+            name: "billing",
+            title: "Billing",
+            path: "/",
+            ready: "main h1",
+            slots: { main: ["main"] },
+          },
+        ],
+      },
+      components: {
+        include: [
+          "apps/*/src/components/**/*.{tsx,jsx}",
+          "packages/ui/src/**/*.{tsx,jsx}",
+        ],
+        extractFromPages: true,
+        interactive: true,
+      },
+    }),
+  );
+
+  try {
+    assert.equal(
+      (await cli(["capture", "pages", "--config", configPath])).code,
+      0,
+    );
+    const res = await cli([
+      "capture",
+      "components",
+      "--interactive",
+      "--config",
+      configPath,
+    ]);
+    assert.equal(res.code, 0, res.output);
+
+    const doc = readJson(join(out, "components.json"));
+    const invoice = doc.components.find((c) => c.name === "InvoiceWidget");
+    assert.equal(invoice.app_slug, "billing");
+    assert.equal(invoice.group, "billing");
+    assert.equal(invoice.interactive, true, JSON.stringify(invoice));
+
+    const promo = doc.components.find((c) => c.name === "NavPromo");
+    assert.equal(promo.app_slug, "billing");
+    assert.equal(promo.interactive, true, JSON.stringify(promo));
+
+    const pill = doc.components.find((c) => c.name === "Pill");
+    assert.equal(pill.group, "Primitives");
+    assert.equal(pill.interactive, true, JSON.stringify(pill));
+
+    const hostCtx = doc.components.find((c) => c.name === "NeedsHostContext");
+    assert.equal(hostCtx.app_slug, "billing");
+    assert.equal(hostCtx.interactive, false, JSON.stringify(hostCtx));
+    assert.match(hostCtx.interactive_reason ?? "", /Missing HostCtx/);
+    assert.ok(
+      hostCtx.static_html && existsSync(join(out, hostCtx.static_html)),
+    );
+    assert.match(
+      readFileSync(join(out, hostCtx.static_html), "utf8"),
+      /Acme Host/,
+    );
+  } finally {
+    await appServer.close();
+  }
+});

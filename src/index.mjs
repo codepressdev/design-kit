@@ -13,6 +13,13 @@ export {
 } from "./config.mjs";
 export { captureStories, playwrightVersion } from "./capture-stories.mjs";
 export { assertPageSources, capturePages } from "./capture-pages.mjs";
+export {
+  COMPONENTS_SCHEMA_VERSION,
+  captureComponents,
+  discoverSourceComponents,
+  sanitizeProps,
+  unifyComponents,
+} from "./capture-components.mjs";
 export { findForbidden, forbiddenNeedles } from "./pages.mjs";
 export { compose, find, loadKit, run as runKit } from "./kit.mjs";
 export {

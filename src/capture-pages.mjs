@@ -44,6 +44,16 @@ import {
   stateTitle,
 } from "./pages.mjs";
 import { ConfigError } from "./config.mjs";
+import {
+  DEFAULT_MAX_COMPONENTS,
+  DEFAULT_PROPS_MAX_BYTES,
+  DEFAULT_PROPS_MAX_DEPTH,
+  buildRouteComponentArtifacts,
+  decodeCpElementsMap,
+  extractComponentsFromPage,
+  sanitizeProps,
+  writeComponentsKit,
+} from "./capture-components.mjs";
 import { kitText, kitTextJson, visibleText } from "./kit.mjs";
 import { loadPlaywright } from "./playwright.mjs";
 
@@ -359,13 +369,31 @@ async function capturePage(context, page, viewport, theme, run, state = null) {
       await pageHooks.beforeSerialize({ shotPath });
     else if (run.screenshots) await tab.screenshot({ path: shotPath });
 
-    return await tab.evaluate(extractPage, {
+    const pageResult = await tab.evaluate(extractPage, {
       slots: page.slots,
       layoutSlots: page.layoutSlots ?? null,
       layout: settings.layout,
       appOrigin: new URL(baseUrl).origin,
       themeClasses,
     });
+    if (run.extractComponents && !state && theme === run.primaryTheme) {
+      let cpElementMap = null;
+      if (run.loadCpElementMap) {
+        cpElementMap = await run.loadCpElementMap(page.path);
+      }
+      try {
+        pageResult.components = await tab.evaluate(extractComponentsFromPage, {
+          appOrigin: new URL(baseUrl).origin,
+          cpElementMap,
+          maxDepth: run.componentOpts.maxDepth,
+          maxBytes: run.componentOpts.maxBytes,
+          maxComponents: run.componentOpts.maxComponents,
+        });
+      } catch {
+        pageResult.components = [];
+      }
+    }
+    return pageResult;
   } finally {
     await tab.close();
   }
@@ -559,6 +587,21 @@ export async function capturePages(config, options = {}) {
   const themes = settings.themes?.length ? settings.themes : ["light"];
   const themed = themes.length > 1;
   const captures = new Map();
+  const extractComponents =
+    options.extractComponents !== undefined
+      ? Boolean(options.extractComponents)
+      : Boolean(
+          config.components &&
+          config.components.enabled !== false &&
+          config.components.extractFromPages !== false,
+        );
+  const componentOpts = {
+    maxDepth: config.components?.propsMaxDepth ?? DEFAULT_PROPS_MAX_DEPTH,
+    maxBytes: config.components?.propsMaxBytes ?? DEFAULT_PROPS_MAX_BYTES,
+    maxComponents: config.components?.maxComponents ?? DEFAULT_MAX_COMPONENTS,
+  };
+  const extractedComponents = [];
+  const cpElementMapCache = new Map();
 
   const stops = [];
   const shutdown = async () => {
@@ -660,6 +703,37 @@ export async function capturePages(config, options = {}) {
               shotsDir,
               `${path.basename(file, ".html")}.png`,
             );
+            const loadCpElementMap = async (pagePath) => {
+              const firstSeg = String(pagePath ?? "")
+                .split("/")
+                .filter(Boolean)[0];
+              const candidates = [
+                ...(firstSeg ? [`/${firstSeg}/_codepress/elements.json`] : []),
+                "/_codepress/elements.json",
+              ];
+              for (const mapPath of candidates) {
+                if (cpElementMapCache.has(mapPath)) {
+                  const cached = cpElementMapCache.get(mapPath);
+                  if (cached) return cached;
+                  continue;
+                }
+                let decoded = null;
+                try {
+                  const res = await context.request.get(
+                    new URL(mapPath, baseUrl).href,
+                    { timeout: 3_000 },
+                  );
+                  if (res.ok()) {
+                    decoded = decodeCpElementsMap(await res.json());
+                  }
+                } catch {
+                  decoded = null;
+                }
+                cpElementMapCache.set(mapPath, decoded);
+                if (decoded) return decoded;
+              }
+              return null;
+            };
             const capture = await capturePage(
               context,
               page,
@@ -673,6 +747,10 @@ export async function capturePages(config, options = {}) {
                 themeClasses,
                 timeoutMs,
                 screenshots: Boolean(options.screenshots),
+                extractComponents,
+                primaryTheme: themes[0],
+                componentOpts,
+                loadCpElementMap,
               },
               state,
             );
@@ -778,6 +856,51 @@ export async function capturePages(config, options = {}) {
               if (!captures.has(id)) captures.set(id, {});
               captures.get(id)[theme] = row;
             } else rows.push(row);
+
+            if (extractComponents && Array.isArray(capture.components)) {
+              for (const comp of capture.components) {
+                let compHtml = comp.html ?? "";
+                for (const url of new Set(comp.images ?? [])) {
+                  const data = await inliner.inline(url);
+                  compHtml = compHtml.replace(
+                    new RegExp(
+                      `(src|href)="${escapeRegExp(url.replace(/&/g, "&amp;"))}"`,
+                      "g",
+                    ),
+                    data ? `$1="${data}"` : `$1=""`,
+                  );
+                }
+                compHtml = normalizeReactIds(compHtml).replaceAll(
+                  appOrigin,
+                  "",
+                );
+                for (const origin of options.stripOrigins ?? [])
+                  compHtml = compHtml.replaceAll(origin, "");
+                compHtml = compHtml.replaceAll(
+                  `http://127.0.0.1:${new URL(appOrigin).port}`,
+                  "",
+                );
+                const cleanProps = sanitizeProps(comp.props, componentOpts);
+                const compLeak = findForbidden(
+                  [
+                    compHtml,
+                    visibleText(compHtml),
+                    JSON.stringify(cleanProps),
+                  ].join("\n"),
+                  needles,
+                );
+                if (compLeak) throw new ForbiddenStringError();
+                extractedComponents.push({
+                  name: comp.name,
+                  file: comp.file || "",
+                  html: compHtml,
+                  props: cleanProps,
+                  route: page.name,
+                  width: viewport.width,
+                  css: routeCssFile(source),
+                });
+              }
+            }
             log(
               `captured ${label} (${capture.layout}, slots ${capture.slots.join(",")}, ${Math.round(Buffer.byteLength(html) / 1024)} KB, ${((performance.now() - pageStart) / 1000).toFixed(1)}s)`,
             );
@@ -838,6 +961,23 @@ export async function capturePages(config, options = {}) {
     pageNames,
     themes,
   });
+  if (extractComponents && extractedComponents.length > 0) {
+    const repoRoot = config.components?.root ?? config.configDir;
+    const { components, htmlFiles } = buildRouteComponentArtifacts(
+      extractedComponents,
+      { repoRoot, out, needles },
+    );
+    writeComponentsKit(out, {
+      components,
+      htmlFiles,
+      needles,
+      configDir: config.configDir,
+      theme: config.theme ?? null,
+    });
+    log(
+      `extracted ${components.length} rendered component${components.length === 1 ? "" : "s"} into ${out}/components.json`,
+    );
+  }
   timings.total_s = (performance.now() - startedAt) / 1000;
   const cpu = process.cpuUsage();
   log(

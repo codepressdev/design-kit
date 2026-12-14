@@ -167,8 +167,8 @@ export function loadConfig(file) {
 /** Validates a parsed config and resolves its paths against `path`'s folder. */
 export function resolveConfig(raw, path) {
   const errors = validate(raw);
-  if (!errors.length && !raw.stories && !raw.pages) {
-    errors.push("(the config): needs a stories or a pages section");
+  if (!errors.length && !raw.stories && !raw.pages && !raw.components) {
+    errors.push("(the config): needs a stories, pages, or components section");
   }
   raw.stories?.widths?.forEach((width, index) => {
     try {
@@ -281,6 +281,24 @@ export function resolveConfig(raw, path) {
       timeoutMs: p.timeoutMs ?? 30_000,
       forbidStrings: p.forbidStrings ?? [],
       pages: p.pages,
+    };
+  }
+  if (raw.components) {
+    const c = raw.components;
+    const root = at(c.root ?? ".");
+    config.components = {
+      enabled: c.enabled ?? true,
+      root,
+      extractFromPages: c.extractFromPages ?? true,
+      interactive: c.interactive ?? false,
+      include: c.include ?? null,
+      exclude: c.exclude ?? [],
+      css: c.css ?? null,
+      widths: c.widths ?? [{ width: 1280, height: 800 }],
+      maxComponents: c.maxComponents ?? 200,
+      smokeTimeoutMs: c.smokeTimeoutMs ?? 5_000,
+      propsMaxBytes: c.propsMaxBytes ?? 32 * 1024,
+      propsMaxDepth: c.propsMaxDepth ?? 6,
     };
   }
   return config;

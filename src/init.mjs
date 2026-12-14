@@ -430,6 +430,34 @@ function themeOf(dirs) {
   };
 }
 
+function componentsIn(project, packages) {
+  const hasReact = packages.some((dir) => {
+    const all = deps(readJson(join(dir, "package.json")));
+    return "react" in all || "react-dom" in all;
+  });
+  if (!hasReact) return null;
+  const include = [];
+  if (isDir(join(project, "apps"))) {
+    const appDirs = safeReaddir(join(project, "apps")).filter(
+      (entry) =>
+        entry.isDirectory() &&
+        !entry.name.startsWith("_") &&
+        !entry.name.startsWith(".") &&
+        entry.name !== "backend" &&
+        isDir(join(project, "apps", entry.name, "src", "components")),
+    );
+    if (appDirs.length) include.push("apps/*/src/components/**/*.{tsx,jsx}");
+  }
+  if (isDir(join(project, "packages", "ui", "src")))
+    include.push("packages/ui/src/**/*.{tsx,jsx}");
+  if (isDir(join(project, "src", "components")))
+    include.push("src/components/**/*.{tsx,jsx}");
+  else if (isDir(join(project, "components")))
+    include.push("components/**/*.{tsx,jsx}");
+  if (!include.length) return null;
+  return { include };
+}
+
 /**
  * Everything `init` decides from: the project folder (`root`, where the
  * config goes) and the repository around it.
@@ -497,6 +525,7 @@ export function detectProject(root) {
     playwright: playwrightOf(project, repoRoot),
     theme: themeOf(packages),
     nodeVersion: nodeVersionOf(project, repoRoot),
+    components: componentsIn(project, packages),
   };
 }
 
@@ -714,6 +743,12 @@ export function buildConfig(found, storage) {
       },
     ],
   };
+  if (found.components?.include?.length) {
+    config.components = {
+      include: found.components.include,
+      interactive: true,
+    };
+  }
   return config;
 }
 
@@ -876,6 +911,14 @@ export function buildWorkflow(
       - name: Build Storybook and capture stories
         working-directory: \${{ runner.temp }}/design-kit-cli
         run: design-kit capture stories --config "$CONFIG"
+`
+    : "";
+  const componentsStep = found.components
+    ? `
+      - name: Capture components and interactive preview
+        continue-on-error: true
+        working-directory: \${{ runner.temp }}/design-kit-cli
+        run: design-kit capture components --interactive --config "$CONFIG"
 `
     : "";
 
@@ -1065,7 +1108,7 @@ ${storiesStep}
           else
             design-kit capture pages --config "$CONFIG"
           fi
-
+${componentsStep}
       # Nothing captured yet (no stories, and the pages still have ${TODO}s):
       # the run ends here with a warning instead of failing to upload.
       - name: Nothing to capture yet

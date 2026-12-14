@@ -34,7 +34,8 @@
     "storage": { "$ref": "#/$defs/storage" },
     "theme": { "$ref": "#/$defs/theme" },
     "stories": { "$ref": "#/$defs/stories" },
-    "pages": { "$ref": "#/$defs/pages" }
+    "pages": { "$ref": "#/$defs/pages" },
+    "components": { "$ref": "#/$defs/components" }
   },
   "$defs": {
     "storage": {
@@ -458,6 +459,72 @@
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/$defs/page" }
+        }
+      }
+    },
+    "components": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Route-time React component extraction (`capture pages`) and zero-Storybook stateful JS preview bundling (`capture components --interactive`).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether component capture is enabled. Default true when this section is present."
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source root folder to discover components from. Default \".\"."
+        },
+        "extractFromPages": {
+          "type": "boolean",
+          "description": "Extract rendered React component DOM and sanitized fiber props during `capture pages`. Default true when this section is present."
+        },
+        "interactive": {
+          "type": "boolean",
+          "description": "Build the stateful JS preview bundle (`preview/`) and smoke-check components in Chromium during `capture components`. Default false unless `--interactive` is passed."
+        },
+        "include": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Globs relative to `root` naming component and CSF 3 story files (for example `src/components/**/*.{tsx,jsx}`)."
+        },
+        "exclude": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Globs relative to `root` to skip during component discovery."
+        },
+        "css": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Global CSS entry files relative to `root` imported into the interactive preview host (auto-detected when omitted)."
+        },
+        "widths": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/size" },
+          "description": "Viewport sizes used when capturing standalone component previews. Default 1280x800."
+        },
+        "maxComponents": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum number of components to bundle and smoke-check in one run. Default 200."
+        },
+        "smokeTimeoutMs": {
+          "type": "integer",
+          "minimum": 100,
+          "description": "Per-component Playwright smoke-check timeout in milliseconds. Default 5000."
+        },
+        "propsMaxBytes": {
+          "type": "integer",
+          "minimum": 256,
+          "description": "Maximum serialized byte size for extracted runtime props per component. Default 32768 (32 KiB)."
+        },
+        "propsMaxDepth": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum object/array nesting depth for extracted runtime props. Default 6."
         }
       }
     }

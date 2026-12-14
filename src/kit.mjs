@@ -94,8 +94,9 @@ function readJson(file, fallback) {
 }
 
 /**
- * Story rows from index.json plus route rows from routes.json, by id, and
- * each row's visible text from text.json when the kit has one.
+ * Story rows from index.json, route rows from routes.json, and optional
+ * component rows from components.json, by id, plus each row's visible text
+ * from text.json when the kit has one.
  */
 export function loadKit(dir) {
   const manifest = readJson(join(dir, "manifest.json"), null);
@@ -108,6 +109,50 @@ export function loadKit(dir) {
       rows.set(row.id, row);
     }
   }
+  const componentsDoc = readJson(join(dir, "components.json"), null);
+  const components = Array.isArray(componentsDoc?.components)
+    ? componentsDoc.components
+    : null;
+  if (components) {
+    for (const comp of components) {
+      if (
+        !comp ||
+        typeof comp.id !== "string" ||
+        typeof comp.static_html !== "string" ||
+        !comp.static_html
+      ) {
+        continue;
+      }
+      if (rows.has(comp.id)) continue;
+      let bytes;
+      try {
+        const abs = join(dir, comp.static_html);
+        if (existsSync(abs)) bytes = statSync(abs).size;
+      } catch {
+        // leave bytes undefined
+      }
+      const widthMatch = /@(\d+)\.html$/.exec(comp.static_html);
+      const width = widthMatch
+        ? Number(widthMatch[1])
+        : Array.isArray(comp.widths) && Number.isInteger(comp.widths[0])
+          ? comp.widths[0]
+          : undefined;
+      rows.set(comp.id, {
+        id: comp.id,
+        kind: "component",
+        title: comp.name || comp.id,
+        component: comp.name || undefined,
+        file: comp.static_html,
+        ...(comp.file ? { source_file: comp.file } : {}),
+        ...(comp.css ? { css: comp.css } : {}),
+        ...(comp.group ? { group: comp.group } : {}),
+        ...(width ? { width } : {}),
+        ...(bytes !== undefined ? { bytes } : {}),
+        interactive: Boolean(comp.interactive),
+        ...(comp.preview_entry ? { preview_entry: comp.preview_entry } : {}),
+      });
+    }
+  }
   const sorted = [...rows.values()].sort((a, b) =>
     a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
   );
@@ -117,15 +162,17 @@ export function loadKit(dir) {
     manifest,
     rows: sorted,
     byId: new Map(rows),
-    // Only a kit with text.json has it, so an older kit loads as before.
+    // Only a kit with text.json or components.json has them, so older kits load as before.
     ...(text ? { text } : {}),
+    ...(components ? { components } : {}),
   };
 }
 
 function rowSource(row) {
-  return row.kind === "route" || row.id.startsWith("route:")
-    ? "routes"
-    : "stories";
+  if (row.kind === "route" || row.id.startsWith("route:")) return "routes";
+  if (row.kind === "component" || row.id.startsWith("component:"))
+    return "components";
+  return "stories";
 }
 
 /** A source's stylesheet: `manifest.css[source]`, else `css/<source>.css`. */
@@ -137,17 +184,23 @@ function cssFile(kit, source) {
 }
 
 /**
- * The stylesheet a row needs: a route row of a page source names its own
+ * The stylesheet a row needs: a route or component row may name its own
  * (`css`, inside the kit's css folder), any other row its source's.
  */
 function rowCssFile(kit, row) {
   const source = rowSource(row);
   if (
-    source === "routes" &&
+    (source === "routes" || source === "components") &&
     typeof row.css === "string" &&
     /^css\/[^/]+\.css$/.test(row.css)
   )
     return row.css;
+  if (source === "components") {
+    if (existsSync(join(kit.dir, "css/components.css")))
+      return "css/components.css";
+    if (existsSync(join(kit.dir, "css/routes.css"))) return "css/routes.css";
+    return cssFile(kit, "stories");
+  }
   return cssFile(kit, source);
 }
 
@@ -203,7 +256,9 @@ function distance(a, b) {
 /** Up to five candidates, closest first. */
 export function nearMatches(wanted, candidates) {
   const needle = wanted.toLowerCase();
-  const bare = needle.replace(/^(story|route):/, "").replace(/@\d+$/, "");
+  const bare = needle
+    .replace(/^(story|route|component):/, "")
+    .replace(/@\d+$/, "");
   return candidates
     .map((candidate) => {
       const hay = candidate.toLowerCase();
@@ -3050,6 +3105,11 @@ function showText(kit, id, full) {
     `file: ${snippetPath(kit, row)}  ${formatBytes(Buffer.byteLength(html))}`,
     ...(row.source_file ? [`source: ${row.source_file}`] : []),
     ...(row.slots?.length ? [`slots: ${row.slots.join(", ")}`] : []),
+    ...(row.kind === "component"
+      ? [
+          `interactive: ${row.interactive ? "true" : "false"}${row.preview_entry ? ` (${row.preview_entry})` : ""}`,
+        ]
+      : []),
     ...(row.theme_switch === "capture"
       ? [
           `themes: ${[row.theme ?? "light", ...Object.keys(row.variants ?? {})].join(", ")} (captured; compose --theme picks one)`,
@@ -3085,6 +3145,10 @@ function failedIds(dir) {
 export function kitSummaryLine(kit) {
   const manifest = kit.manifest ?? {};
   const routes = kit.rows.filter((row) => rowSource(row) === "routes").length;
+  const components = kit.rows.filter(
+    (row) => rowSource(row) === "components",
+  ).length;
+  const stories = kit.rows.length - routes - components;
   const sha = typeof manifest.sha === "string" ? manifest.sha.slice(0, 7) : "";
   const built =
     typeof manifest.built_at === "string" ? `built ${manifest.built_at}` : "";
@@ -3096,8 +3160,9 @@ export function kitSummaryLine(kit) {
     : "no manifest.json";
   return [
     head,
-    `stories ${kit.rows.length - routes}`,
+    `stories ${stories}`,
     `routes ${routes}`,
+    ...(components > 0 ? [`components ${components}`] : []),
     `failed ${failed}${failed > 0 && failed <= 5 && ids.length ? ` (${ids.join(", ")})` : ""}`,
   ].join(" · ");
 }

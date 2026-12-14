@@ -55,6 +55,13 @@ const USAGE = `usage: design-kit <command> [options]
   capture pages     capture the configured pages of a running app
       [--config <file>] [--out <dir>] [--base-url <url>] [--only <name,...>]
       [--ready <name>=<selector>] [--screenshots <dir>] [--timeout <ms>]
+      [--extract-components | --no-extract-components]
+  capture components
+                    discover React components and CSF 3 stories with zero
+                    Storybook installed, emit components.json, and optionally
+                    compile and smoke-check a stateful JS preview bundle
+      [--config <file>] [--out <dir>] [--root <dir>] [--interactive]
+      [--no-interactive] [--only <id,...>] [--timeout <ms>]
   annotate [<url>]  attach live in-app annotation and Send to Fix to a running
                     local server (zero code changes); writes .design-kit/redlines/
                     and optionally spawns a local coding agent
@@ -167,6 +174,8 @@ async function capturePagesCommand(argv) {
     ready: "list",
     screenshots: "value",
     timeout: "value",
+    "extract-components": "flag",
+    "no-extract-components": "flag",
   });
   const config = loadConfig(options.config);
   const ready = {};
@@ -180,6 +189,11 @@ async function capturePagesCommand(argv) {
     options.timeout === undefined ? undefined : Number(options.timeout);
   if (timeoutMs !== undefined && !(Number.isFinite(timeoutMs) && timeoutMs > 0))
     throw new ConfigError("--timeout takes a positive number of milliseconds");
+  const extractComponents = options["no-extract-components"]
+    ? false
+    : options["extract-components"]
+      ? true
+      : undefined;
   const { capturePages } = await import("./capture-pages.mjs");
   const session = { interrupted: false, browser: null };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
@@ -194,8 +208,51 @@ async function capturePagesCommand(argv) {
     ready,
     screenshots: options.screenshots ? resolve(options.screenshots) : undefined,
     timeoutMs,
+    extractComponents,
     session,
   });
+}
+
+async function captureComponentsCommand(argv) {
+  const options = parse(argv, {
+    config: "value",
+    out: "value",
+    root: "value",
+    interactive: "flag",
+    "no-interactive": "flag",
+    only: "value",
+    timeout: "value",
+  });
+  const timeoutMs =
+    options.timeout === undefined ? undefined : Number(options.timeout);
+  if (timeoutMs !== undefined && !(Number.isFinite(timeoutMs) && timeoutMs > 0))
+    throw new ConfigError("--timeout takes a positive number of milliseconds");
+  let config = null;
+  try {
+    config = loadConfig(options.config);
+  } catch (error) {
+    if (options.config || (!options.root && !options.out)) throw error;
+    config = {
+      file: null,
+      configDir: resolve(options.root ?? "."),
+      raw: {},
+      out: options.out ? resolve(options.out) : undefined,
+    };
+  }
+  const interactive = options["no-interactive"]
+    ? false
+    : options.interactive
+      ? true
+      : undefined;
+  const { captureComponents } = await import("./capture-components.mjs");
+  await captureComponents(config, {
+    out: options.out,
+    root: options.root ? resolve(options.root) : undefined,
+    interactive,
+    only: options.only?.split(",").filter(Boolean),
+    timeoutMs,
+  });
+  return 0;
 }
 
 /**
@@ -490,6 +547,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return await captureStories(rest);
     if (command === "capture" && sub === "pages")
       return await capturePagesCommand(rest);
+    if (command === "capture" && sub === "components")
+      return await captureComponentsCommand(rest);
     if (command === "annotate") {
       const { annotateCommand } = await import("./annotate-cli.mjs");
       return await annotateCommand(argv.slice(1));
