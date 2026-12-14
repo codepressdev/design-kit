@@ -2134,7 +2134,34 @@ for (const [name, engine, width, height] of [
               ),
           ),
         );
-        const rect = await page.locator('[data-page-key="d"]').boundingBox();
+        // In Chromium the canvas draws its scale ×1.0001 for two frames once
+        // its view has been still for 150 ms, and again once a page has its
+        // size, to resend a frame's transform: a box read in either window is
+        // 0.01% large, and `data-settled` is true between the two. The box is
+        // read in the page, at the moment the canvas is settled and the box
+        // is its design's own size.
+        const rect = await page
+          .waitForFunction(
+            ([size]) => {
+              const canvas = document.querySelector(
+                '[data-testid="plan-canvas"]',
+              );
+              const box = document
+                .querySelector('[data-page-key="d"]')
+                ?.getBoundingClientRect();
+              return canvas?.getAttribute("data-settled") === "true" &&
+                box?.width === size.width &&
+                box?.height === size.height
+                ? { x: box.x, y: box.y, width: box.width, height: box.height }
+                : null;
+            },
+            [design.viewport],
+            // A box that never is its design's size is a shift, not a wait:
+            // the read below then says by how much.
+            { timeout: 5_000 },
+          )
+          .then((handle) => handle.jsonValue())
+          .catch(() => page.locator('[data-page-key="d"]').boundingBox());
         // What is drawn: the live shot is its frame, the twin's paint
         // hidden under it; the twin shot is the twin, with no frame at all.
         const drawn = await page.evaluate(() => ({
