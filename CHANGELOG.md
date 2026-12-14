@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.30.0
+
+### Minor Changes
+
+- 6b0be3a: Capture Expo apps. `init` recognises an Expo app (`expo` with `expo-router` or `react-native-web`) and proposes pages from its static web export: `startCommand` runs `expo export --platform web` and the new `design-kit serve dist --port 8090` (a zero-dependency static server that answers `<path>`, `<path>.html`, `<path>/index.html`, then `index.html`), `waitUrl` `http://127.0.0.1:8090/`, and 390×844 only. An Expo app without `react-native-web` or `react-dom` gets a message naming what to add and no `pages` section (and nothing written when it has nothing else to capture); the workflow's page capture skips a config without one. react-native-web pages capture with their `data-testid` selectors and every rule inserted up to the ready selector, and sheets from several pages now merge group by group (`[stylesheet-group]`), so a rule one page created late keeps its precedence in the kit's CSS. The frames are the web rendering at phone width: no native iOS or Android chrome and no simulator capture.
+
 ## 0.29.1
 
 ### Patch Changes
