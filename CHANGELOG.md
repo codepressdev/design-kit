@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.27.1
+
+### Patch Changes
+
+- 7ff85b3: Inactive design-kit pages and embedded kit figures on a plan canvas are styled again. A page's stylesheet was dropped whenever its CSS held text that looks like a tag, which every Tailwind v4 stylesheet does (`@property … { syntax: "<length>" }`), as do `data:` SVG images and comments such as `/* <div> */`, so inactive pages showed raw blue links and unstyled icons. A page's own `<style>` now keeps its full CSS in its Static Twin, in a kit figure, and when the design kit composes a page; a `<style>` inside an SVG or MathML element that holds markup is still dropped.
+
 ## 0.27.0
 
 ### Minor Changes
