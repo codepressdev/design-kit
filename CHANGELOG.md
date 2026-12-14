@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.31.0
+
+### Minor Changes
+
+- 4aaaa52: `capture components` covers every App in a shared App repository. A new `components.maxComponentsPerApp` (default 150) caps each App (`apps/<slug>/`; `packages/ui` and components outside an App count as one), and `maxComponents` is now an overall ceiling (default 5000, the indexer's limit) shared round-robin across Apps when it binds. Each capped App is logged with its count. `--interactive` builds one preview bundle per App under `preview/apps/<slug>/` (and `preview/shared/`), with the App's own `vite.config.*` and the Vite it installs, so its `@/` aliases, `?raw` and `import.meta.glob` resolve as in its own build. It falls back to the shared Vite build, then esbuild, for that App only. An App that still fails marks only its own components `interactive: false` with a reason. A repository with one group keeps a single bundle at `preview/`. With several, a root `preview/index.html` routes `?id=` to the right bundle. `preview_entry` is now relative to `preview/` (`apps/<slug>/index.html?id=…`), the root the preview gateway serves. The smoke check runs each App in its own browser context, four pages at a time. Stylesheets that `@import` packages installed only beside the CLI (Tailwind, fonts) or a workspace package by name now resolve. A new `components.maxPreviewBytes` (default 200 MiB) leaves out the largest App bundles first when `preview/` would pass it.
+
 ## 0.30.0
 
 ### Minor Changes
