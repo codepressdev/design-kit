@@ -1,0 +1,47 @@
+{
+  "replica": "@react-native-community/slider/default",
+  "replica_source": "kit",
+  "replica_sha": "fed65694b388f877",
+  "case": "slider",
+  "reference": "test/fixtures/replica-references/slider.ios-dark.png",
+  "score": 0.2,
+  "threshold": 12,
+  "passed": true,
+  "theme": "dark",
+  "platform": "ios",
+  "reference_source": "ios-simulator",
+  "width": 402,
+  "height": 64,
+  "checks": [
+    {
+      "replica": "@react-native-community/slider/default",
+      "replica_source": "kit",
+      "replica_sha": "fed65694b388f877",
+      "case": "slider",
+      "reference": "test/fixtures/replica-references/slider.ios-light.png",
+      "score": 0,
+      "threshold": 12,
+      "passed": true,
+      "theme": "light",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 64
+    },
+    {
+      "replica": "@react-native-community/slider/default",
+      "replica_source": "kit",
+      "replica_sha": "fed65694b388f877",
+      "case": "slider",
+      "reference": "test/fixtures/replica-references/slider.ios-dark.png",
+      "score": 0.2,
+      "threshold": 12,
+      "passed": true,
+      "theme": "dark",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 64
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "replica": "@react-native-segmented-control/segmented-control/default",
+  "replica_source": "kit",
+  "replica_sha": "4d8ddeaba1ac27a9",
+  "case": "segmented-control",
+  "reference": "test/fixtures/replica-references/segmented-control.ios-dark.png",
+  "score": 1.3,
+  "threshold": 12,
+  "passed": true,
+  "theme": "dark",
+  "platform": "ios",
+  "reference_source": "ios-simulator",
+  "width": 402,
+  "height": 64,
+  "checks": [
+    {
+      "replica": "@react-native-segmented-control/segmented-control/default",
+      "replica_source": "kit",
+      "replica_sha": "4d8ddeaba1ac27a9",
+      "case": "segmented-control",
+      "reference": "test/fixtures/replica-references/segmented-control.ios-light.png",
+      "score": 1.7,
+      "threshold": 12,
+      "passed": true,
+      "theme": "light",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 64
+    },
+    {
+      "replica": "@react-native-segmented-control/segmented-control/default",
+      "replica_source": "kit",
+      "replica_sha": "4d8ddeaba1ac27a9",
+      "case": "segmented-control",
+      "reference": "test/fixtures/replica-references/segmented-control.ios-dark.png",
+      "score": 1.3,
+      "threshold": 12,
+      "passed": true,
+      "theme": "dark",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 64
+    }
+  ]
+}

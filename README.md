@@ -689,7 +689,50 @@ export, first in the project, then in this package:
 `.web.ts`, `.web.jsx` and `.web.js` work too. A scoped package keeps its scope
 folder (`@scope/name/<Export>.web.tsx`) and a default export is
 `default.web.tsx`. The replica file's default export (or its export named
-`<Export>`) is used in place of the real one, with the same props.
+`<Export>`) is used in place of the real one, with the same props. A replica
+also wins over a package's own web build: the package is bundled as usual
+and only the exports with a replica are replaced, so a project that uses none
+of them builds exactly as before.
+
+This package ships replicas of the common native components, drawn with
+their iOS look in light and dark (and an Android look where it differs):
+
+| Package                                                                                         | Replica of                                                     |
+| ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `react-native-screens`, `@react-navigation/native-stack` (through `@react-navigation/elements`) | the header: standard and large title, back button, bar buttons |
+| `expo-blur`, `@react-native-community/blur`                                                     | `BlurView` (CSS `backdrop-filter`; tint and intensity)         |
+| `@react-native-segmented-control/segmented-control`                                             | the segmented control                                          |
+| `@react-native-community/slider`                                                                | the slider                                                     |
+| `@react-native-picker/picker`                                                                   | the wheel picker (Android: the dropdown field)                 |
+| `@react-native-community/datetimepicker`                                                        | inline calendar, compact and wheel pickers                     |
+| `react-native-maps`                                                                             | `MapView` and `Marker`: a map drawn offline (approximated)     |
+| `expo-video`, `react-native-video`                                                              | the frame or poster with the native controls                   |
+| `react-native` (opt-in)                                                                         | `Switch` and `ActivityIndicator` with the iOS look             |
+
+`components.reactNativeReplicas: ["Switch", "ActivityIndicator"]` turns the
+last row on (react-native-web draws its own look otherwise), and
+`components.replicaPlatform: "android"` draws the Android looks. Each one is
+checked against an iOS simulator screenshot (see
+[Checking a replica](#checking-a-replica)) except the map, which no offline
+drawing can match to a real place's streets, and the Android looks, which
+have no emulator screenshots: those are `unchecked`.
+
+**Checking a replica.** `design-kit replica check <package>/<Export>
+--reference <png>` renders the replica in headless Chromium at the
+reference's size and compares the two in the page: the score is the percent
+of pixels that differ (by more than a small colour tolerance, and with no
+matching pixel next to them, so anti-aliasing does not count). It writes
+`.design-kit/replicas/<package>/<Export>.check.json` and a side-by-side PNG
+(reference, replica, differences in red), and exits 1 over the threshold
+(default 12%). Options: `--props <json>` (or `@file`; `{"$date": iso}` is a
+Date and `{"$el": "Picker.Item", "props": {…}}` an element),
+`--width`/`--height` (points; default the reference's pixel size over
+`--scale`, 3), `--theme light|dark`, `--platform ios|android`,
+`--threshold`, `--backdrop <png>` (drawn under a `BlurView`) and
+`--reference-source ios-simulator|android-emulator|published`. A replica
+counts as checked only while every check for its platform against a
+simulator or emulator passes and its source is the one checked (editing it
+unchecks it); a published screenshot never checks it.
 
 **`native_stand_ins`.** Each component row lists what it rendered or called
 from native packages, so a caption can say which parts are not the real
@@ -697,13 +740,21 @@ thing (rows with none have no key):
 
 ```json
 "native_stand_ins": [
-  { "package": "react-native-maps", "export": "MapView", "kind": "replica" },
+  { "package": "expo-blur", "export": "BlurView", "kind": "replica",
+    "source": "kit", "platform": "ios",
+    "check": { "score": 1.2, "threshold": 12, "reference_source": "ios-simulator", "themes": ["dark", "light"] } },
+  { "package": "react-native-maps", "export": "default", "kind": "replica",
+    "source": "kit", "platform": "ios", "check": "unchecked" },
   { "package": "react-native-maps", "export": "getCurrentPosition", "kind": "placeholder" }
 ]
 ```
 
-`kind` is `"replica"` when a replica file rendered, else `"placeholder"`.
-`kit.mjs show component:<name>` prints them as `stood in:`.
+`kind` is `"replica"` when a replica file rendered, else `"placeholder"`. A
+replica row also says where it came from (`source`: `kit` or `project`), the
+look it drew (`platform`) and its `check`: the largest score of its passing
+checks for that platform, or `"unchecked"`. `kit.mjs show component:<name>`
+prints them as `stood in: BlurView (expo-blur, replica, 1.2% from iOS
+simulator), …`.
 
 **A story per screen.** Components are captured one by one, so a whole screen
 is captured by giving it a story: `src/screens/ProfileScreen.stories.tsx`
@@ -712,7 +763,8 @@ and whose named exports are its states (`export const Loaded = { args: … }`).
 A screen that reads navigation or data hooks needs a story that renders it
 inside the providers it expects (a `render` or `decorators`).
 
-Not covered: full-screen capture with navigation, and simulator screenshots.
+Not covered: full-screen capture with navigation, simulator screenshots of
+whole screens, and motion (scroll-linked blur, springs).
 
 ## Commands
 
@@ -735,6 +787,9 @@ design-kit capture pages   [--config f] [--out dir] [--base-url url] [--only nam
 design-kit capture ios     [--config f] [--out dir] [--only name,...] [--device name]
                            [--no-dark]
 design-kit serve           dir [--port n] [--host h]
+design-kit replica check  package/Export --reference png [--props json] [--width pt --height pt]
+                          [--theme light|dark] [--platform ios|android] [--threshold percent]
+design-kit replica list   [--kit dir]
 design-kit annotate [url]  [--agent claude|codex|agy|<cmd>] [--agent-arg arg]
                            [--port n] [--root dir] [--endpoint url] [--no-open]
 design-kit kit info|find|show|compose ...   [--kit dir]

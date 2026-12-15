@@ -1,0 +1,47 @@
+{
+  "replica": "expo-blur/BlurView",
+  "replica_source": "kit",
+  "replica_sha": "86162f74d9ea9b6d",
+  "case": "expo-blur",
+  "reference": "test/fixtures/replica-references/expo-blur.ios-dark.png",
+  "score": 1.1,
+  "threshold": 12,
+  "passed": true,
+  "theme": "dark",
+  "platform": "ios",
+  "reference_source": "ios-simulator",
+  "width": 402,
+  "height": 160,
+  "checks": [
+    {
+      "replica": "expo-blur/BlurView",
+      "replica_source": "kit",
+      "replica_sha": "86162f74d9ea9b6d",
+      "case": "expo-blur",
+      "reference": "test/fixtures/replica-references/expo-blur.ios-light.png",
+      "score": 1.2,
+      "threshold": 12,
+      "passed": true,
+      "theme": "light",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 160
+    },
+    {
+      "replica": "expo-blur/BlurView",
+      "replica_source": "kit",
+      "replica_sha": "86162f74d9ea9b6d",
+      "case": "expo-blur",
+      "reference": "test/fixtures/replica-references/expo-blur.ios-dark.png",
+      "score": 1.1,
+      "threshold": 12,
+      "passed": true,
+      "theme": "dark",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 160
+    }
+  ]
+}

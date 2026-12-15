@@ -1,0 +1,47 @@
+{
+  "replica": "@react-native-community/blur/BlurView",
+  "replica_source": "kit",
+  "replica_sha": "fe27872edcad65cb",
+  "case": "community-blur",
+  "reference": "test/fixtures/replica-references/community-blur.ios-dark.png",
+  "score": 2.2,
+  "threshold": 12,
+  "passed": true,
+  "theme": "dark",
+  "platform": "ios",
+  "reference_source": "ios-simulator",
+  "width": 402,
+  "height": 160,
+  "checks": [
+    {
+      "replica": "@react-native-community/blur/BlurView",
+      "replica_source": "kit",
+      "replica_sha": "fe27872edcad65cb",
+      "case": "community-blur",
+      "reference": "test/fixtures/replica-references/community-blur.ios-light.png",
+      "score": 4.9,
+      "threshold": 12,
+      "passed": true,
+      "theme": "light",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 160
+    },
+    {
+      "replica": "@react-native-community/blur/BlurView",
+      "replica_source": "kit",
+      "replica_sha": "fe27872edcad65cb",
+      "case": "community-blur",
+      "reference": "test/fixtures/replica-references/community-blur.ios-dark.png",
+      "score": 2.2,
+      "threshold": 12,
+      "passed": true,
+      "theme": "dark",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 160
+    }
+  ]
+}

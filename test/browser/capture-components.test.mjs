@@ -35,6 +35,7 @@ import { loadPlaywright } from "../../src/playwright.mjs";
 import {
   seedReactNativeWebCache,
   writeMapViewReplica,
+  writeNativeStackFixture,
   writeReactNativeFixture,
 } from "../helpers/react-native-fixture.mjs";
 
@@ -730,7 +731,7 @@ createRoot(document.getElementById("root")!).render(<App />);
 });
 
 /** A plain React Native fixture with a 390-wide components config. */
-function reactNativeProject(name) {
+function reactNativeProject(name, components = {}) {
   const repo = writeReactNativeFixture(join(scratch, name));
   const out = join(scratch, `${name}-kit`);
   const configPath = join(repo, "design-kit.config.json");
@@ -743,6 +744,7 @@ function reactNativeProject(name) {
         include: ["src/components/**/*.{tsx,jsx}"],
         interactive: true,
         widths: [{ width: 390, height: 844 }],
+        ...components,
       },
     }),
   );
@@ -872,27 +874,50 @@ test("plain React Native project (no Expo, no react-native-web of its own): capt
   }
 });
 
-test("plain React Native project with a replica in .design-kit/replicas: MapView renders the replica and its row says so", async () => {
-  const { repo, out, configPath } = reactNativeProject("react-native-replica");
-  writeMapViewReplica(repo);
-  await withReactNativeWebCache("react-native-replica", async () => {
-    const res = await cli([
-      "capture",
-      "components",
-      "--interactive",
-      "--only",
-      "LocationCard",
-      "--config",
-      configPath,
-    ]);
-    assert.equal(res.code, 0, res.output);
+test("plain React Native project with a replica in .design-kit/replicas and the Android look: a rebuild into the same kit draws the project's MapView replica where the first build drew a placeholder, and it and the built-in replicas are unchecked, with no score, in components.json and kit show", async () => {
+  const { repo, out, configPath } = reactNativeProject("react-native-replica", {
+    replicaPlatform: "android",
   });
-  const location = readJson(join(out, "components.json")).components.find(
+  writeNativeStackFixture(repo);
+  const capture = (only) =>
+    withReactNativeWebCache("react-native-replica", async () => {
+      const res = await cli([
+        "capture",
+        "components",
+        "--interactive",
+        "--only",
+        only,
+        "--config",
+        configPath,
+      ]);
+      assert.equal(res.code, 0, res.output);
+    });
+  // First build: no replica yet, so MapView is a placeholder.
+  await capture("LocationCard");
+  const first = readJson(join(out, "components.json")).components.find(
     (c) => c.name === "LocationCard",
   );
+  assert.equal(first.native_stand_ins[0].kind, "placeholder");
+  assert.match(
+    readFileSync(join(out, first.static_html), "utf8"),
+    /data-cp-stand-in-kind="placeholder"/,
+  );
+  // The setup loop writes a replica and builds again into the same kit.
+  writeMapViewReplica(repo);
+  await capture("LocationCard,SettingsScreen");
+  const rows = readJson(join(out, "components.json")).components;
+  const location = rows.find((c) => c.name === "LocationCard");
   assert.equal(location.interactive, true, JSON.stringify(location));
+  // A project replica with no check file: unchecked.
   assert.deepEqual(location.native_stand_ins, [
-    { package: "react-native-fake-maps", export: "MapView", kind: "replica" },
+    {
+      package: "react-native-fake-maps",
+      export: "MapView",
+      kind: "replica",
+      source: "project",
+      platform: "android",
+      check: "unchecked",
+    },
     {
       package: "react-native-fake-maps",
       export: "getToken",
@@ -903,4 +928,83 @@ test("plain React Native project with a replica in .design-kit/replicas: MapView
   assert.match(html, /data-testid="map-replica"/);
   assert.match(html, /Map replica/);
   assert.doesNotMatch(html, /data-cp-native-stand-in/);
+  // The kit's words follow the new frame, not the first build's placeholder.
+  const words = JSON.stringify(readJson(join(out, "text.json"))[location.id]);
+  assert.match(words, /Map replica/);
+  assert.doesNotMatch(words, /showsUserLocation/);
+  // The built-in replicas drawn with the Android look: unchecked, never a
+  // score, though their iOS look is checked.
+  const settings = rows.find((c) => c.name === "SettingsScreen");
+  assert.equal(settings.interactive, true, JSON.stringify(settings));
+  assert.deepEqual(
+    settings.native_stand_ins.map((s) => [
+      s.export,
+      s.kind,
+      s.platform,
+      s.check,
+    ]),
+    [
+      ["Header", "replica", "android", "unchecked"],
+      ["BlurView", "replica", "android", "unchecked"],
+    ],
+  );
+  for (const [id, want] of [
+    [
+      location.id,
+      /stood in: MapView \(react-native-fake-maps, replica, unchecked, Android look\), getToken \(react-native-fake-maps, placeholder\)/,
+    ],
+    [
+      settings.id,
+      /stood in: Header \(@react-navigation\/elements, replica, unchecked, Android look\), BlurView \(expo-blur, replica, unchecked, Android look\)/,
+    ],
+  ]) {
+    const shown = await cli(["kit", "--kit", out, "show", id]);
+    assert.equal(shown.code, 0, shown.output);
+    assert.match(shown.output, want);
+    assert.doesNotMatch(shown.output, /% from/);
+  }
+});
+
+test("plain React Native project with a native-stack header and an expo-blur BlurView: both draw the kit's iOS replicas, not their own web builds or placeholders, and their rows carry the iOS simulator scores", async () => {
+  const { repo, out, configPath } = reactNativeProject("react-native-stack");
+  writeNativeStackFixture(repo);
+  await withReactNativeWebCache("react-native-stack", async () => {
+    const res = await cli([
+      "capture",
+      "components",
+      "--interactive",
+      "--only",
+      "SettingsScreen",
+      "--config",
+      configPath,
+    ]);
+    assert.equal(res.code, 0, res.output);
+  });
+  const settings = readJson(join(out, "components.json")).components.find(
+    (c) => c.name === "SettingsScreen",
+  );
+  assert.equal(settings.interactive, true, JSON.stringify(settings));
+  const rows = settings.native_stand_ins;
+  assert.deepEqual(
+    rows.map((s) => [s.package, s.export, s.kind, s.source, s.platform]),
+    [
+      ["@react-navigation/elements", "Header", "replica", "kit", "ios"],
+      ["expo-blur", "BlurView", "replica", "kit", "ios"],
+    ],
+  );
+  for (const row of rows) {
+    assert.equal(row.check.reference_source, "ios-simulator");
+    assert.deepEqual(row.check.themes, ["dark", "light"]);
+    assert.ok(row.check.score <= row.check.threshold, JSON.stringify(row));
+  }
+  const html = readFileSync(join(out, settings.static_html), "utf8");
+  assert.doesNotMatch(html, /elements-web-header|expo-blur-web/);
+  assert.doesNotMatch(html, /data-cp-native-stand-in/);
+  assert.match(html, /Settings/);
+  assert.match(html, /backdrop-filter/);
+  const shown = await cli(["kit", "--kit", out, "show", settings.id]);
+  assert.match(
+    shown.output,
+    /stood in: Header \(@react-navigation\/elements, replica, [\d.]+% from iOS simulator\), BlurView \(expo-blur, replica, [\d.]+% from iOS simulator\)/,
+  );
 });

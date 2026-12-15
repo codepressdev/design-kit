@@ -37,7 +37,10 @@ import {
   normalizeReactIds,
 } from "./pages.mjs";
 import { loadPlaywright } from "./playwright.mjs";
+import { replicaCheckStatus } from "./replica-check.mjs";
 import {
+  KIT_REPLICAS_DIR,
+  PROJECT_REPLICAS_DIR,
   STAND_INS_GLOBAL,
   createReactNativeSupport,
   ensureEsbuild,
@@ -45,6 +48,7 @@ import {
   withoutLocalPaths,
   fileUsesReactNative,
   importsPackage,
+  kitReplicaFolder,
 } from "./react-native-preview.mjs";
 
 export const COMPONENTS_SCHEMA_VERSION = 1;
@@ -1297,6 +1301,9 @@ export function unifyComponents({
       if (rc.static_html) {
         target.static_html = rc.static_html;
       }
+      if (rc.native_stand_ins?.length) {
+        target.native_stand_ins = rc.native_stand_ins;
+      }
       if (rc.css) target.css = rc.css;
       if (rc.routes?.length) {
         target.routes = [
@@ -1339,6 +1346,9 @@ export function unifyComponents({
         interactive: Boolean(rc.interactive),
         static_html: rc.static_html ?? null,
         ...(rc.preview_entry ? { preview_entry: rc.preview_entry } : {}),
+        ...(rc.native_stand_ins?.length
+          ? { native_stand_ins: rc.native_stand_ins }
+          : {}),
         ...(rc.css ? { css: rc.css } : {}),
         ...(rc.routes?.length ? { routes: [...rc.routes] } : {}),
         ...(rc.widths?.length ? { widths: [...rc.widths] } : {}),
@@ -1499,6 +1509,9 @@ export function unifyComponents({
         ...(entry.preview_entry ? { preview_entry: entry.preview_entry } : {}),
         ...(entry.interactive_reason
           ? { interactive_reason: entry.interactive_reason }
+          : {}),
+        ...(entry.native_stand_ins?.length
+          ? { native_stand_ins: entry.native_stand_ins }
           : {}),
         ...(entry.css ? { css: entry.css } : {}),
         ...(entry.routes?.length ? { routes: entry.routes } : {}),
@@ -2504,8 +2517,16 @@ function reactNativeVitePlugin(vite, rn, searchDirs) {
   return {
     name: "design-kit-react-native",
     enforce: "pre",
-    resolveId(source, importer) {
+    async resolveId(source, importer) {
       if (react[source]) return react[source];
+      const real = rn.realImport(source);
+      if (real) {
+        // A generated module's way to the package's own web build.
+        const found = await this.resolve(real.specifier, real.importer, {
+          skipSelf: true,
+        });
+        return found?.id ?? null;
+      }
       const native = rn.resolve(source, importer);
       if (native?.virtual) return `${VITE_NATIVE_PREFIX}${native.virtual}`;
       if (native?.path) return native.path;
@@ -2687,6 +2708,26 @@ async function bundleWithEsbuild({
         const ws = resolveWorkspacePackage(spec, rootDir);
         if (ws) return { path: ws };
         if (rn) {
+          const real = rn.realImport(spec);
+          if (real) {
+            // A generated module's way to the package's own web build.
+            const fromProject =
+              !real.importer ||
+              path.resolve(real.importer).startsWith(path.resolve(tempDir));
+            const found = await build.resolve(real.specifier, {
+              kind: args.kind,
+              importer: real.importer,
+              resolveDir: fromProject ? rootDir : path.dirname(real.importer),
+              pluginData: { [NATIVE_NAMESPACE]: true },
+            });
+            if (found.errors.length || !found.path)
+              return { errors: found.errors };
+            return {
+              path: found.path,
+              external: found.external,
+              sideEffects: found.sideEffects,
+            };
+          }
           const native = rn.resolve(spec, args.importer);
           if (native?.virtual)
             return { path: native.virtual, namespace: NATIVE_NAMESPACE };
@@ -3256,6 +3297,8 @@ export async function buildPreviewBundle({
         cacheDir: reactNative?.cacheDir ?? null,
         install: reactNative?.install,
         kitReplicasDir: reactNative?.kitReplicasDir,
+        reactNativeReplicas: reactNative?.replicas ?? [],
+        replicaPlatform: reactNative?.platform ?? "ios",
         log,
       });
       log(
@@ -3483,9 +3526,15 @@ function buildErrorLine(message) {
 
 /**
  * The `native_stand_ins` rows from what the preview page recorded: one per
- * package export, sorted, a replica winning over a placeholder.
+ * package export, sorted, a replica winning over a placeholder. A replica's
+ * row also says where it came from (`source`: kit or project) and how close
+ * its checks found it (`check`: {score, threshold, reference_source,
+ * themes}, or "unchecked") for the replica `platform`.
  */
-function nativeStandInRows(recorded) {
+export function nativeStandInRows(
+  recorded,
+  { rootDir = null, kitReplicasDir = KIT_REPLICAS_DIR, platform = "ios" } = {},
+) {
   const rows = new Map();
   for (const r of Array.isArray(recorded) ? recorded : []) {
     if (!r || typeof r.package !== "string" || typeof r.export !== "string")
@@ -3493,7 +3542,13 @@ function nativeStandInRows(recorded) {
     const kind = r.kind === "replica" ? "replica" : "placeholder";
     const key = `${r.package}\0${r.export}`;
     if (rows.get(key)?.kind === "replica") continue;
-    rows.set(key, { package: r.package, export: r.export, kind });
+    const row = { package: r.package, export: r.export, kind };
+    if (kind === "replica")
+      Object.assign(
+        row,
+        replicaCheckOf(r.replica, { rootDir, kitReplicasDir, platform }),
+      );
+    rows.set(key, row);
   }
   return [...rows.values()].sort((a, b) =>
     a.package === b.package
@@ -3504,6 +3559,35 @@ function nativeStandInRows(recorded) {
         ? -1
         : 1,
   );
+}
+
+/** The replica look a project asked for (`components.replicaPlatform`). */
+function replicaPlatformOf(settings) {
+  return settings?.replicaPlatform === "android" ? "android" : "ios";
+}
+
+/**
+ * Where a recorded replica came from and its check, from the record's
+ * "kit:<package>/<Export>.web.tsx" (or "project:…") label. A replica with no
+ * passing check for `platform`, or one the record does not name, is
+ * "unchecked".
+ */
+function replicaCheckOf(label, { rootDir, kitReplicasDir, platform }) {
+  const m = /^(kit|project):(.+\.web\.[cm]?[jt]sx?)$/.exec(
+    typeof label === "string" ? label : "",
+  );
+  if (!m || m[2].split("/").includes("..")) return { check: "unchecked" };
+  const base =
+    m[1] === "kit"
+      ? (kitReplicasDir ?? KIT_REPLICAS_DIR)
+      : rootDir
+        ? path.join(rootDir, PROJECT_REPLICAS_DIR)
+        : null;
+  const rel = m[1] === "kit" ? kitReplicaFolder(m[2]) : m[2];
+  const check = base
+    ? replicaCheckStatus(path.join(base, ...rel.split("/")), platform)
+    : "unchecked";
+  return { source: m[1], platform, check };
 }
 
 /**
@@ -3521,6 +3605,18 @@ function nativeStandInRows(recorded) {
  * (default `index.html`). Each group runs in its own browser context, so a
  * group whose check breaks downgrades only its own components.
  */
+/**
+ * True when `comp`'s static HTML is a snapshot an earlier smoke check took
+ * with native stand-ins in it (no page capture, its own component file), so a
+ * change of stand-ins must retake it.
+ */
+function retakesSnapshot(comp, width) {
+  if (!comp.static_html || comp.routes?.length) return false;
+  if (!comp.native_stand_ins?.length) return false;
+  const slug = comp._slug || comp.id.replace(/^component:/, "");
+  return comp.static_html === componentHtmlFile(slug, width);
+}
+
 export async function smokeCheckPreview({
   previewDir,
   components,
@@ -3532,6 +3628,7 @@ export async function smokeCheckPreview({
   concurrency = DEFAULT_SMOKE_CONCURRENCY,
   configDir,
   playwright = null,
+  replicas = {},
   log = () => {},
 }) {
   const bundledSet = new Set(bundledIds);
@@ -3606,7 +3703,7 @@ export async function smokeCheckPreview({
             }
             return { status, html, sheets, standIns };
           },
-          [!comp.static_html, STAND_INS_GLOBAL],
+          [!comp.static_html || retakesSnapshot(comp, width), STAND_INS_GLOBAL],
         );
 
         if (result?.status?.state === "ready" && pageErrors.length === 0) {
@@ -3697,10 +3794,16 @@ export async function smokeCheckPreview({
         comp.interactive = true;
         comp.preview_entry = `${entry}?id=${comp.id}`;
         delete comp.interactive_reason;
-        const standIns = nativeStandInRows(result.standIns);
+        const standIns = nativeStandInRows(result.standIns, replicas);
+        // A snapshot this check took in an earlier run shows the stand-ins of
+        // that run: once a placeholder became a replica (or the other way
+        // round), take it again rather than keep the old drawing.
+        const retake =
+          retakesSnapshot(comp, width) &&
+          JSON.stringify(comp.native_stand_ins) !== JSON.stringify(standIns);
         if (standIns.length) comp.native_stand_ins = standIns;
         else delete comp.native_stand_ins;
-        if (!comp.static_html && result.html?.trim()) {
+        if ((!comp.static_html || retake) && result.html?.trim()) {
           const slug = comp._slug || comp.id.replace(/^component:/, "");
           const htmlFile = componentHtmlFile(slug, width);
           const cleanHtml = normalizeReactIds(result.html).replaceAll(
@@ -4111,7 +4214,13 @@ export async function captureComponents(config, options = {}) {
         options.maxPreviewBytes ??
         settings.maxPreviewBytes ??
         DEFAULT_MAX_PREVIEW_BYTES,
-      reactNative: options.reactNative ?? null,
+      reactNative: {
+        ...options.reactNative,
+        replicas: Array.isArray(settings.reactNativeReplicas)
+          ? settings.reactNativeReplicas
+          : [],
+        platform: replicaPlatformOf(settings),
+      },
     });
     const byId = new Map(unified.map((c) => [c.id, c]));
     for (const [id, reason] of buildResult.buildFailed) {
@@ -4150,6 +4259,12 @@ export async function captureComponents(config, options = {}) {
         timeoutMs: smokeTimeoutMs,
         configDir,
         playwright: options.playwright,
+        replicas: {
+          rootDir,
+          kitReplicasDir:
+            options.reactNative?.kitReplicasDir ?? KIT_REPLICAS_DIR,
+          platform: replicaPlatformOf(settings),
+        },
         log,
       });
       htmlFiles = smoke.staticHtmlFiles;

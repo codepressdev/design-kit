@@ -1,0 +1,382 @@
+{
+  "about": "The built-in replicas' reference cases. Each case renders a built-in replica (`replica`, as <package>/<Export>) with `props` centered in a `size` canvas (points), and the reference app draws the UIKit view the library wraps (`native`) the same way; scripts/replica-references.mjs takes <id>.ios-<theme>.png from the iOS simulator. A case with `reference` reuses that case's images. `backdrop` is drawn under the canvas on both sides. Props use the check's JSON forms: {\"$date\": iso} for a Date and {\"$el\": Export, \"props\": {…}} for an element of the same package. A case with `approximated` (why) is drawn and compared for its side-by-side, but never recorded as a check: its replica stays unchecked.",
+  "cases": [
+    {
+      "id": "screens-header",
+      "replica": "react-native-screens/ScreenStackHeaderConfig",
+      "size": [402, 62],
+      "props": {
+        "title": "Settings",
+        "backTitle": "Back",
+        "headerRightBarButtonItems": [
+          {
+            "type": "button",
+            "title": "Edit"
+          }
+        ]
+      },
+      "native": {
+        "kind": "navbar",
+        "title": "Settings",
+        "backTitle": "Back",
+        "rightTitle": "Edit"
+      }
+    },
+    {
+      "id": "screens-header-large",
+      "replica": "react-native-screens/ScreenStackHeaderConfig",
+      "size": [402, 114],
+      "props": {
+        "title": "Inbox",
+        "largeTitle": true,
+        "headerRightBarButtonItems": [
+          {
+            "type": "button",
+            "title": "Edit"
+          }
+        ]
+      },
+      "native": {
+        "kind": "navbar",
+        "title": "Inbox",
+        "largeTitle": true,
+        "rightTitle": "Edit"
+      }
+    },
+    {
+      "id": "elements-header",
+      "replica": "@react-navigation/elements/Header",
+      "size": [402, 62],
+      "props": {
+        "title": "Settings",
+        "back": {
+          "title": "Back"
+        }
+      },
+      "native": {
+        "kind": "navbar",
+        "title": "Settings",
+        "backTitle": "Back"
+      }
+    },
+    {
+      "id": "expo-blur",
+      "replica": "expo-blur/BlurView",
+      "size": [402, 160],
+      "backdrop": "app/backdrop.png",
+      "props": {
+        "tint": "regular",
+        "intensity": 50,
+        "style": {
+          "width": 354,
+          "height": 112
+        }
+      },
+      "native": {
+        "kind": "blur",
+        "style": "regular",
+        "intensity": 0.5,
+        "inset": 24
+      }
+    },
+    {
+      "id": "community-blur",
+      "replica": "@react-native-community/blur/BlurView",
+      "size": [402, 160],
+      "backdrop": "app/backdrop.png",
+      "props": {
+        "blurType": "regular",
+        "style": {
+          "width": 354,
+          "height": 112
+        }
+      },
+      "native": {
+        "kind": "blur",
+        "style": "regular",
+        "inset": 24
+      }
+    },
+    {
+      "id": "segmented-control",
+      "replica": "@react-native-segmented-control/segmented-control/default",
+      "size": [402, 64],
+      "props": {
+        "values": ["Day", "Week", "Month"],
+        "selectedIndex": 1,
+        "style": {
+          "width": 360,
+          "height": 32
+        }
+      },
+      "native": {
+        "kind": "segmented",
+        "values": ["Day", "Week", "Month"],
+        "selectedIndex": 1,
+        "width": 360,
+        "height": 32
+      }
+    },
+    {
+      "id": "slider",
+      "replica": "@react-native-community/slider/default",
+      "size": [402, 64],
+      "props": {
+        "value": 0.4,
+        "minimumValue": 0,
+        "maximumValue": 1,
+        "style": {
+          "width": 360,
+          "height": 40
+        }
+      },
+      "native": {
+        "kind": "slider",
+        "value": 0.4,
+        "width": 360
+      }
+    },
+    {
+      "id": "picker",
+      "replica": "@react-native-picker/picker/Picker",
+      "size": [402, 232],
+      "props": {
+        "selectedValue": "kotlin",
+        "style": {
+          "width": 360
+        },
+        "children": [
+          {
+            "$el": "Picker.Item",
+            "props": {
+              "label": "Java",
+              "value": "java"
+            }
+          },
+          {
+            "$el": "Picker.Item",
+            "props": {
+              "label": "JavaScript",
+              "value": "js"
+            }
+          },
+          {
+            "$el": "Picker.Item",
+            "props": {
+              "label": "Kotlin",
+              "value": "kotlin"
+            }
+          },
+          {
+            "$el": "Picker.Item",
+            "props": {
+              "label": "Swift",
+              "value": "swift"
+            }
+          },
+          {
+            "$el": "Picker.Item",
+            "props": {
+              "label": "Rust",
+              "value": "rust"
+            }
+          }
+        ]
+      },
+      "native": {
+        "kind": "picker",
+        "items": ["Java", "JavaScript", "Kotlin", "Swift", "Rust"],
+        "selectedIndex": 2,
+        "width": 360,
+        "height": 216
+      }
+    },
+    {
+      "id": "datetimepicker-inline",
+      "replica": "@react-native-community/datetimepicker/default",
+      "size": [402, 400],
+      "props": {
+        "value": {
+          "$date": "2026-03-14T09:41:00Z"
+        },
+        "mode": "date",
+        "display": "inline",
+        "timeZoneName": "UTC",
+        "locale": "en-US"
+      },
+      "native": {
+        "kind": "datepicker",
+        "mode": "date",
+        "style": "inline",
+        "date": "2026-03-14T09:41:00Z",
+        "width": 370
+      }
+    },
+    {
+      "id": "datetimepicker-compact",
+      "replica": "@react-native-community/datetimepicker/default",
+      "size": [402, 64],
+      "props": {
+        "value": {
+          "$date": "2026-03-14T09:41:00Z"
+        },
+        "mode": "date",
+        "display": "compact",
+        "timeZoneName": "UTC",
+        "locale": "en-US"
+      },
+      "native": {
+        "kind": "datepicker",
+        "mode": "date",
+        "style": "compact",
+        "date": "2026-03-14T09:41:00Z"
+      }
+    },
+    {
+      "id": "datetimepicker-spinner",
+      "replica": "@react-native-community/datetimepicker/default",
+      "size": [402, 232],
+      "props": {
+        "value": {
+          "$date": "2026-03-14T09:41:00Z"
+        },
+        "mode": "date",
+        "display": "spinner",
+        "timeZoneName": "UTC",
+        "locale": "en-US"
+      },
+      "native": {
+        "kind": "datepicker",
+        "mode": "date",
+        "style": "wheels",
+        "date": "2026-03-14T09:41:00Z"
+      }
+    },
+    {
+      "id": "maps",
+      "replica": "react-native-maps/default",
+      "size": [402, 240],
+      "props": {
+        "initialRegion": {
+          "latitude": 37.7955,
+          "longitude": -122.3937,
+          "latitudeDelta": 0.02,
+          "longitudeDelta": 0.02
+        },
+        "style": {
+          "width": 402,
+          "height": 240
+        },
+        "children": [
+          {
+            "$el": "Marker",
+            "props": {
+              "coordinate": {
+                "latitude": 37.7955,
+                "longitude": -122.3937
+              },
+              "title": "Ferry Building"
+            }
+          }
+        ]
+      },
+      "native": {
+        "kind": "map",
+        "latitude": 37.7955,
+        "longitude": -122.3937,
+        "latitudeDelta": 0.02,
+        "longitudeDelta": 0.02,
+        "markers": [
+          {
+            "latitude": 37.7955,
+            "longitude": -122.3937,
+            "title": "Ferry Building"
+          }
+        ],
+        "settleMs": 6000,
+        "colors": 48
+      },
+      "approximated": "An offline drawing cannot match a real place's streets and coastline."
+    },
+    {
+      "id": "expo-video",
+      "replica": "expo-video/VideoView",
+      "size": [402, 226],
+      "props": {
+        "nativeControls": true,
+        "contentFit": "contain",
+        "style": {
+          "width": 402,
+          "height": 226
+        }
+      },
+      "native": {
+        "kind": "video",
+        "tap": true
+      }
+    },
+    {
+      "id": "react-native-video",
+      "replica": "react-native-video/default",
+      "reference": "expo-video",
+      "size": [402, 226],
+      "props": {
+        "controls": true,
+        "paused": true,
+        "resizeMode": "contain",
+        "style": {
+          "width": 402,
+          "height": 226
+        }
+      }
+    },
+    {
+      "id": "switch-on",
+      "replica": "react-native/Switch",
+      "size": [120, 56],
+      "props": {
+        "value": true
+      },
+      "native": {
+        "kind": "switch",
+        "on": true
+      }
+    },
+    {
+      "id": "switch-off",
+      "replica": "react-native/Switch",
+      "size": [120, 56],
+      "props": {
+        "value": false
+      },
+      "native": {
+        "kind": "switch",
+        "on": false
+      }
+    },
+    {
+      "id": "activity-indicator",
+      "replica": "react-native/ActivityIndicator",
+      "size": [64, 64],
+      "props": {
+        "size": "small"
+      },
+      "native": {
+        "kind": "spinner",
+        "large": false
+      }
+    },
+    {
+      "id": "activity-indicator-large",
+      "replica": "react-native/ActivityIndicator",
+      "size": [80, 80],
+      "props": {
+        "size": "large"
+      },
+      "native": {
+        "kind": "spinner",
+        "large": true
+      }
+    }
+  ]
+}

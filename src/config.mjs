@@ -314,6 +314,8 @@ export function resolveConfig(raw, path) {
       smokeTimeoutMs: c.smokeTimeoutMs ?? 5_000,
       propsMaxBytes: c.propsMaxBytes ?? 32 * 1024,
       propsMaxDepth: c.propsMaxDepth ?? 6,
+      reactNativeReplicas: c.reactNativeReplicas ?? [],
+      replicaPlatform: c.replicaPlatform ?? "ios",
     };
   }
   if (raw.ios) {

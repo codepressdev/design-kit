@@ -67,6 +67,12 @@ const USAGE = `usage: design-kit <command> [options]
                     compile and smoke-check a stateful JS preview bundle
       [--config <file>] [--out <dir>] [--root <dir>] [--interactive]
       [--no-interactive] [--only <id,...>] [--timeout <ms>]
+  replica check <package>/<Export> --reference <png>
+                    render a native component's replica in headless Chromium,
+                    compare it with a simulator screenshot and record the score
+      [--props <json>] [--width <pt> --height <pt>] [--theme light|dark]
+      [--platform ios|android]   design-kit replica --help for the rest
+  replica list      the kit's native stand-ins and their checks
   serve <dir>       serve a static web build (an Expo app's
                     \`expo export --platform web\` output) for capture pages:
                     <path>, <path>.html, <path>/index.html, else index.html
@@ -476,6 +482,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
       const { canvasCommand } = await import("./canvas/cli.mjs");
       return await canvasCommand(argv.slice(1));
+    }
+    if (command === "replica") {
+      const { replicaCommand } = await import("./replica-check.mjs");
+      return await replicaCommand(argv.slice(1));
     }
     // `kit --help` is the kit tool's own usage; anywhere else, this one.
     if (

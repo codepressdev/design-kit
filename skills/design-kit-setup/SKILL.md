@@ -134,17 +134,59 @@ captured this way, and a web App beside it is captured as before.
   or `decorators`). No Storybook install is needed; the capture reads the
   files.
 - After the local build (step 5), read `native_stand_ins` in
-  `components.json`: each row names the native-only parts that rendered as a
-  labelled placeholder. A visible placeholder that matters can be replaced by
-  a close replica at `.design-kit/replicas/<package>/<Export>.web.tsx` (its
-  default export renders in place of the real one, with the same props). List
-  the placeholders left in the pull request.
+  `components.json` (`kit.mjs show <id>` prints them on its `stood in:`
+  line). Each row is a native-only part drawn as a labelled `placeholder` or
+  a `replica`; a replica row says how close it is (`check`: its score from a
+  simulator, or `unchecked`). The kit draws its own replicas, iOS look in
+  light and dark, of the native-stack header (`react-native-screens`,
+  `@react-navigation/native-stack`), `BlurView` (`expo-blur`,
+  `@react-native-community/blur`), the segmented control, slider, picker and
+  date picker, `react-native-maps` (approximated: never checked, as no
+  offline drawing matches a real place), `expo-video` and
+  `react-native-video`. To draw React Native's own Switch and spinner with
+  the iOS look, set `components.reactNativeReplicas` to
+  `["Switch", "ActivityIndicator"]`; `components.replicaPlatform: "android"`
+  draws the Android looks, which are unchecked.
+- Replace each placeholder that shows in a frame with a replica, one at a
+  time, in at most 5 attempts each:
+  1. Write `.design-kit/replicas/<package>/<Export>.web.tsx` (a default
+     export is `default.web.tsx`) from the component's source and docs in
+     `node_modules`: its default export renders in place of the real one,
+     takes the props that change its look and ignores the rest, and draws
+     with React Native primitives or DOM elements, with no network. It
+     reads the theme with `useColorScheme()` from `react-native`.
+  2. Get a reference: a screenshot of the real component, light and dark,
+     from an iOS simulator or Android emulator when the person's simulator
+     tools can run one: a tiny screen that shows only the component on a
+     plain background, at a known size in points, taken at 2x so it stays
+     small. Keep the two beside the replica as
+     `<Export>.reference-light.png` and `<Export>.reference-dark.png`.
+     Without a simulator, use a screenshot from the library's docs with
+     `--reference-source published`: the replica stays `unchecked`.
+  3. Run the check with the light reference, then with the dark one and
+     `--theme dark`. `--width` and `--height` are the whole reference's
+     size in points, and `--scale` its pixels per point:
+     `npx design-kit replica check <package>/<Export> --reference <png> --props '<json>' --width <pt> --height <pt> --scale 2 --theme light`.
+     It writes `.design-kit/replicas/<package>/<Export>.check.json` and a
+     side-by-side, `<Export>.check-<theme>.png` (reference, replica,
+     differences in red), beside the replica. The score is the percent of
+     pixels that differ; it passes at 12% or less.
+  4. Look at the side-by-side, fix what differs (size, radius, colour,
+     spacing, font weight), and check again, until it passes or the fifth
+     attempt.
+  5. Build again (step 5) to see the replica in its frames. Commit the
+     replica, its references and `check.json`, and ignore the side-by-sides
+     (`.design-kit/replicas/**/*.check-*.png`). Editing a replica makes it
+     unchecked until it is checked again.
+     In the pull request, list each replica with its score, each one that did
+     not pass with what is still off, and the placeholders left.
 
 **Either way**, say in the pull request what the frames are not: the web
 rendering at phone width, with no pixel-exact iOS or Android chrome (status
 bar, navigation bar, native controls) and no simulator or device screenshots.
-A screen built on a native-only module shows its web fallback, or a
-placeholder or replica when the package has no web version.
+A screen built on a native-only module shows a replica when the kit or the
+project has one, else its web fallback, or a placeholder when the package has
+no web version.
 
 ## 4. Signing in
 

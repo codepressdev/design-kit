@@ -30,6 +30,7 @@ import {
   inferAppSlug,
   inferGroup,
   isSensitivePropKey,
+  nativeStandInRows,
   normalizeComponentFilePath,
   parseComponentExports,
   parseCsfStoryFile,
@@ -41,7 +42,23 @@ import {
 } from "../src/capture-components.mjs";
 import { loadConfig, validate } from "../src/config.mjs";
 import { buildConfig, detectProject } from "../src/init.mjs";
-import { compose, find, kitSummaryLine, loadKit, run } from "../src/kit.mjs";
+import {
+  compose,
+  find,
+  kitSummaryLine,
+  loadKit,
+  run,
+  standInText,
+} from "../src/kit.mjs";
+import {
+  checkFileFor,
+  describeCheck,
+  findReplica,
+  parseReplicaTarget,
+  recordCheck,
+  replicaCheckStatus,
+  replicaSha,
+} from "../src/replica-check.mjs";
 import {
   ESBUILD_VERSION,
   createReactNativeSupport,
@@ -59,6 +76,7 @@ import {
   writeReactNativeFixture,
   writeWebBuildNativePackage,
 } from "./helpers/react-native-fixture.mjs";
+import { builtInCases } from "./helpers/replica-cases.mjs";
 
 const scratch = mkdtempSync(
   join(process.env.TMPDIR || tmpdir(), "design-kit-components-unit-"),
@@ -1121,7 +1139,7 @@ describe("React Native projects without a web build", () => {
   }));
 
   /** Bundle the fixture with the real esbuild and return the emitted JS. */
-  async function bundleFixture(repo, name) {
+  async function bundleFixture(repo, name, { cacheDir, ...reactNative } = {}) {
     const out = join(scratch, `${name}-kit`);
     const logs = [];
     const result = await buildPreviewBundle({
@@ -1131,7 +1149,9 @@ describe("React Native projects without a web build", () => {
       components: RN_COMPONENTS.map((c) => ({ ...c })),
       bundlers: { vite: null },
       reactNative: {
-        cacheDir: seedReactNativeWebCache(join(scratch, `${name}-cache`)),
+        cacheDir:
+          cacheDir ?? seedReactNativeWebCache(join(scratch, `${name}-cache`)),
+        ...reactNative,
       },
       log: (line) => logs.push(line),
     });
@@ -1173,6 +1193,40 @@ describe("React Native projects without a web build", () => {
       logs.some((l) => /transpiling cool-jsx-lib/.test(l)),
       logs.join("\n"),
     );
+  });
+
+  it("a project without the packages the kit has replicas for builds byte for byte the same with the kit's replica library as with none", async () => {
+    const repo = writeReactNativeFixture(join(scratch, "rn-same"));
+    const cacheDir = seedReactNativeWebCache(join(scratch, "rn-same-cache"));
+    const emptyReplicas = join(scratch, "rn-same-no-replicas");
+    mkdirSync(emptyReplicas, { recursive: true });
+    // esbuild names chunks by a hash that covers the build's temporary
+    // folder, so two builds of the same project differ in those names only:
+    // they are read as <chunk>-HASH.js.
+    const unhashed = (text) =>
+      text.replace(/\b(chunk|preview)-[A-Z0-9]{8}\.js\b/g, "$1-HASH.js");
+    const files = (out) => {
+      const root = join(out, "preview");
+      return readdirSync(root, { recursive: true })
+        .map(String)
+        .filter((f) => statSync(join(root, f)).isFile())
+        .map(
+          (f) =>
+            `${unhashed(f)}\n${unhashed(readFileSync(join(root, f), "utf8"))}`,
+        )
+        .sort();
+    };
+    // The same out folder for both builds, so no path differs between them.
+    const withLibrary = await bundleFixture(repo, "rn-same", { cacheDir });
+    const withKitReplicas = files(withLibrary.out);
+    rmSync(withLibrary.out, { recursive: true, force: true });
+    const without = await bundleFixture(repo, "rn-same", {
+      cacheDir,
+      kitReplicasDir: emptyReplicas,
+    });
+    assert.equal(withLibrary.result.built, true);
+    assert.equal(without.result.built, true);
+    assert.deepEqual(withKitReplicas, files(without.out));
   });
 
   it("uses a replica from .design-kit/replicas instead of the placeholder", async () => {
@@ -1680,5 +1734,190 @@ All.getToken(); <All.Callout />;`,
     );
     assert.equal(rn.shouldTranspile("/x/node_modules/lodash/index.js"), false);
     assert.equal(rn.shouldTranspile("/x/src/App.js"), false);
+  });
+});
+
+describe("native replicas' checks", () => {
+  /** A project with one replica, and its check file when `checks` are given. */
+  function projectWithReplica(name, checks) {
+    const repo = join(scratch, name);
+    const file = join(repo, ".design-kit/replicas/expo-blur/BlurView.web.tsx");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      "export default function BlurView() { return null; }\n",
+    );
+    if (checks) {
+      const sha = replicaSha(file);
+      let doc = null;
+      for (const c of checks)
+        doc = recordCheck(doc, { replica_sha: sha, ...c });
+      writeFileSync(checkFileFor(file), JSON.stringify(doc));
+    }
+    return { repo, file };
+  }
+  const passing = (theme, extra = {}) => ({
+    replica: "expo-blur/BlurView",
+    reference: `blur.${theme}.png`,
+    score: theme === "light" ? 2.5 : 3.1,
+    threshold: 12,
+    passed: true,
+    theme,
+    platform: "ios",
+    reference_source: "ios-simulator",
+    ...extra,
+  });
+  const row = (
+    repo,
+    platform = "ios",
+    replica = "project:expo-blur/BlurView.web.tsx",
+  ) =>
+    nativeStandInRows(
+      [{ package: "expo-blur", export: "BlurView", kind: "replica", replica }],
+      { rootDir: repo, platform },
+    )[0];
+
+  it("every built-in iOS replica has a current, passing iOS simulator check in light and dark; MapView (approximated) has none and is unchecked; every Android look is unchecked", () => {
+    for (const entry of builtInCases()) {
+      const { pkg, exportName } = parseReplicaTarget(entry.replica);
+      const found = findReplica({ rootDir: null, pkg, exportName });
+      assert.equal(found?.source, "kit", entry.replica);
+      assert.equal(replicaCheckStatus(found.file, "android"), "unchecked");
+      const status = replicaCheckStatus(found.file, "ios");
+      if (entry.approximated) {
+        assert.equal(status, "unchecked", entry.replica);
+        assert.equal(existsSync(checkFileFor(found.file)), false);
+        continue;
+      }
+      // Run `node scripts/check-replicas.mjs` after changing a replica.
+      assert.notEqual(
+        status,
+        "unchecked",
+        `${entry.replica}: re-run scripts/check-replicas.mjs`,
+      );
+      assert.deepEqual(status.themes, ["dark", "light"]);
+      assert.equal(status.reference_source, "ios-simulator");
+      assert.ok(status.score <= status.threshold, entry.replica);
+    }
+  });
+
+  it("a project replica with no check file is unchecked, and a check counts only while the replica is unchanged and passing, for its platform, against a simulator", () => {
+    const bare = projectWithReplica("replica-no-check");
+    assert.deepEqual(row(bare.repo), {
+      package: "expo-blur",
+      export: "BlurView",
+      kind: "replica",
+      source: "project",
+      platform: "ios",
+      check: "unchecked",
+    });
+
+    const checked = projectWithReplica("replica-checked", [
+      passing("light"),
+      passing("dark"),
+    ]);
+    assert.deepEqual(row(checked.repo).check, {
+      score: 3.1,
+      threshold: 12,
+      reference_source: "ios-simulator",
+      themes: ["dark", "light"],
+    });
+    // The same replica drawn with the Android look: unchecked, no score.
+    assert.equal(row(checked.repo, "android").check, "unchecked");
+    // Edited after its check: unchecked until it is checked again.
+    writeFileSync(
+      checked.file,
+      "export default function BlurView() { return 1; }\n",
+    );
+    assert.equal(row(checked.repo).check, "unchecked");
+
+    const failing = projectWithReplica("replica-failing", [
+      passing("light"),
+      passing("dark", { score: 15, passed: false }),
+    ]);
+    assert.equal(row(failing.repo).check, "unchecked");
+    const published = projectWithReplica("replica-published", [
+      passing("light", { reference_source: "published" }),
+    ]);
+    assert.equal(row(published.repo).check, "unchecked");
+    // A record that names no replica file, or one outside the folders.
+    assert.equal(row(bare.repo, "ios", undefined).check, "unchecked");
+    assert.equal(
+      row(bare.repo, "ios", "project:../x/BlurView.web.tsx").check,
+      "unchecked",
+    );
+  });
+
+  it("kit show says a replica's score and where it was checked, or unchecked, never a score for the Android look", () => {
+    const base = { package: "expo-blur", export: "BlurView", kind: "replica" };
+    assert.equal(
+      standInText({
+        ...base,
+        check: { score: 1.2, reference_source: "ios-simulator" },
+      }),
+      "BlurView (expo-blur, replica, 1.2% from iOS simulator)",
+    );
+    assert.equal(
+      standInText({ ...base, platform: "android", check: "unchecked" }),
+      "BlurView (expo-blur, replica, unchecked, Android look)",
+    );
+    assert.equal(
+      standInText({ ...base, check: undefined }),
+      "BlurView (expo-blur, replica, unchecked)",
+    );
+    assert.equal(
+      standInText({
+        package: "react-native-maps",
+        export: "default",
+        kind: "placeholder",
+      }),
+      "default (react-native-maps, placeholder)",
+    );
+    assert.equal(describeCheck("unchecked"), "unchecked");
+    assert.equal(
+      describeCheck({ score: 4, reference_source: "android-emulator" }),
+      "4% from Android emulator",
+    );
+  });
+
+  it("recordCheck keeps one check per reference, theme, platform and case, the latest on top", () => {
+    let doc = recordCheck(null, passing("light"));
+    doc = recordCheck(doc, passing("dark"));
+    doc = recordCheck(doc, passing("light", { score: 1 }));
+    assert.equal(doc.score, 1);
+    assert.deepEqual(
+      doc.checks.map((c) => [c.theme, c.score]),
+      [
+        ["dark", 3.1],
+        ["light", 1],
+      ],
+    );
+    doc = recordCheck(doc, passing("light", { platform: "android", score: 6 }));
+    assert.equal(doc.checks.length, 3);
+    assert.equal("checks" in doc.checks[0], false);
+  });
+
+  it("parseReplicaTarget splits <package>/<Export>, scoped packages and default exports included, and refuses anything else", () => {
+    assert.deepEqual(parseReplicaTarget("expo-blur/BlurView"), {
+      pkg: "expo-blur",
+      exportName: "BlurView",
+    });
+    assert.deepEqual(
+      parseReplicaTarget(
+        "@react-native-segmented-control/segmented-control/default",
+      ),
+      {
+        pkg: "@react-native-segmented-control/segmented-control",
+        exportName: "default",
+      },
+    );
+    for (const bad of [
+      "BlurView",
+      "expo-blur/",
+      "../x/BlurView",
+      "expo-blur/Blur-View",
+      "",
+    ])
+      assert.throws(() => parseReplicaTarget(bad), /<package>\/<Export>/, bad);
   });
 });

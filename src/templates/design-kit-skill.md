@@ -214,9 +214,12 @@ at 390 wide. A React Native app without a web build has no `route:` frames:
 its `component:` rows are rendered through react-native-web at 390 wide.
 Either way:
 
-- Native-only parts with no web version are stood in. `show` lists them on
-  its `stood in:` line: a labelled placeholder (`placeholder`) or a close
-  replica (`replica`). Say in the caption which parts are stand-ins.
+- Native-only parts are stood in. `show` lists them on its `stood in:`
+  line: a labelled placeholder (`placeholder`), or a close replica
+  (`replica`) with how close it was checked (`2.3% from iOS simulator`) or
+  `unchecked`. Caption each one: "Replica of BlurView (2.3% from iOS
+  simulator)" for a checked replica, "BlurView approximated" for an
+  unchecked replica or a placeholder.
 - In `route:` frames, slots and ready selectors are testIDs
   (`[data-testid="main"]`). Class names such as `css-g5y9jx` and
   `r-1w914xz` are generated from style values: reuse one only when it is in
@@ -224,8 +227,7 @@ Either way:
   an inline `style`.
 - The frames are not iOS or Android: no pixel-exact native chrome (status
   bar, navigation bar, native controls) and no simulator or device
-  screenshots. Caption a mockup as the web rendering at phone width, and say
-  so when a native-only part (a native module's view) is approximated.
+  screenshots. Caption a mockup as the web rendering at phone width.
 
 ## When there is no kit
 

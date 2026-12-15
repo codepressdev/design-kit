@@ -3098,6 +3098,30 @@ function findLines(kit, query) {
   return findMatchLines(matches);
 }
 
+const REPLICA_SOURCES = {
+  "ios-simulator": "iOS simulator",
+  "android-emulator": "Android emulator",
+};
+
+/**
+ * One `native_stand_ins` row for `show`: "BlurView (expo-blur, replica,
+ * 1.2% from iOS simulator)", "… replica, unchecked)" for a replica with no
+ * passing check (an Android look included), or "… placeholder)".
+ */
+export function standInText(s) {
+  const parts = [s.package, s.kind];
+  if (s.kind === "replica") {
+    const check = s.check;
+    parts.push(
+      check && typeof check === "object" && Number.isFinite(check.score)
+        ? `${check.score}% from ${REPLICA_SOURCES[check.reference_source] ?? "iOS simulator"}`
+        : "unchecked",
+    );
+    if (s.platform === "android") parts.push("Android look");
+  }
+  return `${s.export} (${parts.join(", ")})`;
+}
+
 function showText(kit, id, full) {
   const row = requireRow(kit, id, "id");
   const html = readSnippet(kit, row);
@@ -3114,9 +3138,7 @@ function showText(kit, id, full) {
         ]
       : []),
     ...(row.native_stand_ins?.length
-      ? [
-          `stood in: ${row.native_stand_ins.map((s) => `${s.export} (${s.package}, ${s.kind})`).join(", ")}`,
-        ]
+      ? [`stood in: ${row.native_stand_ins.map(standInText).join(", ")}`]
       : []),
     ...(row.theme_switch === "capture"
       ? [

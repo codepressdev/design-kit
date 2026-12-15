@@ -1,0 +1,47 @@
+{
+  "replica": "react-native-video/default",
+  "replica_source": "kit",
+  "replica_sha": "bec798658379dd0f",
+  "case": "react-native-video",
+  "reference": "test/fixtures/replica-references/expo-video.ios-dark.png",
+  "score": 1.6,
+  "threshold": 12,
+  "passed": true,
+  "theme": "dark",
+  "platform": "ios",
+  "reference_source": "ios-simulator",
+  "width": 402,
+  "height": 226,
+  "checks": [
+    {
+      "replica": "react-native-video/default",
+      "replica_source": "kit",
+      "replica_sha": "bec798658379dd0f",
+      "case": "react-native-video",
+      "reference": "test/fixtures/replica-references/expo-video.ios-light.png",
+      "score": 1.6,
+      "threshold": 12,
+      "passed": true,
+      "theme": "light",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 226
+    },
+    {
+      "replica": "react-native-video/default",
+      "replica_source": "kit",
+      "replica_sha": "bec798658379dd0f",
+      "case": "react-native-video",
+      "reference": "test/fixtures/replica-references/expo-video.ios-dark.png",
+      "score": 1.6,
+      "threshold": 12,
+      "passed": true,
+      "theme": "dark",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 226
+    }
+  ]
+}

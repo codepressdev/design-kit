@@ -45,13 +45,31 @@ export const REACT_NATIVE_WEB_VERSION = "0.21.3";
 /** Where a project's own replicas live, relative to the project root. */
 export const PROJECT_REPLICAS_DIR = ".design-kit/replicas";
 
-/** This package's built-in replicas (none yet; the replica item fills it). */
+/** This package's built-in replicas. */
 export const KIT_REPLICAS_DIR = fileURLToPath(
   new URL("./replicas", import.meta.url),
 );
 
+/**
+ * A package's folder under KIT_REPLICAS_DIR: `@scope/name` is kept as
+ * `scope/name`, as this repository's tracked paths may not hold `@`. A
+ * project's own replicas keep the package name as it is.
+ */
+export function kitReplicaFolder(pkg) {
+  return pkg.replace(/^@/, "");
+}
+
 /** The `window` key stand-ins record themselves on. */
 export const STAND_INS_GLOBAL = "__CP_NATIVE_STAND_INS__";
+
+/** The global replicas read their platform look from ("ios" or "android"). */
+export const REPLICA_PLATFORM_GLOBAL = "__CP_REPLICA_PLATFORM__";
+
+/**
+ * Prefix of the specifier a generated module uses to reach a package's own
+ * web build (`resolve()` gives it back through `realImport()`).
+ */
+export const REAL_IMPORT_PREFIX = "design-kit-real:";
 
 export const PLATFORM_EXTENSIONS = [
   ".web.tsx",
@@ -155,7 +173,7 @@ export function packageOfFile(file) {
 }
 
 /** Find `<name>`'s package folder from `fromDirs`, walking up node_modules. */
-function findPackageDir(name, fromDirs) {
+export function findPackageDir(name, fromDirs) {
   for (const start of fromDirs) {
     if (!start) continue;
     let dir = path.resolve(start);
@@ -535,17 +553,20 @@ export function moduleExportNames(source) {
 // Stand-in runtime (written into the preview build's shim folder)
 
 /** Source of the module every generated stand-in imports. */
-export function standInRuntimeSource() {
+export function standInRuntimeSource(platform = "ios") {
   return `import React from "react";
 import { StyleSheet, Text, View } from "react-native";
 
 const KEY = ${JSON.stringify(STAND_INS_GLOBAL)};
 
-function record(pkg, name, kind) {
+// The look replicas draw (they read it when they render).
+globalThis[${JSON.stringify(REPLICA_PLATFORM_GLOBAL)}] = ${JSON.stringify(platform === "android" ? "android" : "ios")};
+
+function record(pkg, name, kind, replica) {
   if (typeof window === "undefined") return;
   const list = window[KEY] || (window[KEY] = []);
   if (!list.some((r) => r.package === pkg && r.export === name && r.kind === kind)) {
-    list.push({ package: pkg, export: name, kind });
+    list.push(replica ? { package: pkg, export: name, kind, replica } : { package: pkg, export: name, kind });
   }
 }
 
@@ -677,11 +698,11 @@ function placeholderComponent(pkg, name) {
   return withMembers(NativeStandIn, pkg, name);
 }
 
-function replicaOf(pkg, name, label, Replica) {
+function replicaOf(pkg, name, label, Replica, file) {
   if (typeof Replica === "function" || (Replica && typeof Replica === "object" && "$$typeof" in Replica)) {
     if (isComponentName(label)) {
       function NativeReplica(props) {
-        record(pkg, name, "replica");
+        record(pkg, name, "replica", file);
         return React.createElement(Replica, props);
       }
       NativeReplica.displayName = "NativeReplica(" + label + ")";
@@ -694,7 +715,7 @@ function replicaOf(pkg, name, label, Replica) {
     }
     if (typeof Replica === "function") {
       return function (...args) {
-        record(pkg, name, "replica");
+        record(pkg, name, "replica", file);
         return Replica.apply(this, args);
       };
     }
@@ -705,9 +726,10 @@ function replicaOf(pkg, name, label, Replica) {
 /**
  * The stand-in for one export of a native package: its replica when one is
  * registered, else a placeholder component, an inert constant or an inert
- * function, by the export's name.
+ * function, by the export's name. \`file\` names the replica in the record
+ * ("kit:<package>/<Export>.web.tsx" or "project:…").
  */
-export function standIn(pkg, name, replicaModule, label) {
+export function standIn(pkg, name, replicaModule, label, file) {
   const shown = label || name;
   if (replicaModule) {
     const value =
@@ -716,7 +738,7 @@ export function standIn(pkg, name, replicaModule, label) {
         : replicaModule[name] !== undefined
           ? replicaModule[name]
           : replicaModule[shown];
-    if (value !== undefined) return replicaOf(pkg, name, shown, value);
+    if (value !== undefined) return replicaOf(pkg, name, shown, value, file);
   }
   if (isComponentName(shown)) return placeholderComponent(pkg, name);
   if (isConstantName(shown)) return INERT;
@@ -1046,6 +1068,8 @@ export function createReactNativeSupport({
   cacheDir = null,
   install,
   kitReplicasDir = KIT_REPLICAS_DIR,
+  reactNativeReplicas = [],
+  replicaPlatform = "ios",
   log = () => {},
 }) {
   let reactVersion = null;
@@ -1071,7 +1095,7 @@ export function createReactNativeSupport({
   const rnwExports = moduleExportNames(sourceOf(rnwEntry));
   const runtimePath = path.join(shimDir, "native-stand-in.mjs");
   fs.mkdirSync(shimDir, { recursive: true });
-  fs.writeFileSync(runtimePath, standInRuntimeSource());
+  fs.writeFileSync(runtimePath, standInRuntimeSource(replicaPlatform));
 
   const nativeCache = new Map();
   const transpilePackages = new Set();
@@ -1086,16 +1110,35 @@ export function createReactNativeSupport({
     return nativeCache.get(pkgDir);
   };
 
+  const coreReplicas = new Set(reactNativeReplicas);
+  const realImports = new Map();
+  /** Keys of imports of web-built packages no replica applies to. */
+  const plainKeys = new Set();
+
+  /**
+   * The replica file for an export of `pkg` (the first of `names` that has
+   * one), the project's before the kit's: `{ file, label }`, or null. The
+   * kit's `react-native` replicas (Switch, ActivityIndicator) are opt-in,
+   * through `components.reactNativeReplicas`.
+   */
   const replicaFor = (pkg, names) => {
-    for (const base of [
-      path.join(rootDir, PROJECT_REPLICAS_DIR),
-      kitReplicasDir,
+    for (const [source, base] of [
+      ["project", path.join(rootDir, PROJECT_REPLICAS_DIR)],
+      ["kit", kitReplicasDir],
     ]) {
       for (const name of names) {
         if (!name) continue;
+        if (
+          source === "kit" &&
+          pkg === "react-native" &&
+          !coreReplicas.has(name)
+        )
+          continue;
         for (const ext of REPLICA_EXTENSIONS) {
-          const file = path.join(base, pkg, `${name}${ext}`);
-          if (fs.existsSync(file)) return file;
+          const folder = source === "kit" ? kitReplicaFolder(pkg) : pkg;
+          const file = path.join(base, folder, `${name}${ext}`);
+          if (fs.existsSync(file))
+            return { file, label: `${source}:${pkg}/${name}${ext}` };
         }
       }
     }
@@ -1113,27 +1156,84 @@ export function createReactNativeSupport({
       };
     }
     const lines = [`import { standIn } from ${runtime};`];
-    let n = 0;
-    const replicaImport = (names) => {
-      const file = replicaFor(pkg, names);
-      if (!file) return "null";
-      const local = `__replica${n++}`;
-      lines.push(`import * as ${local} from ${JSON.stringify(norm(file))};`);
-      return local;
-    };
+    const replicaImport = replicaImporter(pkg, lines);
     for (const name of [...used.names].sort()) {
       if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue;
       const replica = replicaImport([name]);
       lines.push(
-        `export const ${name} = standIn(${JSON.stringify(pkg)}, ${JSON.stringify(name)}, ${replica});`,
+        `export const ${name} = standIn(${JSON.stringify(pkg)}, ${JSON.stringify(name)}, ${replica.module}, undefined, ${replica.label});`,
       );
     }
     if (used.hasDefault) {
       const label = used.defaultLocal ?? "Default";
       const replica = replicaImport(["default", used.defaultLocal]);
       lines.push(
-        `export default standIn(${JSON.stringify(pkg)}, "default", ${replica}, ${JSON.stringify(label)});`,
+        `export default standIn(${JSON.stringify(pkg)}, "default", ${replica.module}, ${JSON.stringify(label)}, ${replica.label});`,
       );
+    }
+    return { loader: "js", contents: `${lines.join("\n")}\n` };
+  };
+
+  /** Adds a replica's import to `lines`; gives the module's local name and label. */
+  function replicaImporter(pkg, lines) {
+    let n = 0;
+    return (names) => {
+      const found = replicaFor(pkg, names);
+      if (!found) return { module: "null", label: "undefined" };
+      const local = `__replica${n++}`;
+      lines.push(
+        `import * as ${local} from ${JSON.stringify(norm(found.file))};`,
+      );
+      return { module: local, label: JSON.stringify(found.label) };
+    };
+  }
+
+  /**
+   * A package with its own web build, as `importer` takes it, when a replica
+   * is registered for something it imports: the package itself (through a
+   * `design-kit-real:` specifier), with the replicated exports replaced.
+   * Null when no replica applies, so the package resolves as before.
+   */
+  const replicaOverSource = (pkg, specifier, importer) => {
+    const used = importedBindings(sourceOf(importer), specifier);
+    if (used.required) return null;
+    const names = [...used.names]
+      .filter((name) => /^[A-Za-z_$][\w$]*$/.test(name))
+      .sort()
+      .filter((name) => replicaFor(pkg, [name]));
+    const defaultReplica = used.hasDefault
+      ? replicaFor(pkg, ["default", used.defaultLocal])
+      : null;
+    if (!names.length && !defaultReplica) return null;
+    const realKey = `${REAL_IMPORT_PREFIX}${createHash("sha1")
+      .update(`${specifier}\0${importer ?? ""}`)
+      .digest("hex")
+      .slice(0, 16)}`;
+    realImports.set(realKey, { specifier, importer });
+    const real = JSON.stringify(realKey);
+    const runtime = JSON.stringify(norm(runtimePath));
+    const lines = [
+      `import { standIn } from ${runtime};`,
+      `export * from ${real};`,
+      `import * as __real from ${real};`,
+    ];
+    const replicaImport = replicaImporter(pkg, lines);
+    for (const name of names) {
+      const replica = replicaImport([name]);
+      lines.push(
+        `export const ${name} = standIn(${JSON.stringify(pkg)}, ${JSON.stringify(name)}, ${replica.module}, undefined, ${replica.label});`,
+      );
+    }
+    if (used.hasDefault) {
+      if (defaultReplica) {
+        const label = used.defaultLocal ?? "Default";
+        const replica = replicaImport(["default", used.defaultLocal]);
+        lines.push(
+          `export default standIn(${JSON.stringify(pkg)}, "default", ${replica.module}, ${JSON.stringify(label)}, ${replica.label});`,
+        );
+      } else {
+        lines.push(`export default __real.default;`);
+      }
     }
     return { loader: "js", contents: `${lines.join("\n")}\n` };
   };
@@ -1144,7 +1244,20 @@ export function createReactNativeSupport({
     const missing = [...used.names].filter(
       (name) => !rnwExports.has(name) && /^[A-Za-z_$][\w$]*$/.test(name),
     );
-    if (!missing.length && !used.hasDefault && !used.required) return null;
+    // react-native-web exports with a replica (the project's, or the kit's
+    // opted-in Switch and ActivityIndicator) draw the native look instead.
+    const replaced = [...used.names]
+      .filter(
+        (name) => rnwExports.has(name) && replicaFor("react-native", [name]),
+      )
+      .sort();
+    if (
+      !missing.length &&
+      !replaced.length &&
+      !used.hasDefault &&
+      !used.required
+    )
+      return null;
     const entry = JSON.stringify(norm(rnwEntry));
     const runtime = JSON.stringify(norm(runtimePath));
     if (used.required) {
@@ -1164,6 +1277,13 @@ export function createReactNativeSupport({
             `export const ${name} = standIn("react-native", ${JSON.stringify(name)}, null);`,
         ),
     ];
+    const replicaImport = replicaImporter("react-native", lines);
+    for (const name of replaced) {
+      const replica = replicaImport([name]);
+      lines.push(
+        `export const ${name} = standIn("react-native", ${JSON.stringify(name)}, ${replica.module}, undefined, ${replica.label});`,
+      );
+    }
     if (used.hasDefault) lines.push("export default __rnw;");
     return { loader: "js", contents: `${lines.join("\n")}\n` };
   };
@@ -1245,14 +1365,36 @@ export function createReactNativeSupport({
         ...searchDirs,
       ]);
       if (!pkgDir || !norm(pkgDir).includes("/node_modules/")) return null;
-      if (!isNative(pkgDir)) return null;
       const key = `${specifier}::${createHash("sha1")
         .update(importer ?? "")
         .digest("hex")
         .slice(0, 12)}`;
+      if (!isNative(pkgDir)) {
+        // A package with a web build of its own keeps it, except for the
+        // exports a replica is registered for.
+        if (!importer || plainKeys.has(key)) return null;
+        if (!virtualModules.has(key)) {
+          const generated = replicaOverSource(pkg, specifier, importer);
+          if (!generated) {
+            plainKeys.add(key);
+            return null;
+          }
+          virtualModules.set(key, generated);
+        }
+        return { virtual: key };
+      }
       return {
         virtual: virtual(key, () => standInSource(pkg, specifier, importer)),
       };
+    },
+    /**
+     * For a `design-kit-real:` specifier from a generated module, the package
+     * specifier and importer to resolve the usual way (the package's own web
+     * build); null for any other specifier.
+     */
+    realImport(specifier) {
+      if (!specifier?.startsWith(REAL_IMPORT_PREFIX)) return null;
+      return realImports.get(specifier) ?? null;
     },
     /** The generated module for a `resolve()` virtual key. */
     load(key) {

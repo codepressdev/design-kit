@@ -1,0 +1,47 @@
+{
+  "replica": "@react-navigation/elements/Header",
+  "replica_source": "kit",
+  "replica_sha": "1903f596b5b96a71",
+  "case": "elements-header",
+  "reference": "test/fixtures/replica-references/elements-header.ios-dark.png",
+  "score": 2.2,
+  "threshold": 12,
+  "passed": true,
+  "theme": "dark",
+  "platform": "ios",
+  "reference_source": "ios-simulator",
+  "width": 402,
+  "height": 62,
+  "checks": [
+    {
+      "replica": "@react-navigation/elements/Header",
+      "replica_source": "kit",
+      "replica_sha": "1903f596b5b96a71",
+      "case": "elements-header",
+      "reference": "test/fixtures/replica-references/elements-header.ios-light.png",
+      "score": 2.3,
+      "threshold": 12,
+      "passed": true,
+      "theme": "light",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 62
+    },
+    {
+      "replica": "@react-navigation/elements/Header",
+      "replica_source": "kit",
+      "replica_sha": "1903f596b5b96a71",
+      "case": "elements-header",
+      "reference": "test/fixtures/replica-references/elements-header.ios-dark.png",
+      "score": 2.2,
+      "threshold": 12,
+      "passed": true,
+      "theme": "dark",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 62
+    }
+  ]
+}

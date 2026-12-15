@@ -522,6 +522,16 @@
           "minimum": 1,
           "description": "Maximum unpacked size of the interactive preview/ bundles. Over it, the largest App bundles are left out (their components keep static HTML). Default 209715200 (200 MiB)."
         },
+        "reactNativeReplicas": {
+          "type": "array",
+          "items": { "enum": ["Switch", "ActivityIndicator"] },
+          "uniqueItems": true,
+          "description": "React Native core components drawn with the kit's iOS-look replicas instead of react-native-web's own look (opt-in). Default none."
+        },
+        "replicaPlatform": {
+          "enum": ["ios", "android"],
+          "description": "The look native replicas draw: `ios` (default; checked against iOS simulator screenshots) or `android` (Material variants, reported as unchecked)."
+        },
         "smokeTimeoutMs": {
           "type": "integer",
           "minimum": 100,

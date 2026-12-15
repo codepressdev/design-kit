@@ -336,3 +336,102 @@ export function CastUse() {
 `,
   );
 }
+
+/**
+ * `SettingsScreen`: a native-stack header (`@react-navigation/native-stack`,
+ * which draws `@react-navigation/elements`' `Header` on the web, as the real
+ * one does) over an `expo-blur` `BlurView`. Both packages have web builds of
+ * their own (expo-blur with an `ios/` folder and a `.web.js` file), which
+ * draw `data-testid="…-web"` markers the kit's replicas replace.
+ */
+export function writeNativeStackFixture(repo) {
+  write(
+    join(repo, "src/components/SettingsScreen.tsx"),
+    `import React from "react";
+import { Text, View } from "react-native";
+import { NativeStackHeader } from "@react-navigation/native-stack";
+import { BlurView } from "expo-blur";
+
+export function SettingsScreen() {
+  return (
+    <View style={{ width: 390 }}>
+      <NativeStackHeader options={{ title: "Settings" }} back={{ title: "Back" }} />
+      <View style={{ height: 120, backgroundColor: "rgb(255, 59, 48)" }}>
+        <BlurView tint="regular" intensity={50} style={{ position: "absolute", left: 16, right: 16, top: 16, bottom: 16 }} />
+        <Text>Behind the blur</Text>
+      </View>
+    </View>
+  );
+}
+`,
+  );
+  const blur = join(repo, "node_modules/expo-blur");
+  write(
+    join(blur, "package.json"),
+    JSON.stringify({
+      name: "expo-blur",
+      version: "15.0.0",
+      main: "build/index.js",
+    }),
+  );
+  write(join(blur, "expo-module.config.json"), "{}\n");
+  write(join(blur, "ios/BlurView.swift"), "// native code\n");
+  write(
+    join(blur, "build/index.js"),
+    `export { BlurView } from "./BlurView";\nexport const BlurTint = { light: "light", dark: "dark" };\n`,
+  );
+  write(
+    join(blur, "build/BlurView.js"),
+    `throw new Error("the native BlurView must not be bundled");\n`,
+  );
+  write(
+    join(blur, "build/BlurView.web.js"),
+    `import React from "react";
+import { View } from "react-native";
+export function BlurView(props) {
+  return React.createElement(View, { style: props.style, testID: "expo-blur-web" });
+}
+`,
+  );
+
+  const elements = join(repo, "node_modules/@react-navigation/elements");
+  write(
+    join(elements, "package.json"),
+    JSON.stringify({
+      name: "@react-navigation/elements",
+      version: "2.6.0",
+      main: "index.js",
+    }),
+  );
+  write(
+    join(elements, "index.js"),
+    `import React from "react";
+import { Text, View } from "react-native";
+export function getHeaderTitle(options, fallback) {
+  return typeof options.headerTitle === "string" ? options.headerTitle : options.title ?? fallback;
+}
+export function Header(props) {
+  return React.createElement(View, { testID: "elements-web-header" }, React.createElement(Text, null, props.title));
+}
+`,
+  );
+  const stack = join(repo, "node_modules/@react-navigation/native-stack");
+  write(
+    join(stack, "package.json"),
+    JSON.stringify({
+      name: "@react-navigation/native-stack",
+      version: "7.3.0",
+      main: "index.js",
+    }),
+  );
+  write(
+    join(stack, "index.js"),
+    `import React from "react";
+import { Header, getHeaderTitle } from "@react-navigation/elements";
+export function NativeStackHeader({ options, back }) {
+  return React.createElement(Header, { title: getHeaderTitle(options, "Home"), back });
+}
+`,
+  );
+  return repo;
+}

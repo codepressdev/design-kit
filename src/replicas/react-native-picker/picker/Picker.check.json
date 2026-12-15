@@ -1,0 +1,47 @@
+{
+  "replica": "@react-native-picker/picker/Picker",
+  "replica_source": "kit",
+  "replica_sha": "e5e9465d34e06686",
+  "case": "picker",
+  "reference": "test/fixtures/replica-references/picker.ios-dark.png",
+  "score": 1.2,
+  "threshold": 12,
+  "passed": true,
+  "theme": "dark",
+  "platform": "ios",
+  "reference_source": "ios-simulator",
+  "width": 402,
+  "height": 232,
+  "checks": [
+    {
+      "replica": "@react-native-picker/picker/Picker",
+      "replica_source": "kit",
+      "replica_sha": "e5e9465d34e06686",
+      "case": "picker",
+      "reference": "test/fixtures/replica-references/picker.ios-light.png",
+      "score": 1.2,
+      "threshold": 12,
+      "passed": true,
+      "theme": "light",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 232
+    },
+    {
+      "replica": "@react-native-picker/picker/Picker",
+      "replica_source": "kit",
+      "replica_sha": "e5e9465d34e06686",
+      "case": "picker",
+      "reference": "test/fixtures/replica-references/picker.ios-dark.png",
+      "score": 1.2,
+      "threshold": 12,
+      "passed": true,
+      "theme": "dark",
+      "platform": "ios",
+      "reference_source": "ios-simulator",
+      "width": 402,
+      "height": 232
+    }
+  ]
+}
