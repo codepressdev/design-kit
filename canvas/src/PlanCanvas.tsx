@@ -39,7 +39,7 @@ import {
   measureFlipsBack,
   focusView,
   PLAN_TOUCH_LIVE_BUDGET,
-  layoutPages,
+  layoutCanvasAreas,
   movePage,
   mountWindow,
   panBy,
@@ -50,6 +50,13 @@ import {
   pinchTo,
   resolveView,
   sameView,
+  SCRATCHPAD_HEADER,
+  SCRATCHPAD_OUTSET,
+  scratchpadBelowView,
+  scratchpadFoldView,
+  scratchpadHeaderTop,
+  scratchpadRevealView,
+  type ScratchpadBand,
   scrollForView,
   scrollLayout,
   settleView,
@@ -159,6 +166,10 @@ export interface PlanCanvasPage {
   title: string;
   /** Beside the title, e.g. the page's age. */
   meta?: string | null;
+  /** #31179: a small live dot before `meta`, for a page being drawn now
+   *  (a Scratchpad draft's "Drafting · saved 12s ago"). Nothing is drawn on
+   *  the page itself. */
+  metaLive?: boolean;
   /** The page's own actions (#10110), e.g. its links: icon buttons, each
    *  named, stacked in its side toolbar beside its box (#30590). Absent, it
    *  has no toolbar. */
@@ -203,6 +214,26 @@ export interface PlanCanvasPage {
    *  engine as its `PendingPage` placeholder ("Drawing…") with no iframe
    *  mount and no "Tap to load" box until `html` arrives. */
   loading?: boolean;
+}
+
+/**
+ * #31179: the Scratchpad, a second set of pages (drafts) drawn as their own
+ * band below the published ones (`layoutCanvasAreas`), behind a faint
+ * dashed outline and tint, under a header at its top-left that folds it.
+ * Folded, the band is that header's line alone and its pages are not drawn.
+ * Its pages never carry a side toolbar and are never moved.
+ */
+export interface PlanCanvasScratchpad {
+  pages: PlanCanvasPage[];
+  open: boolean;
+  /** The header was pressed: fold (false) or unfold (true). Unfolding also
+   *  brings the band into view (`scratchpadRevealView`). */
+  onOpenChange: (open: boolean) => void;
+  /** The header's name, e.g. "Scratchpad". */
+  title: string;
+  /** After the name, e.g. "drafts on this machine" open, "2 drafts on this
+   *  machine" folded. */
+  detail: string;
 }
 
 /** #30016: a page's last DOM snapshot, with the HTML it was taken under:
@@ -855,7 +886,8 @@ function acceptForwardedWheel(
  * host records it, and a move it could not record goes back.
  */
 export function PlanCanvas({
-  pages,
+  pages: finalPages,
+  scratchpad = null,
   view: heldView,
   fallbackMs = 2_000,
   stillLoadingMs,
@@ -872,6 +904,9 @@ export function PlanCanvas({
   desktopLivePool = PLAN_DESKTOP_LIVE_POOL,
 }: {
   pages: PlanCanvasPage[];
+  /** #31179: drafts drawn as their own band below `pages`; absent or with
+   *  no pages, the canvas is the published pages alone, as before. */
+  scratchpad?: PlanCanvasScratchpad | null;
   /** Held above, so the zoom outlives this canvas; its own otherwise. */
   view?: PlanCanvasController;
   /** How long a page has to report its size before it scrolls inside. */
@@ -914,6 +949,16 @@ export function PlanCanvas({
    *  mouse or trackpad (`PLAN_DESKTOP_LIVE_POOL`); the rest are twins. */
   desktopLivePool?: number;
 }) {
+  // #31179: the pages drawn: the published pages, then, while the Scratchpad
+  // is open, its drafts. Everything indexed by page below covers both; only
+  // the published pages are ever moved.
+  const finalCount = finalPages.length;
+  const scratchpadPages =
+    scratchpad && scratchpad.pages.length > 0 ? scratchpad.pages : null;
+  const scratchpadOpen = scratchpadPages !== null && scratchpad!.open;
+  const pages = scratchpadOpen
+    ? [...finalPages, ...scratchpadPages!]
+    : finalPages;
   // A held view writes the host's memory (#30849); the canvas's own only
   // when it is the one drawn.
   const ownView = usePlanCanvasView("", heldView === undefined);
@@ -1412,7 +1457,24 @@ export function PlanCanvas({
     placement: placementOf(page),
     hasToolbar: Boolean(page.actions),
   }));
-  const layout = layoutPages(layoutInput);
+  const layout = layoutCanvasAreas(
+    layoutInput.slice(0, finalCount),
+    scratchpadPages === null
+      ? []
+      : scratchpadOpen
+        ? layoutInput.slice(finalCount)
+        : scratchpadPages.map((page) => ({
+            ...sizeOf(page),
+            placement: page.placement,
+          })),
+    scratchpadOpen,
+  );
+  // The published pages alone, as `movePage` takes them (#22281): a move
+  // never considers or pins a draft.
+  const finalLayout = {
+    ...layout,
+    positions: layout.positions.slice(0, finalCount),
+  };
   // A move the host has since placed otherwise is dropped (drawn from the
   // host's placement already, above).
   const liveMoves = Object.fromEntries(
@@ -1430,6 +1492,63 @@ export function PlanCanvas({
   useLayoutEffect(() => {
     measureRef.current();
   }, [layout.width, layout.height, insetRight]);
+  // #31179: the person unfolded the Scratchpad: once it is laid out open,
+  // the view pans down (zooming out only as far as it must, never under
+  // 25%) to show it. The content's new size is given here, before the canvas
+  // has measured it, so the pan reaches the band.
+  const revealAsked = useRef(false);
+  const band = layout.scratchpad;
+  useLayoutEffect(() => {
+    if (!revealAsked.current || !band?.open) return;
+    revealAsked.current = false;
+    const width = layout.width;
+    const height = layout.height;
+    update((current, m) =>
+      scratchpadRevealView(
+        current,
+        { ...m, contentWidth: width, contentHeight: height, insetRight },
+        band,
+        touch,
+      ),
+    );
+    // Only on the band opening; what it reads is read as it is then.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [band?.open]);
+  // #31179: the person folded it: its header keeps its place on screen and
+  // the view is held to the shorter content, so the canvas never shows
+  // nothing (the reveal may have panned far below the Final pages).
+  const foldFrom = useRef<number | null>(null);
+  const scaleNow = useRef(drawn.scale);
+  scaleNow.current = drawn.scale;
+  useLayoutEffect(() => {
+    const openTop = foldFrom.current;
+    if (openTop === null || !band || band.open) return;
+    foldFrom.current = null;
+    const width = layout.width;
+    const height = layout.height;
+    update((current, m) =>
+      scratchpadFoldView(
+        current,
+        { ...m, contentWidth: width, contentHeight: height, insetRight },
+        openTop,
+        band,
+        touch,
+      ),
+    );
+    // Only on the band folding; what it reads is read as it is then.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [band?.open]);
+  const toggleScratchpad = useCallback(
+    (open: boolean) => {
+      revealAsked.current = open;
+      foldFrom.current =
+        !open && band?.open
+          ? scratchpadHeaderTop(band, scaleNow.current)
+          : null;
+      scratchpad?.onOpenChange(open);
+    },
+    [scratchpad, band],
+  );
   const dots = Math.max(8, 16 * drawn.scale);
 
   // A touch screen's canvas (#10356): the pan is the viewport's scroll. A
@@ -2259,8 +2378,18 @@ export function PlanCanvas({
   } | null>(null);
   const moveRef = useRef(onMovePage);
   moveRef.current = onMovePage;
-  const latest = useRef({ layout, layoutInput, pages, scale: drawn.scale });
-  latest.current = { layout, layoutInput, pages, scale: drawn.scale };
+  const latest = useRef({
+    layout: finalLayout,
+    layoutInput: layoutInput.slice(0, finalCount),
+    pages,
+    scale: drawn.scale,
+  });
+  latest.current = {
+    layout: finalLayout,
+    layoutInput: layoutInput.slice(0, finalCount),
+    pages,
+    scale: drawn.scale,
+  };
   // The content's own px under a point on screen, as it is drawn now.
   const contentPoint = useCallback((clientX: number, clientY: number) => {
     const rect = contentRef.current?.getBoundingClientRect();
@@ -2395,6 +2524,7 @@ export function PlanCanvas({
   const grabPage = useCallback(
     (index: number, event: ReactPointerEvent<HTMLElement>) => {
       const page = latest.current.pages[index];
+      // A draft (#31179) is never moved: it has no published position.
       const at = latest.current.layout.positions[index];
       if (!moveRef.current || !page || !at || dragRef.current) return;
       if (event.pointerType === "mouse" && event.button !== 0) return;
@@ -2656,6 +2786,15 @@ export function PlanCanvas({
               }
         }
       >
+        {band && scratchpad ? (
+          <ScratchpadArea
+            band={band}
+            scale={drawn.scale}
+            title={scratchpad.title}
+            detail={scratchpad.detail}
+            onToggle={toggleScratchpad}
+          />
+        ) : null}
         {pages.map((page, index) => (
           <CanvasPage
             // A new declared viewport starts the page's frame afresh
@@ -2780,7 +2919,9 @@ export function PlanCanvas({
             onGesture={gesture}
             onPinch={pinch}
             viewportPoint={viewportPoint}
-            movable={onMovePage !== undefined && !pinching}
+            movable={
+              onMovePage !== undefined && !pinching && index < finalCount
+            }
             onGrab={grabPage}
             index={index}
             lifted={
@@ -2832,6 +2973,14 @@ export function PlanCanvas({
           className="cpc-sheet cpc-grabbing"
         />
       ) : null}
+      {!touch && scratchpad && scratchpadBelowView(band, drawn, metrics) ? (
+        <ScratchpadHint
+          title={scratchpad.title}
+          count={band!.count}
+          bottom={metrics.insetBottom}
+          onOpen={() => toggleScratchpad(true)}
+        />
+      ) : null}
       {/* How much of the canvas's end the floating composer covers. */}
       <div ref={insetRef} aria-hidden="true" className="cpc-end-inset" />
       {/* On a touch screen, the scroll extents: the scaled pages and their
@@ -2873,6 +3022,139 @@ export function PlanCanvas({
         />
       ) : null}
     </div>
+  );
+}
+
+/**
+ * #31179: the Scratchpad's band behind its drafts: a faint dashed outline and
+ * tint, and at its top-left a header that folds it ("⌄ Scratchpad · drafts on
+ * this machine"; folded, "› Scratchpad · 2 drafts on this machine", the band's
+ * one line). It is drawn at the screen's size whatever the zoom, as a page's
+ * label is: placed in content px, counter-scaled, so its outline stays one
+ * pixel and its header page-title size. It takes no pointer but its header's,
+ * so the drafts and the canvas under it are pressed as ever.
+ */
+function ScratchpadArea({
+  band,
+  scale,
+  title,
+  detail,
+  onToggle,
+}: {
+  band: ScratchpadBand;
+  scale: number;
+  title: string;
+  detail: string;
+  onToggle: (open: boolean) => void;
+}) {
+  const at = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const top = scratchpadHeaderTop(band, at);
+  const height = band.open
+    ? (band.draftsTop + band.draftsHeight - top) * at + SCRATCHPAD_OUTSET
+    : SCRATCHPAD_HEADER;
+  const name = `${title} · ${detail}`;
+  return (
+    <div
+      data-testid="plan-canvas-scratchpad"
+      data-open={band.open || undefined}
+      data-count={band.count}
+      className={cx("cpc-scratchpad", !band.open && "cpc-scratchpad--folded")}
+      style={{
+        left: -SCRATCHPAD_OUTSET / at,
+        top,
+        width: band.width * at + 2 * SCRATCHPAD_OUTSET,
+        height,
+        transform: `scale(${1 / at})`,
+        transformOrigin: "0 0",
+      }}
+    >
+      <button
+        type="button"
+        data-testid="plan-canvas-scratchpad-header"
+        aria-expanded={band.open}
+        aria-label={name}
+        title={band.open ? "Fold the Scratchpad" : "Unfold the Scratchpad"}
+        onPointerDown={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          onToggle(!band.open);
+        }}
+        className="cpc-scratchpad-header"
+        style={{ height: SCRATCHPAD_HEADER }}
+      >
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          className="cpc-scratchpad-chevron"
+          style={{ transform: band.open ? "rotate(90deg)" : undefined }}
+        >
+          <path
+            d="M6 4l4 4-4 4"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+        <span className="cpc-scratchpad-title">{title}</span>
+        <span className="cpc-scratchpad-detail">· {detail}</span>
+      </button>
+    </div>
+  );
+}
+
+/**
+ * #31179: a folded Scratchpad below what the canvas shows is announced at
+ * the canvas's foot, above the composer's cover: "› Scratchpad · 2 drafts
+ * below". Pressing it unfolds the band, which pans to it, as its header does.
+ * Off a touch screen only: there the scroll's extents already reach it.
+ */
+function ScratchpadHint({
+  title,
+  count,
+  bottom,
+  onOpen,
+}: {
+  title: string;
+  count: number;
+  bottom: number;
+  onOpen: () => void;
+}) {
+  const below = `${count} ${count === 1 ? "draft" : "drafts"} below`;
+  return (
+    <button
+      type="button"
+      data-testid="plan-canvas-scratchpad-hint"
+      aria-label={`${title} · ${below}`}
+      title="Unfold the Scratchpad"
+      onPointerDown={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.stopPropagation();
+        onOpen();
+      }}
+      className="cpc-scratchpad-hint"
+      style={{ bottom: bottom + CANVAS_PAD / 2, height: SCRATCHPAD_HEADER }}
+    >
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 16 16"
+        className="cpc-scratchpad-chevron"
+      >
+        <path
+          d="M6 4l4 4-4 4"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+      <span className="cpc-scratchpad-title">{title}</span>
+      <span className="cpc-scratchpad-detail">· {below}</span>
+    </button>
   );
 }
 
@@ -4436,6 +4718,19 @@ function PageLabel({
   // A copy carries no test ids: what is found is the page's own label.
   const testId = (id: string) => (copy ? undefined : id);
   const fit = labelFit(room, scale);
+  const metaPart = (
+    <span className="cpc-label-part">
+      ·{" "}
+      {page.metaLive ? (
+        <span
+          data-testid={testId("plan-canvas-live-dot")}
+          aria-hidden="true"
+          className="cpc-live-dot"
+        />
+      ) : null}
+      {page.meta}
+    </span>
+  );
   return (
     <div
       data-testid={testId("plan-canvas-label")}
@@ -4505,6 +4800,9 @@ function PageLabel({
             </span>
           ) : null}
         </span>
+        {/* #31179: a live status ("Drafting · saved 12s ago") comes before
+            the size, so a narrow label cuts the size, not the status. */}
+        {page.meta && page.metaLive ? metaPart : null}
         {viewport && !page.hideSize ? (
           <span
             data-testid={testId("plan-canvas-size")}
@@ -4513,9 +4811,7 @@ function PageLabel({
             · {viewportLabel(viewport)}
           </span>
         ) : null}
-        {page.meta ? (
-          <span className="cpc-label-part">· {page.meta}</span>
-        ) : null}
+        {page.meta && !page.metaLive ? metaPart : null}
       </span>
       {kitGroups.length > 0 ? (
         <KitStateStrip

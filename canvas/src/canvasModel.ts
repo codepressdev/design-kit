@@ -495,6 +495,221 @@ export function layoutPages(pages: readonly CanvasPageBox[]): CanvasLayout {
   };
 }
 
+// ── The Scratchpad area (#31179) ────────────────────────────────────────────
+
+/** The Scratchpad's header row, in screen px at every zoom: a page label's
+ *  height, counter-scaled the same way. */
+export const SCRATCHPAD_HEADER = CANVAS_LABEL;
+
+/** How far the Scratchpad's dashed outline sits outside its drafts, in
+ *  screen px at every zoom (less than `CANVAS_PAD`, so it stays on the
+ *  canvas). */
+export const SCRATCHPAD_OUTSET = 12;
+
+/**
+ * The room above the drafts for the Scratchpad's header and the drafts' own
+ * labels, in content px: both keep their screen size at every zoom, so this
+ * is what they take at the smallest scale, the worst case.
+ */
+export const SCRATCHPAD_HEAD_BAND =
+  (SCRATCHPAD_HEADER + CANVAS_LABEL) / CANVAS_MIN_SCALE;
+
+/** The Scratchpad band as laid out, in content px. */
+export interface ScratchpadBand {
+  /** The band's top at the smallest scale: where its header is at 25%, and
+   *  where it always is folded. Open with no Final pages it is above the
+   *  content's origin, in the canvas's top room, as a lone page's label is. */
+  top: number;
+  /** The drafts' top (frames), open; the band's foot, folded. */
+  draftsTop: number;
+  /** The band's width: the Final pages' and the drafts' widest, open; the
+   *  Final pages' width (the drafts' with none), folded. */
+  width: number;
+  /** The drafts' own height, open; 0 folded. */
+  draftsHeight: number;
+  open: boolean;
+  /** How many drafts the band holds, drawn or not. */
+  count: number;
+}
+
+/** The Final pages and the Scratchpad laid out together: `positions` holds
+ *  the Final pages', then, open, the drafts'. */
+export interface CanvasAreasLayout extends CanvasLayout {
+  /** Null when there are no drafts: the layout is `layoutPages`'s alone. */
+  scratchpad: ScratchpadBand | null;
+}
+
+/**
+ * The published pages and the Scratchpad's drafts on one canvas (#31179).
+ * The Final pages are laid out exactly as `layoutPages` lays them out alone,
+ * and keep their positions and the content's origin whatever the drafts do.
+ * The drafts are laid out by `layoutPages` too, as their own band below the
+ * lowest Final page: its header `CANVAS_GAP` below that page's frame, then
+ * the header's and the drafts' labels' room (`SCRATCHPAD_HEAD_BAND`), so the
+ * drafts start at least `CANVAS_PAGE_CLEARANCE` below it and nothing in the
+ * band meets a Final frame, label or side toolbar at any zoom. With no Final
+ * pages the band starts at the top: its drafts' labels and, at 25%, its
+ * header sit in the canvas's top room, as a lone page's label does. Folded (`open` false), the band is its
+ * header line alone, as wide as the Final pages. With no drafts, this is
+ * `layoutPages(final)` and no band.
+ */
+export function layoutCanvasAreas(
+  final: readonly CanvasPageBox[],
+  drafts: readonly CanvasPageBox[],
+  open: boolean,
+): CanvasAreasLayout {
+  const base = layoutPages(final);
+  if (drafts.length === 0) return { ...base, scratchpad: null };
+  const own = layoutPages(drafts);
+  const top = final.length > 0 ? base.height + CANVAS_GAP : 0;
+  if (!open) {
+    const width = final.length > 0 ? base.width : own.width;
+    const height = top + SCRATCHPAD_HEADER / CANVAS_MIN_SCALE;
+    return {
+      ...base,
+      width: Math.max(base.width, width),
+      height,
+      scratchpad: {
+        top,
+        draftsTop: height,
+        width,
+        draftsHeight: 0,
+        open: false,
+        count: drafts.length,
+      },
+    };
+  }
+  // With no Final pages the drafts' labels sit in the canvas's own room
+  // above the content, as a lone page's does, and only the header's room is
+  // the content's: the band's top is above the origin by the labels' band.
+  const draftsTop =
+    final.length > 0
+      ? top + SCRATCHPAD_HEAD_BAND
+      : SCRATCHPAD_HEADER / CANVAS_MIN_SCALE;
+  const width = Math.max(base.width, own.width);
+  return {
+    positions: [
+      ...base.positions,
+      ...own.positions.map((at) => ({ x: at.x, y: at.y + draftsTop })),
+    ],
+    width,
+    height: draftsTop + own.height,
+    origin: base.origin,
+    scratchpad: {
+      top: draftsTop - SCRATCHPAD_HEAD_BAND,
+      draftsTop,
+      width,
+      draftsHeight: own.height,
+      open: true,
+      count: drafts.length,
+    },
+  };
+}
+
+/**
+ * Where the Scratchpad's header is drawn at `scale`, in content px: just
+ * above the drafts' labels, open (at 25% that is the band's top); at the
+ * band's top, folded.
+ */
+export function scratchpadHeaderTop(
+  band: ScratchpadBand,
+  scale: number,
+): number {
+  if (!band.open) return band.top;
+  const at = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  return Math.max(
+    band.top,
+    band.draftsTop - (SCRATCHPAD_HEADER + CANVAS_LABEL) / at,
+  );
+}
+
+/**
+ * The view after the person folds the Scratchpad (#31179): at the same zoom,
+ * its header stays where it was on screen as far as the pages' room allows,
+ * though folded it sits higher in the content (open, `scratchpadHeaderTop`
+ * is held down to the drafts' labels) and what was below it is gone. Held to
+ * that room, a fold after the reveal's pan brings the content's foot (the
+ * folded line) to the canvas's end, never leaving the canvas showing nothing. `metrics` must already hold
+ * the folded content's size. On a touch screen (`scrolls`), snapped to a
+ * view its scroll can draw.
+ */
+export function scratchpadFoldView(
+  view: CanvasView,
+  metrics: CanvasMetrics,
+  openHeaderTop: number,
+  band: ScratchpadBand,
+  scrolls = false,
+): CanvasView {
+  const now = resolveView(view, metrics);
+  const shift = openHeaderTop - scratchpadHeaderTop(band, now.scale);
+  const wanted: CanvasView = {
+    fit: false,
+    scale: now.scale,
+    x: now.x,
+    y: now.y + shift * now.scale,
+  };
+  const shown = zoomTo(wanted, metrics, now.scale, { x: 0, y: 0 });
+  return scrolls
+    ? viewAtScroll(shown, metrics, scrollForView(shown, metrics))
+    : shown;
+}
+
+/**
+ * Whether a folded Scratchpad's one line is below what the canvas shows
+ * (#31179): its header's foot, drawn at `view`, past the canvas's height less
+ * the floating composer's cover. The canvas then pins a hint to its foot, so
+ * drafts are never out of sight unannounced. Open, the band is the person's
+ * own to scroll to; none is never below.
+ */
+export function scratchpadBelowView(
+  band: ScratchpadBand | null,
+  view: { scale: number; y: number },
+  metrics: Pick<CanvasMetrics, "viewHeight" | "insetBottom">,
+): boolean {
+  if (!band || band.open || metrics.viewHeight <= 0) return false;
+  const foot = view.y + band.top * view.scale + SCRATCHPAD_HEADER;
+  return foot > metrics.viewHeight - metrics.insetBottom;
+}
+
+/**
+ * The view that shows an unfolded Scratchpad (#31179): its header at the
+ * top of the canvas's room and its drafts below, at the current zoom when
+ * they fit the room's height there, else at the largest zoom that fits
+ * them, never under `CANVAS_MIN_SCALE` (a band taller even then shows its
+ * top). The horizontal pan is kept while the zoom is; a new zoom starts at
+ * the band's left. `metrics` must already hold the unfolded content's size,
+ * so the pan reaches the band. On a touch screen (`scrolls`), snapped to a
+ * view its scroll can draw.
+ */
+export function scratchpadRevealView(
+  view: CanvasView,
+  metrics: CanvasMetrics,
+  band: ScratchpadBand,
+  scrolls = false,
+): CanvasView {
+  const room = PLAN_RULES.room(metrics);
+  const roomHeight = Math.max(
+    1,
+    metrics.viewHeight - room.top - room.bottom - SCRATCHPAD_HEADER,
+  );
+  const now = resolveView(view, metrics);
+  const fits = roomHeight / Math.max(1, band.draftsHeight);
+  const scale =
+    fits >= now.scale
+      ? now.scale
+      : clampScale(Math.max(CANVAS_MIN_SCALE, fits));
+  const wanted: CanvasView = {
+    fit: false,
+    scale,
+    x: scale === now.scale ? now.x : room.left,
+    y: room.top + SCRATCHPAD_HEADER - band.draftsTop * scale,
+  };
+  const shown = zoomTo(wanted, metrics, scale, { x: 0, y: 0 });
+  return scrolls
+    ? viewAtScroll(shown, metrics, scrollForView(shown, metrics))
+    : shown;
+}
+
 /** A page's move on the canvas (#22281), in placement px. */
 export interface CanvasPageMove {
   /** Where the moved page settles. */

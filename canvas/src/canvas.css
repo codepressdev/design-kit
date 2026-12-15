@@ -36,6 +36,20 @@
   --cpc-linked-glow: color-mix(in oklab, var(--cpc-primary) 16%, transparent);
   /* How much of the canvas's end something floating over it covers. */
   --cpc-end-inset: 0px;
+  /* #31179: the Scratchpad's band: a faint dashed outline and tint, from the
+     text colour so they read on the dotted ground in either theme. */
+  --cpc-scratchpad-border: color-mix(
+    in oklab,
+    var(--cpc-foreground) 24%,
+    transparent
+  );
+  --cpc-scratchpad-tint: color-mix(
+    in oklab,
+    var(--cpc-foreground) 3%,
+    transparent
+  );
+  /* A page being drawn now: its label's live dot. */
+  --cpc-live: var(--cpc-primary);
 }
 
 .cpc-canvas,
@@ -134,6 +148,129 @@
   position: absolute;
   border: 0 dashed var(--cpc-primary);
   border-radius: var(--cpc-radius-md);
+}
+
+/* #31179: the Scratchpad's band behind its drafts, drawn at the screen's size
+   (counter-scaled inline). It takes no pointer; its header does. */
+.cpc-scratchpad {
+  position: absolute;
+  min-width: max-content;
+  pointer-events: none;
+  border: 1px dashed var(--cpc-scratchpad-border);
+  border-radius: var(--cpc-radius-md);
+  background-color: var(--cpc-scratchpad-tint);
+}
+
+.cpc-scratchpad-header {
+  display: flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 0.25rem;
+  margin: 0;
+  border: 0;
+  border-radius: var(--cpc-radius-md);
+  padding: 0 0.5rem 0 0.25rem;
+  overflow: hidden;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1rem;
+  white-space: nowrap;
+  color: var(--cpc-muted-foreground);
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+/* Folded, the header is the band's whole line. */
+.cpc-scratchpad--folded .cpc-scratchpad-header {
+  width: 100%;
+}
+
+@media (hover: hover) {
+  .cpc-scratchpad-header:hover .cpc-scratchpad-title {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+}
+
+.cpc-scratchpad-header:focus-visible {
+  outline: 2px solid var(--cpc-ring);
+  outline-offset: 1px;
+}
+
+.cpc-scratchpad-chevron {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex-shrink: 0;
+  transition: transform 120ms ease;
+}
+
+.cpc-scratchpad-title {
+  flex-shrink: 0;
+  font-weight: 500;
+  color: var(--cpc-foreground);
+}
+
+.cpc-scratchpad-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* #31179: a folded Scratchpad below the view, announced at the canvas's
+   foot (bottom set inline, above the composer's cover). */
+.cpc-scratchpad-hint {
+  position: absolute;
+  left: 50%;
+  z-index: 2;
+  display: flex;
+  max-width: calc(100% - 2rem);
+  align-items: center;
+  gap: 0.25rem;
+  margin: 0;
+  border: 1px solid var(--cpc-toolbar-border);
+  border-radius: 9999px;
+  padding: 0 0.75rem 0 0.5rem;
+  overflow: hidden;
+  transform: translateX(-50%);
+  background-color: var(--cpc-popover);
+  box-shadow: var(--cpc-shadow-toolbar);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1rem;
+  white-space: nowrap;
+  color: var(--cpc-muted-foreground);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .cpc-scratchpad-hint:hover .cpc-scratchpad-title {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+}
+
+.cpc-scratchpad-hint:focus-visible {
+  outline: 2px solid var(--cpc-ring);
+  outline-offset: 1px;
+}
+
+/* #31179: a page being drawn now, before its label's meta. */
+.cpc-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 0.25rem;
+  border-radius: 9999px;
+  vertical-align: 1px;
+  background-color: var(--cpc-live);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--cpc-live) 25%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cpc-scratchpad-chevron {
+    transition: none;
+  }
 }
 
 /* A page's box, and on a touch screen its frame's box in the frames' layer. */

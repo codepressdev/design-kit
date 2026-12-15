@@ -53,6 +53,14 @@ const {
   toolbarRooms,
   toolbarScale,
   toolbarWidth,
+  CANVAS_LABEL,
+  SCRATCHPAD_HEADER,
+  SCRATCHPAD_HEAD_BAND,
+  layoutCanvasAreas,
+  scratchpadHeaderTop,
+  scratchpadBelowView,
+  scratchpadFoldView,
+  scratchpadRevealView,
 } = await loadCanvas();
 
 /** #22281: a page dropped on the canvas, against the layout it was drawn in. */
@@ -1480,5 +1488,280 @@ describe("toolbar layout spacing, zoom scaling, and placement", () => {
         coarse: true,
       }),
     ).toBe("outside");
+  });
+});
+
+/** #31179: the Scratchpad's drafts as their own band below the Final pages. */
+describe("layoutCanvasAreas", () => {
+  const box = (width, height, placement = null, hasToolbar = false) => ({
+    width,
+    height,
+    placement,
+    hasToolbar,
+  });
+  const drafts = [box(1280, 900), box(1280, 700)];
+
+  it("with no drafts is exactly layoutPages, with no area", () => {
+    const final = [box(1280, 800, null, true), box(390, 844, null, true)];
+    const laid = layoutCanvasAreas(final, [], false);
+    expect(laid).toEqual({ ...layoutPages(final), scratchpad: null });
+    expect(layoutCanvasAreas(final, [], true)).toEqual(laid);
+  });
+
+  // The Final pages, then whether the area's drafts and header keep clear.
+  it.each([
+    ["one desktop page", [box(1280, 800, null, true)]],
+    [
+      "a tall phone-viewport page beside a short one",
+      [box(1280, 600, null, true), box(390, 2400, null, true)],
+    ],
+    [
+      "a page the person dragged far down",
+      [box(1280, 800, null, true), box(960, 700, { x: 200, y: 3_000 }, true)],
+    ],
+    [
+      "a page dragged left and up of the first",
+      [
+        box(1280, 800, { x: 900, y: 600 }, true),
+        box(800, 500, { x: 0, y: 0 }, true),
+      ],
+    ],
+  ])("starts below the lowest Final page plus clearance: %s", (_, final) => {
+    const alone = layoutPages(final);
+    const laid = layoutCanvasAreas(final, drafts, true);
+    // The Final pages keep their positions and the content's origin.
+    expect(laid.positions.slice(0, final.length)).toEqual(alone.positions);
+    expect(laid.origin).toEqual(alone.origin);
+    const lowest = Math.max(
+      ...alone.positions.map((at, i) => at.y + final[i].height),
+    );
+    const band = laid.scratchpad;
+    expect(band.top).toBe(lowest + CANVAS_GAP);
+    for (const at of laid.positions.slice(final.length))
+      expect(at.y).toBeGreaterThanOrEqual(lowest + CANVAS_PAGE_CLEARANCE);
+    // At every zoom the header (and the drafts' labels under it) stay below
+    // every Final frame, so no title row or side toolbar beside one is met.
+    for (const scale of [CANVAS_MIN_SCALE, 0.33, 0.5, 1, 2]) {
+      const header = scratchpadHeaderTop(band, scale);
+      expect(header).toBeGreaterThanOrEqual(lowest + CANVAS_GAP);
+      expect(
+        header + (SCRATCHPAD_HEADER + CANVAS_LABEL) / scale,
+      ).toBeLessThanOrEqual(band.draftsTop + 0.001);
+    }
+    expect(laid.height).toBe(band.draftsTop + 900);
+    expect(laid.width).toBe(Math.max(alone.width, 1280 + CANVAS_GAP + 1280));
+  });
+
+  it("with no Final pages starts the band at the top", () => {
+    const laid = layoutCanvasAreas([], drafts, true);
+    // Only the header's room is the content's; the drafts' labels sit in the
+    // canvas's own top room, as a lone page's label does.
+    const draftsTop = SCRATCHPAD_HEADER / CANVAS_MIN_SCALE;
+    expect(laid.scratchpad).toEqual({
+      top: draftsTop - SCRATCHPAD_HEAD_BAND,
+      draftsTop,
+      width: 1280 + CANVAS_GAP + 1280,
+      draftsHeight: 900,
+      open: true,
+      count: 2,
+    });
+    expect(laid.positions).toEqual([
+      { x: 0, y: draftsTop },
+      { x: 1280 + CANVAS_GAP, y: draftsTop },
+    ]);
+    expect(laid.height).toBe(draftsTop + 900);
+    // At every zoom, the header at the content's top-most pan stays inside
+    // the canvas's top room (CANVAS_PAD + CANVAS_LABEL above the origin),
+    // at the canvas's padding at 25% and just above the labels zoomed in.
+    for (const scale of [CANVAS_MIN_SCALE, 0.47, 1, 2]) {
+      const header = scratchpadHeaderTop(laid.scratchpad, scale) * scale;
+      expect(header).toBeGreaterThanOrEqual(-CANVAS_LABEL - 0.001);
+      expect(header + SCRATCHPAD_HEADER + CANVAS_LABEL).toBeCloseTo(
+        draftsTop * scale,
+        6,
+      );
+    }
+  });
+
+  it("folded, is one header line under the Final pages, as wide as they are", () => {
+    const final = [box(1280, 800, null, true)];
+    const laid = layoutCanvasAreas(final, drafts, false);
+    expect(laid.positions).toEqual(layoutPages(final).positions);
+    expect(laid.width).toBe(1280);
+    expect(laid.height).toBe(
+      800 + CANVAS_GAP + SCRATCHPAD_HEADER / CANVAS_MIN_SCALE,
+    );
+    expect(laid.scratchpad.open).toBe(false);
+    expect(laid.scratchpad.count).toBe(2);
+    expect(scratchpadHeaderTop(laid.scratchpad, 1)).toBe(800 + CANVAS_GAP);
+  });
+});
+
+/** #31179: unfolding the Scratchpad brings it into view. */
+describe("scratchpadRevealView", () => {
+  const metrics = (viewHeight, contentHeight) => ({
+    ...EMPTY_CANVAS_METRICS,
+    viewWidth: 1000,
+    viewHeight,
+    contentWidth: 2608,
+    contentHeight,
+  });
+  // Final pages taller than the view, so the pan has room to reach the band.
+  const final = [{ width: 1280, height: 4_000 }];
+  const drafts = [
+    { width: 1280, height: 900 },
+    { width: 1280, height: 700 },
+  ];
+  const laid = layoutCanvasAreas(final, drafts, true);
+  const band = laid.scratchpad;
+
+  it("keeps the zoom when the drafts fit, and puts the header at the room's top", () => {
+    const at = metrics(800, laid.height);
+    const view = { fit: false, scale: 0.33, x: 40, y: 72 };
+    const shown = scratchpadRevealView(view, at, band);
+    expect(shown.scale).toBe(0.33);
+    expect(shown.x).toBe(40);
+    // The header and every draft are in view (the band ends the content, so
+    // the pan stops with its foot at the view's end).
+    expect(
+      shown.y + scratchpadHeaderTop(band, 0.33) * 0.33,
+    ).toBeGreaterThanOrEqual(CANVAS_PAD);
+    expect(shown.y + (band.draftsTop + 900) * 0.33).toBeLessThanOrEqual(800);
+    // Before, the band was far below the view.
+    expect(view.y + band.draftsTop * 0.33).toBeGreaterThan(800);
+  });
+
+  it("zooms out to fit the drafts when they do not fit, never under 25%", () => {
+    const at = metrics(800, laid.height);
+    const shown = scratchpadRevealView(
+      { fit: false, scale: 1, x: 24, y: 48 },
+      at,
+      band,
+    );
+    expect(shown.scale).toBeLessThan(1);
+    expect(shown.scale).toBeGreaterThanOrEqual(CANVAS_MIN_SCALE);
+    expect(900 * shown.scale).toBeLessThanOrEqual(800);
+    const short = scratchpadRevealView(
+      { fit: false, scale: 1, x: 24, y: 48 },
+      metrics(200, laid.height),
+      band,
+    );
+    expect(short.scale).toBe(CANVAS_MIN_SCALE);
+    // Its top shows: the drafts start under the header and their labels.
+    expect(short.y + band.draftsTop * CANVAS_MIN_SCALE).toBeCloseTo(
+      CANVAS_PAD + CANVAS_LABEL + SCRATCHPAD_HEADER,
+      6,
+    );
+  });
+});
+
+/** #31179: a folded Scratchpad out of sight below the view is announced. */
+describe("scratchpadBelowView", () => {
+  const drafts = [{ width: 1280, height: 900 }];
+  const folded = layoutCanvasAreas(
+    [{ width: 1280, height: 800 }],
+    drafts,
+    false,
+  ).scratchpad;
+  // The canvas the review saw: 738 px tall, its composer covering none.
+  const at = { viewHeight: 738, insetBottom: 0 };
+  // The header's foot on screen at a view's scale and pan.
+  const foot = (view) => view.y + folded.top * view.scale + SCRATCHPAD_HEADER;
+
+  it.each([
+    // The default fit of one 1280 × 800 Final page in a 1280 px canvas.
+    ["below at the default fit", { scale: 0.96, y: 48 }, at, true],
+    ["in view zoomed out", { scale: 0.5, y: 48 }, at, false],
+    // The composer covers the line: it is not in sight.
+    [
+      "under the composer's cover",
+      { scale: 0.75, y: 48 },
+      { viewHeight: 738, insetBottom: 120 },
+      true,
+    ],
+    ["panned past it, above the view", { scale: 0.96, y: -2_000 }, at, false],
+  ])("%s", (_name, view, metrics, below) => {
+    expect(scratchpadBelowView(folded, view, metrics)).toBe(below);
+    expect(foot(view) > metrics.viewHeight - metrics.insetBottom).toBe(below);
+  });
+
+  it("is never below when open, absent, or before the canvas is measured", () => {
+    const open = layoutCanvasAreas(
+      [{ width: 1280, height: 800 }],
+      drafts,
+      true,
+    ).scratchpad;
+    const far = { scale: 1, y: 48 };
+    expect(scratchpadBelowView(open, far, at)).toBe(false);
+    expect(scratchpadBelowView(null, far, at)).toBe(false);
+    expect(
+      scratchpadBelowView(folded, far, { viewHeight: 0, insetBottom: 0 }),
+    ).toBe(false);
+  });
+});
+
+/** #31179: folding the Scratchpad after its reveal keeps its line in view. */
+describe("scratchpadFoldView", () => {
+  // QA's R8: one 1280 × 800 Final page, two drafts, a 738 px canvas.
+  const final = [{ width: 1280, height: 800 }];
+  const drafts = [
+    { width: 1280, height: 800 },
+    { width: 390, height: 844 },
+  ];
+  const open = layoutCanvasAreas(final, drafts, true);
+  const folded = layoutCanvasAreas(final, drafts, false);
+  const metrics = (laid) => ({
+    ...EMPTY_CANVAS_METRICS,
+    viewWidth: 1280,
+    viewHeight: 738,
+    contentWidth: laid.width,
+    contentHeight: laid.height,
+  });
+  const revealed = scratchpadRevealView(
+    { fit: false, scale: 0.96, x: 24, y: 72 },
+    metrics(open),
+    open.scratchpad,
+  );
+  const openTop = scratchpadHeaderTop(open.scratchpad, revealed.scale);
+  const onScreen = (view, laid) =>
+    view.y + scratchpadHeaderTop(laid.scratchpad, view.scale) * view.scale;
+
+  it("keeps the zoom and both the line and the Final page in view", () => {
+    const shown = scratchpadFoldView(
+      revealed,
+      metrics(folded),
+      openTop,
+      folded.scratchpad,
+    );
+    expect(shown.scale).toBe(revealed.scale);
+    // Where it was (the room's top) is past the folded content's end, so the
+    // pages' room holds the content's foot at the canvas's end instead.
+    expect(onScreen(shown, folded)).toBeGreaterThanOrEqual(CANVAS_PAD);
+    // The Final page above it shows too: the canvas is never empty.
+    expect(shown.y + 800 * shown.scale).toBeGreaterThan(CANVAS_PAD);
+    expect(
+      scratchpadBelowView(folded.scratchpad, shown, {
+        viewHeight: 738,
+        insetBottom: 0,
+      }),
+    ).toBe(false);
+  });
+
+  it("is needed: the revealed view, kept, shows neither", () => {
+    expect(onScreen(revealed, folded)).toBeLessThan(0);
+    expect(revealed.y + 800 * revealed.scale).toBeLessThan(0);
+  });
+
+  it("keeps the header in place when that is within the room", () => {
+    // Folded from a view that shows the Final page and the band's top.
+    const view = { fit: false, scale: 0.3, x: 24, y: 72 };
+    const top = scratchpadHeaderTop(open.scratchpad, 0.3);
+    const shown = scratchpadFoldView(
+      view,
+      metrics(folded),
+      top,
+      folded.scratchpad,
+    );
+    expect(onScreen(shown, folded)).toBeCloseTo(onScreen(view, open), 6);
   });
 });
