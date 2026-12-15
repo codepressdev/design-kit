@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.34.0
+
+### Minor Changes
+
+- 6bf60f8: Native replicas for React Native captures. The package ships close web replicas of common native components, drawn with their iOS look in light and dark (and an Android look with `components.replicaPlatform: "android"`): the `react-native-screens` / `@react-navigation/native-stack` header, `BlurView` from `expo-blur` and `@react-native-community/blur`, the segmented control, slider, picker and date/time picker, `react-native-maps` (drawn offline, approximated), and `expo-video` / `react-native-video`; `components.reactNativeReplicas: ["Switch", "ActivityIndicator"]` draws React Native's own Switch and spinner with the iOS look. A replica now also wins over a package's own web build: only the exports with a replica are replaced, so a project that uses none of them builds as before. The new `design-kit replica check <package>/<Export> --reference <png>` renders a replica in headless Chromium, compares it with a simulator screenshot in the page (no image dependency), and writes `.design-kit/replicas/<package>/<Export>.check.json` and a side-by-side PNG; it fails over 8% of pixels differing. `native_stand_ins` rows for replicas gain `source`, `platform` and `check` (the score from an iOS simulator, or `"unchecked"`), and `kit.mjs show` prints them. Each built-in iOS replica except the map is checked against a checked-in iOS simulator screenshot. The setup skill gains a loop that writes, checks and fixes a project's replicas.
+
 ## 0.33.0
 
 ### Minor Changes
