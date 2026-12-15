@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.32.1
+
+### Patch Changes
+
+- b9e9e49: `design-kit capture stories` uses about a third of the CPU for the same kit. The browser caches the Storybook server's scripts and stylesheets for the run: other hosts and ports are now refused through a proxy that accepts no connection, so no request goes through Node any more. Before the captures, one page reads every story's declared viewport and `designKit.widths` from Storybook's story store, so a story is captured at its own viewport first, and no capture is made only to learn it (the old `discarded` count) or skipped at a width the story leaves out. A story the plan cannot read is planned by its first capture as before. A stylesheet's rules are hashed in the page (SHA-256 of the rules as they are at that capture), and a sheet whose address and rules match one already sent this run is not sent to Node again, so a sheet a story changed at run time is still sent. The output is the same as before. `DESIGN_KIT_PLAN=0` and `DESIGN_KIT_SHEET_CACHE=0` turn the plan and the sheet cache off, and the timings file reports `planned` and `plan_ms`.
+
 ## 0.32.0
 
 ### Minor Changes
