@@ -832,7 +832,12 @@ retry must be done; unset, it has no deadline),
 `DESIGN_KIT_STORY_TIMEOUT_MS` (render and, separately, settle budget per
 story, default 15000), `DESIGN_KIT_QUIET_MS` (how long the DOM must stay
 unchanged, default 600), `DESIGN_KIT_PARAMS_READ_MS` (how long a failed capture
-waits to read the story's `designKit.widths`, default 1000), `DESIGN_KIT_TIMINGS_FILE` (per-phase capture times),
+waits to read the story's `designKit.widths`, default 1000), `DESIGN_KIT_PLAN`
+(`0` turns off reading every story's declared viewport and widths before the
+captures, so each story is first captured at the default viewport as before),
+`DESIGN_KIT_SHEET_CACHE` (`0` sends every stylesheet's rules from the page
+at every capture, instead of only the sheets whose rules differ from every
+sheet sent before in the run), `DESIGN_KIT_TIMINGS_FILE` (per-phase capture times),
 `DESIGN_KIT_STOP_TIMEOUT_MS` (how long stopping the app may take).
 
 ## Capture rules
@@ -849,7 +854,9 @@ waits to read the story's `designKit.widths`, default 1000), `DESIGN_KIT_TIMINGS
   and render one still state of it instead.
 - Attributes are serialized in sorted order, and React `useId` values are
   renumbered in pages, so the markup depends on the final state, not on timing.
-- Story captures only reach the local Storybook server. Same-origin images
+- Story captures only reach the local Storybook server: every other host and
+  port is refused, and the browser caches the server's files (not its HTML)
+  for the run. Same-origin images
   become data URIs, canvases become images, iframes lose their documents, and
   form state is written into attributes.
 

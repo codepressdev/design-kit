@@ -259,9 +259,9 @@ test("a timed-out first capture its own widths leave out is reused, not captured
 });
 
 test("a story declaring another viewport and listing the default width retries only its timed-out row", async () => {
-  // The first capture at 1280x800 renders and declares a phone viewport, and
-  // the story lists 1280 as its own width: its row at 1280x800 is a second
-  // capture at the same viewport, and only that one timed out.
+  // The story declares a phone viewport and lists 1280 as its own width:
+  // its one row is at 1280x800, the default viewport, so the first capture
+  // is that row (no second capture at the same size), and only it timed out.
   // A real story declares its viewport on every capture.
   const declaresPhone = (html) => () => ({
     ...rendered(html),
@@ -273,18 +273,18 @@ test("a story declaring another viewport and listing the default width retries o
   });
   const fake = scripted({
     "both@1280": [
-      declaresPhone("<p>first</p>"),
-      timedOut,
+      () => ({ ...timedOut(), widths: [{ width: 1280 }] }),
       declaresPhone("<p>row</p>"),
     ],
   });
   const out = await run([story("both")], fake);
   assert.deepEqual(
     fake.calls.map((c) => `${c.pass}:${c.key}`),
-    ["1:both@1280", "1:both@1280", "2:both@1280"],
+    ["1:both@1280", "2:both@1280"],
   );
   assert.equal(out.captures.get("story:both@1280").result.html, "<p>row</p>");
   assert.deepEqual(out.failures, []);
+  assert.equal(out.attempts.filter((a) => a.discarded).length, 0);
 });
 
 test("the retry runs at most its own lanes at once, after the main pass", async () => {

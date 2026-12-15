@@ -24,8 +24,9 @@
  *   bundled in, about 300 KB), with which `canvas build` and the MCP App
  *   compile each JSX page ahead of time, so the page runs without eval.
  *
- * `buildCanvas({ outdir, declarations: false })` is what the canvas's tests
- * load the modules from: the same bundle, without the declarations.
+ * `buildModules({ outdir })` is what the canvas's tests load the modules
+ * from: the same two bundles, without the declarations, the viewer, the page
+ * runtimes or the compiler.
  *
  * `buildViewer({ outdir })` writes the viewer's two files alone, and
  * `buildRuntimes({ outdir })` the page runtimes alone, which the canvas
@@ -60,13 +61,12 @@ export const CANVAS_EXTERNALS = [
   "react-dom/client",
 ];
 
-export async function buildCanvas({
-  outdir = join(root, "dist", "canvas"),
-  declarations = true,
-} = {}) {
+/**
+ * `index.mjs` and `react.mjs` alone, into `outdir` as it is: what the canvas's
+ * tests import, without the viewer, the page runtimes and the compiler.
+ */
+export async function buildModules({ outdir }) {
   const { build } = await import("esbuild");
-  rmSync(outdir, { recursive: true, force: true });
-  mkdirSync(outdir, { recursive: true });
   await build({
     entryPoints: {
       index: join(src, "index.ts"),
@@ -83,6 +83,15 @@ export async function buildCanvas({
     legalComments: "inline",
     logLevel: "warning",
   });
+}
+
+export async function buildCanvas({
+  outdir = join(root, "dist", "canvas"),
+  declarations = true,
+} = {}) {
+  rmSync(outdir, { recursive: true, force: true });
+  mkdirSync(outdir, { recursive: true });
+  await buildModules({ outdir });
   copyFileSync(join(src, "canvas.css"), join(outdir, "canvas.css"));
   await buildViewer({ outdir });
   await buildRuntimes({ outdir });

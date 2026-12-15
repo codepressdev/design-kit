@@ -374,6 +374,134 @@ test("a story with an unusable width list, or one holding the main thread before
   );
 });
 
+test("a timer-driven story is captured settled, a declared phone story once, another host is refused, and the plan and sheet cache change no output", async (t) => {
+  // Another port on this machine, which the OtherHost story asks (its
+  // number in other-port.txt beside a copy of the build): the capture's
+  // browser reaches only the Storybook server, so it never connects here.
+  let reached = 0;
+  const other = createServer((socket) => {
+    reached += 1;
+    socket.end("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+  });
+  await new Promise((done) => other.listen(0, "127.0.0.1", done));
+  t.after(() => other.close());
+  const build = join(scratch, "settle-build");
+  cpSync(join(fixture("storybook-react"), "build"), build, { recursive: true });
+  writeFileSync(join(build, "other-port.txt"), String(other.address().port));
+
+  const config = writeConfig("settle", {
+    version: 1,
+    stories: {
+      root: fixture("storybook-react"),
+      storybookDir: build,
+      widths: [{ titles: "^Pages/", width: 390, height: 844 }],
+    },
+  });
+  const only = [
+    "settle-card--timer",
+    "settle-card--phone",
+    "settle-card--other-host",
+    "settle-card--restyled",
+    "controls-button--primary",
+    "pages-card--default",
+  ].join(",");
+  const knobs = [
+    "DESIGN_KIT_CONCURRENCY",
+    "DESIGN_KIT_PLAN",
+    "DESIGN_KIT_SHEET_CACHE",
+    "DESIGN_KIT_TIMINGS_FILE",
+  ];
+  const saved = Object.fromEntries(knobs.map((k) => [k, process.env[k]]));
+  const capture = async (name, env) => {
+    const out = join(scratch, name);
+    Object.assign(process.env, env, {
+      DESIGN_KIT_TIMINGS_FILE: `${out}.timings.json`,
+    });
+    try {
+      const result = await cli([
+        "capture",
+        "stories",
+        "--config",
+        config,
+        "--out",
+        out,
+        "--only",
+        only,
+      ]);
+      assert.equal(result.code, 0, result.output);
+    } finally {
+      for (const [k, v] of Object.entries(saved))
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+    }
+    return { out, timings: readJson(`${out}.timings.json`) };
+  };
+  // As before this change: every story planned by a capture at the default
+  // viewport, and every sheet read at every capture.
+  const before = await capture("settle-before", {
+    DESIGN_KIT_PLAN: "0",
+    DESIGN_KIT_SHEET_CACHE: "0",
+  });
+  // One page at a time, so the stories before Restyled have read the theme
+  // sheet into the run's cache before Restyled changes it.
+  const after = await capture("settle-after", { DESIGN_KIT_CONCURRENCY: "1" });
+
+  const rows = readJson(join(after.out, "index.json"));
+  assert.deepEqual(
+    rows.map((row) => [row.id, row.width, row.height]),
+    [
+      ["story:controls-button--primary@1280", 1280, 800],
+      ["story:pages-card--default@1280", 1280, 800],
+      ["story:pages-card--default@390", 390, 844],
+      ["story:settle-card--other-host@1280", 1280, 800],
+      ["story:settle-card--phone@390", 390, 844],
+      ["story:settle-card--restyled@1280", 1280, 800],
+      ["story:settle-card--timer@1280", 1280, 800],
+    ],
+  );
+  const html = (out, id) =>
+    readFileSync(join(out, rows.find((row) => row.id === id).file), "utf8");
+  // Negative: the story a 300 ms timer moves on is never captured as its
+  // skeleton.
+  const timer = html(after.out, "story:settle-card--timer@1280");
+  assert.match(timer, /Settled content\./);
+  assert.doesNotMatch(timer, /fx-skeleton|Loading/);
+  // A request to another host fails as it would offline.
+  assert.match(
+    html(after.out, "story:settle-card--other-host@1280"),
+    /<p class="fx-remote">refused refused<\/p>/,
+  );
+
+  assert.equal(reached, 0);
+
+  // The phone story was captured at 390 once; unplanned, it was first
+  // captured at 1280 only to learn its viewport, and that capture was thrown
+  // away.
+  assert.equal(before.timings.discarded, 1);
+  assert.equal(after.timings.discarded, 0);
+  assert.equal(after.timings.planned, 6);
+  assert.ok(after.timings.sheet_cache > 0);
+  assert.equal(before.timings.sheet_cache, 0);
+  assert.equal(after.timings.captures, before.timings.captures - 1);
+
+  // A rule a story restyled through the CSSOM is in the kit, though the
+  // sheet was cached unchanged by the stories before it.
+  assert.match(
+    readFileSync(join(after.out, "css/stories.css"), "utf8"),
+    /border-color: rgb\(1, 2, 3\)/,
+  );
+
+  // The same kit either way: every frame, the CSS and the index.
+  for (const row of rows)
+    assert.equal(html(after.out, row.id), html(before.out, row.id), row.id);
+  for (const file of ["css/stories.css", "index.json", "gaps.json"])
+    assert.equal(
+      readFileSync(join(after.out, file), "utf8"),
+      readFileSync(join(before.out, file), "utf8"),
+      file,
+    );
+});
+
 test("capture pages signs in from storageState and marks the main slot", async () => {
   const out = join(scratch, "pages-kit");
   const config = pagesConfig("pages", await freePort(), [

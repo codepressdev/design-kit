@@ -12,6 +12,8 @@
  * must be done: it starts no story it could not finish by then;
  * DESIGN_KIT_QUIET_MS is how long the DOM must stay unchanged (default 600);
  * DESIGN_KIT_PARAMS_READ_MS bounds reading a failed story's widths (default 1000);
+ * DESIGN_KIT_PLAN=0 skips reading every story's viewport and widths before the
+ * captures; DESIGN_KIT_SHEET_CACHE=0 sends every sheet's rules at every capture;
  * DESIGN_KIT_TIMINGS_FILE, when set, receives the per-phase time breakdown.
  * Needs Playwright's Chromium (`npx playwright install chromium`).
  */
@@ -31,6 +33,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { availableParallelism, tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
@@ -114,11 +117,18 @@ export const storyIdOf = (id) => id.replace(/^story:/, "").replace(/@\d+$/, "");
  */
 export function sheetStore() {
   const byKey = new Map(); // key -> Map(rules digest -> entry)
+  // A sheet from the run's sheet cache comes back as the same rules array:
+  // it is hashed once.
+  const digests = new WeakMap();
   return (sheets) =>
     sheets.map(({ key, rules }) => {
-      const digest = createHash("sha256")
-        .update(JSON.stringify(rules))
-        .digest("base64");
+      let digest = digests.get(rules);
+      if (!digest) {
+        digest = createHash("sha256")
+          .update(JSON.stringify(rules))
+          .digest("base64");
+        digests.set(rules, digest);
+      }
       let variants = byKey.get(key);
       if (!variants) byKey.set(key, (variants = new Map()));
       if (!variants.has(digest)) variants.set(digest, { key, rules });
@@ -292,11 +302,44 @@ function serve(buildDir, fontsDir) {
       "content-type",
       TYPES[extname(file)] ?? "application/octet-stream",
     );
+    // The build does not change while a run captures it: every page's
+    // browser cache keeps its scripts, sheets and fonts (and Chromium their
+    // compiled and parsed forms), so a story's page does not download and
+    // parse the preview again. The HTML is fetched each time.
+    if (extname(file) !== ".html")
+      response.setHeader(
+        "cache-control",
+        "public, max-age=31536000, immutable",
+      );
     createReadStream(file).pipe(response);
   });
   return new Promise((done) =>
     server.listen(0, "127.0.0.1", () => done(server)),
   );
+}
+
+/**
+ * A proxy that refuses every connection: the browser sends it every request
+ * but the capture server's, so a story's request to any other host or port
+ * fails as a network error, as it would offline. Unlike a Playwright route
+ * this leaves the browser cache on and costs no round trip through node.
+ */
+function refusingProxy() {
+  const proxy = createNetServer((socket) => socket.destroy());
+  return new Promise((done) => proxy.listen(0, "127.0.0.1", () => done(proxy)));
+}
+
+/**
+ * Chromium's switches for the run: every request goes to `proxyPort`, which
+ * refuses it, except the capture server's (`<-loopback>` drops Chromium's
+ * own exemption for loopback, so another local port is refused too).
+ */
+export function launchArgs(origin, proxyPort) {
+  const { host } = new URL(origin);
+  return [
+    `--proxy-server=http://127.0.0.1:${proxyPort}`,
+    `--proxy-bypass-list=<-loopback>;${host}`,
+  ];
 }
 
 /** No animation or transition runs, and no caret blinks, in a capture. */
@@ -535,7 +578,7 @@ function settle({ frames, quietMs, timeout }) {
  * In the page: the story's parameters, the head's style sheets, and the body
  * serialized with scaffolding and scripts removed and portals kept.
  */
-async function extract() {
+async function extract(known = null) {
   const SCAFFOLD =
     ".sb-preparing-story,.sb-preparing-docs,.sb-nopreview,.sb-errordisplay,#storybook-docs,#storybook-highlights-root,#storybook-a11y-vision-filters,script,noscript,template,link,[data-kit-inject]";
   const story = window.__STORYBOOK_PREVIEW__?.currentRender?.story;
@@ -560,7 +603,17 @@ async function extract() {
     parameter: parameters.viewport ?? null,
   };
 
-  const sheets = [];
+  // A sheet this run already sent (`known`, by fingerprint) is not sent
+  // again: carrying its rules to Node and storing them was most of a
+  // capture's CSS cost. The fingerprint is the sheet's address and a SHA-256
+  // of its rules as read now, so a sheet a story changed (through the CSSOM
+  // or its text) is sent again. `known` is null when the run keeps no cache.
+  const knownSheets = known ? new Set(known) : null;
+  const encoder = new TextEncoder();
+  // Every sheet's rules are read in the same task as the DOM clone below, so
+  // the two are one instant of the page; the digests are taken after.
+  const address = location.href;
+  const read = [];
   for (const sheet of document.styleSheets) {
     const owner = sheet.ownerNode;
     if (
@@ -569,23 +622,63 @@ async function extract() {
     ) {
       continue;
     }
-    let rules;
     try {
-      rules = [...sheet.cssRules].map((rule) => rule.cssText);
+      read.push({
+        href: sheet.href,
+        rules: [...sheet.cssRules].map((rule) => rule.cssText),
+      });
     } catch {
-      continue;
+      // A sheet the page may not read is left out.
     }
-    const base = sheet.href ?? location.href;
-    const absolute = rules.map((text) =>
-      text.replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/g, (whole, q, url) =>
-        url.startsWith("data:") ? whole : `url("${new URL(url, base).href}")`,
-      ),
-    );
-    const key = sheet.href
-      ? new URL(sheet.href).pathname
-      : `inline:${absolute.join("\n")}`;
-    sheets.push({ key, rules: absolute });
   }
+  const fingerprint = async ({ href, rules }) => {
+    if (!knownSheets) return null;
+    // A url() that resolves against the story's own address (`#id`, `?q`,
+    // empty) differs from story to story; any other relative one resolves
+    // against the document's path, which the fingerprint then carries.
+    if (
+      !href &&
+      rules.some((text) => /url\(\s*(["']?)\s*(?:[#?]|\1\s*\))/.test(text))
+    )
+      return null;
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      encoder.encode(rules.join("\u0000")),
+    );
+    const hex = [...new Uint8Array(digest)]
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+    const at = new URL(href ?? address);
+    return href
+      ? `href:${at.pathname}${at.search}|${hex}`
+      : `inline:${at.pathname}|${hex}`;
+  };
+  const sheetsOf = async () => {
+    const sheets = [];
+    for (const entry of read) {
+      let fp = null;
+      try {
+        fp = await fingerprint(entry);
+      } catch {
+        // No digest (no secure context): the sheet is sent.
+      }
+      if (fp && knownSheets.has(fp)) {
+        sheets.push({ ref: fp });
+        continue;
+      }
+      const base = entry.href ?? address;
+      const absolute = entry.rules.map((text) =>
+        text.replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/g, (whole, q, url) =>
+          url.startsWith("data:") ? whole : `url("${new URL(url, base).href}")`,
+        ),
+      );
+      const key = entry.href
+        ? new URL(entry.href).pathname
+        : `inline:${absolute.join("\n")}`;
+      sheets.push({ key, rules: absolute, ...(fp ? { fp } : {}) });
+    }
+    return sheets;
+  };
 
   // Storybook 7 and later render into #storybook-root, Storybook 6 into #root.
   const root =
@@ -594,6 +687,7 @@ async function extract() {
   const live = [...document.body.querySelectorAll("*")];
   const clone = document.body.cloneNode(true);
   const copies = [...clone.querySelectorAll("*")];
+  const sheets = await sheetsOf();
   const toData = async (url) => {
     try {
       const blob = await (await fetch(url)).blob();
@@ -687,6 +781,125 @@ async function extract() {
   };
 }
 
+/**
+ * In the page: what each story declares for its captures, read from the
+ * preview's store without rendering it. The same fields extract reads from
+ * the rendered story (its globals, the project's initial globals, the
+ * viewport parameter and `designKit.widths`), so the plan is what the
+ * story's own capture would tell. A story that cannot be loaded in `ms` is
+ * left out and is planned by its first capture, as before.
+ */
+async function readStoryPlans({ ids, ms }) {
+  const preview = window.__STORYBOOK_PREVIEW__;
+  // Storybook 8 throws on store reads until its index is ready.
+  await preview?.storeInitializationPromise?.catch?.(() => {});
+  let store;
+  let initialGlobals;
+  try {
+    store = preview?.storyStoreValue ?? preview?.storyStore;
+    initialGlobals =
+      store?.userGlobals?.initialGlobals ??
+      store?.globals?.initialGlobals ??
+      store?.projectAnnotations?.initialGlobals;
+  } catch {
+    return {};
+  }
+  if (!store?.loadStory) return {};
+  const out = {};
+  await Promise.all(
+    ids.map(async (id) => {
+      let timer;
+      try {
+        const story = await Promise.race([
+          store.loadStory({ storyId: id }),
+          new Promise((_, fail) => {
+            timer = setTimeout(() => fail(new Error("slow")), ms);
+          }),
+        ]);
+        const parameters = story?.parameters ?? {};
+        out[id] = JSON.parse(
+          JSON.stringify({
+            viewport: {
+              globals: [
+                story?.globals?.viewport,
+                story?.storyGlobals?.viewport,
+                initialGlobals?.viewport,
+              ],
+              parameter: parameters.viewport ?? null,
+            },
+            widths: parameters.designKit?.widths ?? null,
+          }),
+        );
+      } catch {
+        // Planned by its first capture.
+      } finally {
+        clearTimeout(timer);
+      }
+    }),
+  );
+  return out;
+}
+
+/** Stories per planning page, and per read in it. */
+const PLAN_PAGE_STORIES = 500;
+const PLAN_READ_STORIES = 50;
+
+/**
+ * Every target's plan (readStoryPlans), by story id, read in a few pages
+ * that load the preview once each and import the stories' files without
+ * rendering them. A page that stops answering leaves the rest of its share
+ * unplanned; those stories are planned by their first capture.
+ */
+export async function readPlans({ browser, origin, ids, lanes, timeout }) {
+  const plans = new Map();
+  const shares = [];
+  for (let i = 0; i < ids.length; i += PLAN_PAGE_STORIES)
+    shares.push(ids.slice(i, i + PLAN_PAGE_STORIES));
+  await pool(shares, lanes, async (share) => {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      page.on("pageerror", () => {});
+      // No such story: the preview starts its store and renders nothing.
+      await page.goto(
+        `${origin}/iframe.html?id=design-kit-plan--none&viewMode=story&globals=a11y.manual:!true`,
+        { waitUntil: "domcontentloaded", timeout },
+      );
+      await bounded(
+        page.waitForFunction(
+          () => {
+            // Storybook 8's `storyStore` throws until the index is ready.
+            try {
+              const preview = window.__STORYBOOK_PREVIEW__;
+              return Boolean(preview?.storyStoreValue ?? preview?.storyStore);
+            } catch {
+              return false;
+            }
+          },
+          null,
+          { timeout, polling: 50 },
+        ),
+        timeout + 1000,
+      );
+      for (let i = 0; i < share.length; i += PLAN_READ_STORIES) {
+        const read = await bounded(
+          page.evaluate(readStoryPlans, {
+            ids: share.slice(i, i + PLAN_READ_STORIES),
+            ms: timeout,
+          }),
+          timeout + 1000,
+        );
+        for (const [id, plan] of Object.entries(read)) plans.set(id, plan);
+      }
+    } catch {
+      // The rest of this share is planned by its first captures.
+    } finally {
+      await bounded(context.close(), timeout).catch(() => {});
+    }
+  });
+  return plans;
+}
+
 /** Capture phases, timed per capture for the run's breakdown. */
 export const PHASES = ["boot", "render", "settle", "serialize", "close"];
 
@@ -718,14 +931,7 @@ let parkLimit = 4;
 const parkedCount = () =>
   [...idlePages.values()].reduce((sum, list) => sum + list.length, 0);
 
-async function freshPage({
-  browser,
-  origin,
-  viewport,
-  css,
-  families,
-  fixedTime,
-}) {
+async function freshPage({ browser, viewport, css, families, fixedTime }) {
   const context = await browser.newContext({
     viewport: { width: viewport.width, height: viewport.height },
     deviceScaleFactor: 1,
@@ -734,12 +940,8 @@ async function freshPage({
     timezoneId: "UTC",
     locale: "en-US",
   });
-  await context.route("**/*", (route) =>
-    route.request().url().startsWith(origin) ||
-    route.request().url().startsWith("data:")
-      ? route.continue()
-      : route.abort(),
-  );
+  // No route: requests to anything but `origin` are refused by the browser's
+  // proxy (launchArgs), and a route would turn the browser cache off.
   const page = await context.newPage();
   page.on("pageerror", () => {});
   await page.clock.setFixedTime(new Date(fixedTime));
@@ -753,7 +955,17 @@ async function freshPage({
 }
 
 async function captureTimed(
-  { browser, origin, story, viewport, timeout, css, families, fixedTime },
+  {
+    browser,
+    origin,
+    story,
+    viewport,
+    timeout,
+    css,
+    families,
+    fixedTime,
+    sheetCache = null,
+  },
   step,
 ) {
   const key = `${viewport.width}x${viewport.height}`;
@@ -809,7 +1021,15 @@ async function captureTimed(
           timeout: Math.max(1000, deadline - Date.now()),
           polling: 50,
         })
-        .then(() => page.evaluate(() => ({ ...window.__kit }))),
+        .then(() =>
+          // Only these: the rest of __kit is functions and a counter a
+          // story may hold the page on.
+          page.evaluate(() => ({
+            outcome: window.__kit.outcome,
+            detail: window.__kit.detail,
+            widths: window.__kit.widths,
+          })),
+        ),
       Math.max(1000, deadline - Date.now()) + 1000,
     ).catch(() => notRendered);
     if (outcome.outcome !== "rendered") {
@@ -898,14 +1118,21 @@ async function captureTimed(
     }
     step("serialize");
     const result = await bounded(
-      page.evaluate(extract),
+      page.evaluate(extract, sheetCache ? [...sheetCache.keys()] : null),
       timeout,
       `page stopped answering while serializing (${timeout}ms)`,
     );
-    // An inline sheet is keyed by its text, which resolved its url()s against
-    // this run's server; the port must not reach the kit.
-    for (const sheet of result.sheets)
-      sheet.key = sheet.key.split(origin).join("");
+    result.sheets = result.sheets.map((sheet) => {
+      if (sheet.ref) return sheetCache.get(sheet.ref);
+      // An inline sheet is keyed by its text, which resolved its url()s
+      // against this run's server; the port must not reach the kit.
+      const entry = {
+        key: sheet.key.split(origin).join(""),
+        rules: sheet.rules,
+      };
+      if (sheet.fp && sheetCache) sheetCache.set(sheet.fp, entry);
+      return entry;
+    });
     if (result.empty) {
       return {
         failure: {
@@ -1063,6 +1290,7 @@ const viewportKey = (viewport) => `${viewport.width}x${viewport.height}`;
 export async function captureAll({
   targets,
   planning,
+  plans = null,
   concurrency,
   retryLanes,
   capture,
@@ -1126,9 +1354,46 @@ export async function captureAll({
       if (result.result) result.result = keep(result.result);
       return { result, record };
     };
-    const { result: first, record: firstAttempt } = reuse.first
+    // What the story declared, read before any capture (`plans`): its
+    // first capture is then at its first planned viewport rather than the
+    // default, so a story with a declared viewport or its own widths is
+    // not captured once only to learn them. Without a plan, the first
+    // capture is at the default viewport and tells them, as before.
+    const plan = plans?.get(story.id) ?? null;
+    const planned = plan
+      ? {
+          ...storyViewport(plan.viewport),
+          widths: ownWidths(plan.widths),
+        }
+      : { size: null, warning: null, widths: null };
+    const firstViewport = plan
+      ? plannedViewports(story.title, planned.size, planning, planned.widths)[0]
+      : planning.viewport;
+    const sameSize = (a, b) => a.width === b.width && a.height === b.height;
+    let firstAt = reuse.first
+      ? (reuse.firstAt ?? firstViewport)
+      : firstViewport;
+    let { result: first, record: firstAttempt } = reuse.first
       ? { result: reuse.first, record: {} }
-      : await fresh(planning.viewport);
+      : await fresh(firstAt);
+    // A planned first capture that failed tells nothing to plan by: it is
+    // discarded and the story starts again at the default viewport, as
+    // without a plan, so its rows and gaps are the unplanned run's.
+    if (
+      plan &&
+      !reuse.first &&
+      !first.result &&
+      !first.skipped &&
+      !sameSize(firstAt, planning.viewport)
+    ) {
+      firstAttempt.discarded = true;
+      firstAt = planning.viewport;
+      ({ result: first, record: firstAttempt } = await fresh(firstAt));
+    }
+    // The capture's own reading wins over the plan. A first capture that
+    // failed is read as without a plan (no declared viewport, the widths the
+    // failure read), so the story's rows and gaps are the unplanned run's:
+    // a planned first capture at another size is then only discarded.
     const { size: declared, warning } = first.result
       ? storyViewport(first.result.viewport)
       : { size: null, warning: null };
@@ -1138,18 +1403,15 @@ export async function captureAll({
       planning,
       first.widths,
     );
-    const tried = { first, firstIsRow: false, rows: new Map() };
+    const tried = { first, firstAt, firstIsRow: false, rows: new Map() };
     const results = new Map();
+    // The first capture is a row when its viewport is one the story plans;
+    // otherwise it only told the plan (a plan that turned out wrong).
     if (
       !first.skipped &&
-      !declared &&
-      viewports.some(
-        (viewport) =>
-          viewport.width === planning.viewport.width &&
-          viewport.height === planning.viewport.height,
-      )
+      viewports.some((viewport) => sameSize(viewport, firstAt))
     ) {
-      results.set(planning.viewport.width, first);
+      results.set(firstAt.width, first);
       tried.firstIsRow = true;
     } else if (!first.skipped) firstAttempt.discarded = true;
     const rows = [];
@@ -1253,6 +1515,7 @@ export async function captureAll({
             tried.firstIsRow && retryable(tried.first.failure)
               ? null
               : tried.first,
+          firstAt: tried.firstAt,
           rows: new Map(),
         };
         for (const [key, result] of tried.rows)
@@ -1543,6 +1806,7 @@ export async function captureStories(config, options = {}) {
     : stories_.storybookDir;
   let ownedBuild = null;
   let server = null;
+  let proxy = null;
   let browser = null;
   let buildSeconds = 0;
   try {
@@ -1590,13 +1854,39 @@ export async function captureStories(config, options = {}) {
     server = await serve(buildDir, fonts ? fonts.dir : null);
     const origin = `http://127.0.0.1:${server.address().port}`;
     const css = fontCss(`${origin}/__fonts/`, fonts, fontNames);
+    proxy = await refusingProxy();
     const playwright = loadPlaywright(config.configDir);
-    const launch = () => playwright.chromium.launch();
+    const launch = () =>
+      playwright.chromium.launch({
+        args: launchArgs(origin, proxy.address().port),
+      });
     browser = await launch();
+    // DESIGN_KIT_PLAN=0 plans every story by its first capture instead.
+    const planStarted = Date.now();
+    const plans =
+      process.env.DESIGN_KIT_PLAN === "0"
+        ? null
+        : await readPlans({
+            browser,
+            origin,
+            ids: targets.map((story) => story.id),
+            lanes: Math.min(concurrency, 4),
+            timeout,
+          });
+    const planMs = Date.now() - planStarted;
+    if (plans)
+      log(
+        `planned ${plans.size} of ${targets.length} stories before capturing (${(planMs / 1000).toFixed(1)}s)`,
+      );
     const keepSheetsOnce = sheetStore();
+    // Sheets read so far, by the fingerprint extract gives them, for every
+    // page of the run (DESIGN_KIT_SHEET_CACHE=0 sends every sheet each time).
+    const sheetCache =
+      process.env.DESIGN_KIT_SHEET_CACHE === "0" ? null : new Map();
     const { captures, failures, attempts, retry } = await captureAll({
       targets,
       planning,
+      plans,
       concurrency,
       retryLanes,
       retryTimeout: limits.timeout,
@@ -1612,6 +1902,7 @@ export async function captureStories(config, options = {}) {
           css,
           families,
           fixedTime,
+          sheetCache,
         }),
       // Nearly every story loads the same sheets, a few hundred KB of rules
       // each; kept results share one copy of each (see sheetStore).
@@ -1799,6 +2090,10 @@ export async function captureStories(config, options = {}) {
       ...timingBreakdown(attempts),
       discarded: attempts.filter((a) => a.discarded).length,
       skipped: attempts.filter((a) => a.skipped).length,
+      planned: plans?.size ?? 0,
+      plan_ms: planMs,
+      // Distinct sheets (address and rules) the run's cache holds.
+      sheet_cache: sheetCache?.size ?? 0,
       lanes: concurrency,
       retry,
       quiet_ms: quietMs,
@@ -1824,6 +2119,7 @@ export async function captureStories(config, options = {}) {
     // process must not pick one up.
     idlePages.clear();
     server?.close();
+    proxy?.close();
     if (ownedBuild) rmSync(ownedBuild, { recursive: true, force: true });
   }
 }
