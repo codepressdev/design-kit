@@ -14,6 +14,8 @@
  * and theme, the relative path of its one composed HTML document: every
  * state of it in one page, as the states of the `kitview` group
  * (`data-kit-state="kitview:<state>"`), so a canvas flips states in place.
+ * A native iOS screen (`design-kit capture ios`) also carries `ios`: its
+ * bundle id, device and deep links, for a canvas that opens it live.
  * Pure: reading the kit and composing are the caller's.
  */
 import { createHash } from "node:crypto";
@@ -21,6 +23,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { validate } from "../config.mjs";
+import { screenIosMeta } from "../ios.mjs";
 
 /** The `schema_version` this package writes and reads. */
 export const CANVAS_INDEX_VERSION = 1;
@@ -251,12 +254,14 @@ export function kitScreens(kit, { gaps = [], cssSize } = {}) {
             : {}),
           reason: String(gap.reason ?? ""),
         }));
+      const ios = screenIosMeta(own, page.rows);
       return {
         id: page.name,
         title: screenTitle(own),
         ...(typeof own.path === "string" ? { path: own.path } : {}),
         ...(group ? { group } : {}),
         ...(typeof own.source === "string" ? { source: own.source } : {}),
+        ...(ios ? { ios } : {}),
         widths: widths.widths,
         viewports: widths.viewports,
         states: widths.states,

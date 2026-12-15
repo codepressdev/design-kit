@@ -24,6 +24,31 @@ export interface PageConfig {
   shellReady?: string | false;
 }
 
+/** One `ios.devices` profile: one warm simulator captures every screen on it. */
+export interface IosDevice {
+  name: string;
+  udid: string | null;
+  /** Points; also the width in each row id. */
+  width: number;
+  height: number;
+  scale: number | null;
+}
+
+export interface IosScreenState {
+  title?: string;
+  url?: string;
+  launchArgs?: string[];
+  harnessRoute?: string;
+}
+
+export interface IosScreenConfig extends IosScreenState {
+  name: string;
+  group?: string;
+  states?: Record<string, IosScreenState>;
+  /** Only these of `ios.devices`, by name. */
+  devices?: string[];
+}
+
 /** A loaded, validated config with its paths resolved. */
 export interface DesignKitConfig {
   file: string;
@@ -47,6 +72,19 @@ export interface DesignKitConfig {
     themes: ("light" | "dark")[];
     pages: PageConfig[];
     [key: string]: unknown;
+  };
+  ios?: {
+    /** The page source the screens are captured as. Default "ios". */
+    source: string;
+    appPath?: string;
+    buildCommand?: string;
+    cwd: string;
+    bundleId: string;
+    devices: IosDevice[];
+    themes: ("light" | "dark")[];
+    harnessUrl: string | null;
+    settleMs: number;
+    screens: IosScreenConfig[];
   };
   components?: {
     enabled: boolean;
@@ -235,6 +273,98 @@ export function unifyComponents(options?: {
   storyRows?: Record<string, unknown>[];
 }): KitComponentEntry[];
 
+/** One accessibility element of a simulator screen, in points. */
+export interface SimulatorElement {
+  role: string;
+  label: string;
+  value: string;
+  identifier: string;
+  frame: { x: number; y: number; width: number; height: number };
+}
+
+/** How `captureIos` reaches a simulator; every method takes its udid first. */
+export interface IosDriver {
+  name?: string;
+  /** False stops the capture with exit 2 (the default driver off macOS). */
+  supported?(): boolean;
+  listDevices(): Promise<
+    { udid: string; name: string; state: string; runtime?: string }[]
+  >;
+  /** Rejects with `error.started = true` when it started the simulator and then failed. */
+  boot(udid: string): Promise<unknown>;
+  shutdown(udid: string): Promise<unknown>;
+  installApp(udid: string, appPath: string): Promise<unknown>;
+  launchApp(udid: string, bundleId: string, args: string[]): Promise<unknown>;
+  terminateApp(udid: string, bundleId: string): Promise<unknown>;
+  openUrl(udid: string, url: string): Promise<unknown>;
+  setAppearance(udid: string, appearance: "light" | "dark"): Promise<unknown>;
+  getAppearance?(udid: string): Promise<"light" | "dark" | null>;
+  /** PNG, JPEG or WebP bytes. */
+  screenshot(udid: string): Promise<Uint8Array>;
+  /** The accessibility elements (idb's or `SimulatorElement`s); null when it cannot. */
+  describeUi?(udid: string): Promise<unknown[] | null>;
+  harnessNavigate?(harnessUrl: string, route: string): Promise<unknown>;
+}
+
+/** The default driver: `xcrun simctl`, and `idb` when it is installed. */
+export function simctlDriver(options?: {
+  platform?: string;
+  /** Runs one command; default `execFile`. Resolves with its stdout. */
+  exec?: (
+    file: string,
+    args: string[],
+    options?: { binary?: boolean; timeoutMs?: number },
+  ) => Promise<unknown>;
+}): IosDriver;
+
+/**
+ * Captures the configured iOS screens into the kit, from one warm, headless
+ * simulator per device profile. Throws a ConfigError (exitCode 2) for an
+ * unusable config, or on a host the default driver does not support.
+ */
+export function captureIos(
+  config: DesignKitConfig,
+  options?: {
+    out?: string;
+    only?: string[];
+    /** One `ios.devices` name. */
+    device?: string;
+    /** False captures light only. */
+    dark?: boolean;
+    driver?: IosDriver;
+    platform?: string;
+    log?: (message: string) => void;
+    delay?: (ms: number) => Promise<void>;
+    now?: () => Date;
+    sha?: string;
+    /** Set `interrupted` to stop between captures; nothing is written then. */
+    session?: { interrupted: boolean };
+  },
+): Promise<{
+  out: string;
+  captured: number;
+  failed: number;
+  booted: string[];
+  shutdown: string[];
+  interrupted: boolean;
+}>;
+
+/** idb's `ui describe-all` output (or `SimulatorElement`s) cleaned up. */
+export function normalizeElements(raw: unknown): SimulatorElement[];
+
+/**
+ * A captured iOS screen as a `route:` snippet: the screenshot in a
+ * `data-kit-slot="main"` box of the viewport's size, with a positioned
+ * `data-cp-ios-node` per accessibility element. Pure.
+ */
+export function renderIosScreenHtml(options: {
+  imageDataUri: string;
+  width: number;
+  height: number;
+  elements?: unknown[];
+  theme?: "light" | "dark";
+}): string;
+
 /**
  * Throws a ConfigError (exitCode 2) when a page the config declares is already
  * in the kit at `out` from another page source. `capturePages` calls it before
@@ -295,6 +425,14 @@ export interface CanvasIndexScreen extends CanvasIndexItem {
   path?: string;
   group?: string;
   source?: string;
+  /** A native iOS screen (`design-kit capture ios`): how to open it live. */
+  ios?: {
+    bundle_id: string;
+    device?: string;
+    url?: string;
+    /** State → its deep link. */
+    states_urls?: Record<string, string>;
+  };
   gaps: { id: string; state: string; width?: number; reason: string }[];
 }
 export interface CanvasIndexComponent extends CanvasIndexItem {

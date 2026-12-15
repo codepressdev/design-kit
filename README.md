@@ -542,6 +542,68 @@ proposes:
   component by component instead: see
   [React Native without a web build](#react-native-without-a-web-build).
 
+### `ios`
+
+`design-kit capture ios` captures the screens of a native iOS app (SwiftUI,
+UIKit, Objective-C, React Native, Flutter: anything that builds an iOS
+Simulator `.app`) as `route:` frames. It needs macOS with Xcode; it is not
+available on Linux or Windows, where it exits 2 before doing anything.
+
+```json
+"ios": {
+  "appPath": "build/Build/Products/Debug-iphonesimulator/Wallet.app",
+  "buildCommand": "xcodebuild -scheme Wallet -sdk iphonesimulator -derivedDataPath build",
+  "bundleId": "com.example.wallet",
+  "devices": [{ "name": "iPhone 16 Pro", "width": 393, "height": 852 }],
+  "screens": [
+    { "name": "home", "group": "Core Flows", "url": "wallet://home",
+      "states": { "empty": { "url": "wallet://home?state=empty" } } },
+    { "name": "onboarding", "launchArgs": ["-onboarding", "YES"] }
+  ]
+}
+```
+
+- **One warm simulator per device.** Each entry in `devices` uses one
+  simulator (its `udid`, else one of that name that is already booted, else
+  the first available). It is booted headless (no Simulator.app window) only
+  when it is not already running, the app is installed once (`appPath`, after
+  `buildCommand` when one is set; without `appPath` the app must already be
+  installed) and launched once. A simulator the capture booted is shut down
+  at the end, also after Ctrl-C (exit 130, nothing written); one that was
+  already running is left running. Either way it gets its appearance back.
+- **Screens switch in place.** For each screen and state the capture sends
+  `{"route": harnessRoute}` to the app's preview harness (`harnessUrl`, an
+  http(s) POST or a WebSocket message) when both are set, else opens its deep
+  link (`url`, with `xcrun simctl openurl`), else relaunches the app with its
+  `launchArgs`. It waits `settleMs` (default 350) before each screenshot.
+- **Light and dark, live.** `themes` (default `["light", "dark"]`) are
+  switched with `xcrun simctl ui appearance` on the running app, and each is
+  a capture of its own, so `kit compose --theme dark` and the kit canvas's
+  dark documents use the dark screenshot.
+- **Static Twins.** Each frame is the Retina screenshot in a
+  `data-kit-slot="main"` box of the device's size in points, with a
+  transparent, positioned element per accessibility element
+  (`data-cp-ios-node`, `data-cp-ios-role`, `data-cp-ios-id`,
+  `data-cp-ios-label`, `aria-label`, and the label as text), so `kit find`
+  and the canvas reach a native screen's words. The accessibility elements
+  come from [`idb`](https://fbidb.io) (`brew install idb-companion`,
+  `pip install fb-idb`); without it the screenshots are captured alone, with
+  a warning.
+- **Beside your web pages.** The screens are the page source `source`
+  (default `"ios"`): a capture rewrites only its own rows, stylesheet
+  (`css/routes--ios.css`) and gap rows, so they sit beside a `pages` source
+  such as `web` in one kit. Screen names are unique across sources. Run
+  captures into one kit folder one after another, as for `capture pages`:
+  two writing at once can drop each other's rows. On the
+  kit canvas, each iOS screen carries `ios` in `canvas-index.json`
+  (`bundle_id`, `device`, `url`, `states_urls`).
+- **Narrower runs.** `--only home,cards` recaptures those screens and keeps
+  the rest, `--device "iPad Pro"` one device profile, and `--no-dark` light
+  only. A screen whose deep link or screenshot fails is a `gaps.json` row,
+  and the rest are still captured.
+- **Your own simulator host.** `captureIos(config, { driver })` takes any
+  object with the simulator calls `simctlDriver()` makes (see `index.d.ts`).
+
 ### `components`
 
 `design-kit capture components [--interactive]` finds the React components
@@ -669,6 +731,8 @@ design-kit capture stories [--config f] [--out dir] [--storybook-dir dir]
                            [--only id,... | --only-file f] [--base previous-kit]
 design-kit capture pages   [--config f] [--out dir] [--base-url url] [--only name,...]
                            [--ready name=selector] [--screenshots dir] [--timeout ms]
+design-kit capture ios     [--config f] [--out dir] [--only name,...] [--device name]
+                           [--no-dark]
 design-kit serve           dir [--port n] [--host h]
 design-kit annotate [url]  [--agent claude|codex|agy|<cmd>] [--agent-arg arg]
                            [--port n] [--root dir] [--endpoint url] [--no-open]

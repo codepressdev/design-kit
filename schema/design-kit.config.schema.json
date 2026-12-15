@@ -35,7 +35,8 @@
     "theme": { "$ref": "#/$defs/theme" },
     "stories": { "$ref": "#/$defs/stories" },
     "pages": { "$ref": "#/$defs/pages" },
-    "components": { "$ref": "#/$defs/components" }
+    "components": { "$ref": "#/$defs/components" },
+    "ios": { "$ref": "#/$defs/ios" }
   },
   "$defs": {
     "storage": {
@@ -535,6 +536,176 @@
           "type": "integer",
           "minimum": 1,
           "description": "Maximum object/array nesting depth for extracted runtime props. Default 6."
+        }
+      }
+    },
+    "ios": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bundleId", "devices", "screens"],
+      "description": "`design-kit capture ios`: screens of a native iOS app (SwiftUI, UIKit, Objective-C, React Native, Flutter: any iOS Simulator .app) captured from one warm, headless iOS Simulator per device profile, each as a screenshot with its accessibility elements laid over it. Needs macOS with Xcode; not available on Linux or Windows. `idb` (optional) adds the accessibility elements.",
+      "properties": {
+        "source": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$",
+          "description": "The page source these screens are captured as (default \"ios\"): a capture rewrites only its own rows, stylesheet (css/routes--<source>.css) and gap rows, so native screens sit beside \"web\" or \"mobile\" pages in one kit."
+        },
+        "appPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The simulator build of the app (a .app folder), installed once on each simulator. Without it, the app must already be installed."
+        },
+        "buildCommand": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Builds the app before the capture (run in this file's folder), such as an `xcodebuild … -sdk iphonesimulator` command. It must write `appPath`."
+        },
+        "bundleId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*$",
+          "description": "The app's bundle identifier, such as \"com.example.myapp\"."
+        },
+        "devices": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/iosDevice" }
+        },
+        "themes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "enum": ["light", "dark"] },
+          "description": "The appearances each screen is captured in, switched live on the running app. Default [\"light\", \"dark\"]."
+        },
+        "harnessUrl": {
+          "type": "string",
+          "pattern": "^(?:https?|wss?)://\\S+$",
+          "description": "The app's optional debug preview harness: the capture sends {\"route\": <harnessRoute>} to it (an HTTP POST, or a WebSocket message) to switch screens in place."
+        },
+        "settleMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How long to wait after switching screen or appearance before the screenshot. Default 350."
+        },
+        "screens": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/iosScreen" }
+        },
+        "$comment": {
+          "type": "string",
+          "description": "A note for people editing the config; ignored."
+        }
+      }
+    },
+    "iosDevice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "width", "height"],
+      "description": "One device profile: one warm simulator captures every screen on it.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The simulator's device name, such as \"iPhone 16 Pro\" or \"iPad Pro 11-inch (M4)\". Without `udid`, the capture uses a simulator of this name that is already booted, else the first available one."
+        },
+        "udid": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A specific simulator (from `xcrun simctl list devices`) instead of the first one named `name`."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The device's width in points (393 for an iPhone 16 Pro). Also the width in each row's id, route:<name>@<width>, so two devices need two widths."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The device's height in points (852 for an iPhone 16 Pro)."
+        },
+        "scale": {
+          "type": "number",
+          "minimum": 1,
+          "description": "Pixels per point of its screenshots (3 for most iPhones, 2 for iPads). Default: read from the screenshot."
+        },
+        "$comment": {
+          "type": "string",
+          "description": "A note for people editing the config; ignored."
+        }
+      }
+    },
+    "iosScreen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$",
+          "description": "The screen's id in the kit: route:<name>@<width>."
+        },
+        "title": { "type": "string", "minLength": 1 },
+        "group": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Where this screen sits on the kit canvas, such as \"Onboarding\" or \"Settings\". Default: no group."
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:",
+          "description": "A deep link that opens the screen in the running app (`xcrun simctl openurl`), such as \"myapp://home\"."
+        },
+        "launchArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Launch arguments for a screen with no `url` or `harnessRoute`: the app is relaunched with them to reach it."
+        },
+        "harnessRoute": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The route the app's preview harness (`ios.harnessUrl`) switches to for this screen."
+        },
+        "states": {
+          "type": "object",
+          "description": "More captures of this screen in named states. A state name is lower case letters, digits and dashes, and not \"default\".",
+          "additionalProperties": { "$ref": "#/$defs/iosScreenState" }
+        },
+        "devices": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Only these of `ios.devices` (by name), for a screen some devices do not have. Default: every device."
+        },
+        "$comment": {
+          "type": "string",
+          "description": "A note for people editing the config; ignored."
+        }
+      }
+    },
+    "iosScreenState": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Another capture of the screen, such as loading, empty or error: route:<name>:<state>@<width>.",
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "url": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:",
+          "description": "A deep link that opens this state in the running app (`xcrun simctl openurl`), such as \"myapp://home?state=empty\"."
+        },
+        "launchArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Launch arguments for a state with no `url` or `harnessRoute`: the app is relaunched with them."
+        },
+        "harnessRoute": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The route the app's preview harness (`ios.harnessUrl`) switches to for this state."
+        },
+        "$comment": {
+          "type": "string",
+          "description": "A note for people editing the config; ignored."
         }
       }
     }

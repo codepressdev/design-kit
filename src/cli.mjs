@@ -56,6 +56,11 @@ const USAGE = `usage: design-kit <command> [options]
       [--config <file>] [--out <dir>] [--base-url <url>] [--only <name,...>]
       [--ready <name>=<selector>] [--screenshots <dir>] [--timeout <ms>]
       [--extract-components | --no-extract-components]
+  capture ios       capture the configured screens of a native iOS app from
+                    one warm, headless iOS Simulator per device (macOS with
+                    Xcode; not available on Linux or Windows)
+      [--config <file>] [--out <dir>] [--only <name,...>] [--device <name>]
+      [--no-dark]
   capture components
                     discover React components and CSF 3 stories with zero
                     Storybook installed, emit components.json, and optionally
@@ -215,6 +220,34 @@ async function capturePagesCommand(argv) {
     extractComponents,
     session,
   });
+}
+
+async function captureIosCommand(argv) {
+  const options = parse(argv, {
+    config: "value",
+    out: "value",
+    only: "value",
+    device: "value",
+    "no-dark": "flag",
+  });
+  const config = loadConfig(options.config);
+  const { captureIos, watchSignals } = await import("./capture-ios.mjs");
+  // Ctrl-C stops between captures; the simulators this run booted are
+  // still shut down and every one gets its appearance back.
+  const session = { interrupted: false };
+  const unwatch = watchSignals(session);
+  try {
+    const result = await captureIos(config, {
+      out: options.out,
+      only: options.only?.split(",").filter(Boolean),
+      device: options.device,
+      dark: options["no-dark"] ? false : undefined,
+      session,
+    });
+    return result.interrupted ? 130 : 0;
+  } finally {
+    unwatch();
+  }
 }
 
 async function captureComponentsCommand(argv) {
@@ -555,6 +588,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return await captureStories(rest);
     if (command === "capture" && sub === "pages")
       return await capturePagesCommand(rest);
+    if (command === "capture" && sub === "ios")
+      return await captureIosCommand(rest);
     if (command === "capture" && sub === "components")
       return await captureComponentsCommand(rest);
     if (command === "annotate") {

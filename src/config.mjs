@@ -13,6 +13,10 @@ export const SCHEMA_PATH = fileURLToPath(
   new URL("../schema/design-kit.config.schema.json", import.meta.url),
 );
 export const DEFAULT_FIXED_TIME = "2026-01-01T12:00:00.000Z";
+/** The appearances `ios` screens are captured in by default. */
+export const DEFAULT_IOS_THEMES = ["light", "dark"];
+/** How long `capture ios` waits after a screen or appearance switch. */
+export const DEFAULT_IOS_SETTLE_MS = 350;
 export const DEFAULT_PAGE_WIDTHS = [
   { width: 1280, height: 800 },
   { width: 390, height: 844 },
@@ -167,8 +171,16 @@ export function loadConfig(file) {
 /** Validates a parsed config and resolves its paths against `path`'s folder. */
 export function resolveConfig(raw, path) {
   const errors = validate(raw);
-  if (!errors.length && !raw.stories && !raw.pages && !raw.components) {
-    errors.push("(the config): needs a stories, pages, or components section");
+  if (
+    !errors.length &&
+    !raw.stories &&
+    !raw.pages &&
+    !raw.components &&
+    !raw.ios
+  ) {
+    errors.push(
+      "(the config): needs a stories, pages, components, or ios section",
+    );
   }
   raw.stories?.widths?.forEach((width, index) => {
     try {
@@ -213,6 +225,7 @@ export function resolveConfig(raw, path) {
           );
       }
   });
+  if (!errors.length && raw.ios) errors.push(...iosErrors(raw.ios, raw.pages));
   if (!errors.length && raw.storage) errors.push(...storageErrors(raw.storage));
   if (errors.length) {
     throw new ConfigError(
@@ -303,7 +316,87 @@ export function resolveConfig(raw, path) {
       propsMaxDepth: c.propsMaxDepth ?? 6,
     };
   }
+  if (raw.ios) {
+    const i = raw.ios;
+    config.ios = {
+      source: i.source ?? "ios",
+      appPath: at(i.appPath),
+      buildCommand: i.buildCommand,
+      cwd: configDir,
+      bundleId: i.bundleId,
+      devices: i.devices.map((device) => ({
+        name: device.name,
+        udid: device.udid ?? null,
+        width: device.width,
+        height: device.height,
+        scale: device.scale ?? null,
+      })),
+      themes: i.themes ?? DEFAULT_IOS_THEMES,
+      harnessUrl: i.harnessUrl ?? null,
+      settleMs: i.settleMs ?? DEFAULT_IOS_SETTLE_MS,
+      screens: i.screens,
+    };
+  }
   return config;
+}
+
+/**
+ * What the schema cannot say about `ios`: unique screen, device and width
+ * names, state names, the devices a screen names, and page names it shares
+ * with `pages` (one kit holds both, and a row id has no source in it).
+ */
+function iosErrors(ios, pages) {
+  const errors = [];
+  const deviceNames = new Set();
+  const widths = new Set();
+  ios.devices.forEach((device, index) => {
+    if (deviceNames.has(device.name))
+      errors.push(`ios.devices[${index}].name: "${device.name}" is used twice`);
+    deviceNames.add(device.name);
+    if (widths.has(device.width))
+      errors.push(
+        `ios.devices[${index}].width: another device is ${device.width} wide too; each device needs its own width, which is part of every row id (route:<name>@<width>)`,
+      );
+    widths.add(device.width);
+  });
+  if (new Set(ios.themes ?? []).size !== (ios.themes ?? []).length)
+    errors.push("ios.themes: names a theme twice");
+  if (ios.buildCommand && !ios.appPath)
+    errors.push("ios.appPath: is required with ios.buildCommand");
+  const source = ios.source ?? "ios";
+  if (pages?.source === source)
+    errors.push(
+      `ios.source: "${source}" is pages.source too; give each its own source`,
+    );
+  const pageNames = new Set((pages?.pages ?? []).map((page) => page?.name));
+  const names = new Set();
+  ios.screens.forEach((screen, index) => {
+    const at = `ios.screens[${index}]`;
+    if (names.has(screen.name))
+      errors.push(`${at}.name: "${screen.name}" is used twice`);
+    else if (pageNames.has(screen.name))
+      errors.push(
+        `${at}.name: "${screen.name}" is a pages.pages name too; page names are unique across sources`,
+      );
+    names.add(screen.name);
+    for (const state of Object.keys(screen.states ?? {})) {
+      if (!STATE_NAME.test(state))
+        errors.push(
+          `${at}.states.${state}: a state name is lower case letters, digits and dashes`,
+        );
+      else if (state === "default")
+        errors.push(
+          `${at}.states.default: "default" is the screen itself; name the state something else`,
+        );
+    }
+    screen.devices?.forEach((name, deviceIndex) => {
+      if (!deviceNames.has(name))
+        errors.push(
+          `${at}.devices[${deviceIndex}]: no device in ios.devices is named "${name}"`,
+        );
+    });
+  });
+  return errors;
 }
 
 /** The keys each storage type takes, and which of them it needs. */

@@ -13,6 +13,8 @@ export {
 } from "./config.mjs";
 export { captureStories, playwrightVersion } from "./capture-stories.mjs";
 export { assertPageSources, capturePages } from "./capture-pages.mjs";
+export { captureIos, simctlDriver } from "./capture-ios.mjs";
+export { normalizeElements, renderIosScreenHtml } from "./ios.mjs";
 export {
   COMPONENTS_SCHEMA_VERSION,
   captureComponents,

@@ -188,6 +188,7 @@
           "type": "string",
           "description": "The page source that captured it (pages.source)."
         },
+        "ios": { "$ref": "#/$defs/iosScreen" },
         "widths": { "$ref": "#/$defs/widths" },
         "viewports": {
           "type": "object",
@@ -272,6 +273,34 @@
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "reason": { "type": "string" }
+      }
+    },
+    "iosScreen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bundle_id"],
+      "description": "A native iOS screen (`design-kit capture ios`): what a canvas needs to open it live in a simulator. Present only on screens whose rows carry iOS metadata.",
+      "properties": {
+        "bundle_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The app's bundle identifier."
+        },
+        "device": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The simulator device the screen's own capture was taken on, such as \"iPhone 16 Pro\"."
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The deep link that opens the screen."
+        },
+        "states_urls": {
+          "type": "object",
+          "description": "State → the deep link that opens the screen in that state.",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        }
       }
     }
   }
