@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.33.0
+
+### Minor Changes
+
+- 47092aa: `design-kit canvas --kit` can turn an iOS screen's card into a live simulator: **▶ Live** (or a double-click) borrows a warm simulator from the CodePress Terminal on this machine, streams it into the card and passes taps, swipes, scrolling, typing and Home to it, following Light/Dark and the Global State. The bar's `Simulators: N/M` pill shows the pool and lists its leases; a simulator an agent holds is never taken, and the card says which tab has it. Stop turns the card back into a Static Twin from the simulator's last picture. `--live-tiles <n>` sets how many cards may be live at once (default 1) and `--no-simulators` turns live tiles off; static exports and shares stay Static Twins.
+
 ## 0.32.1
 
 ### Patch Changes
