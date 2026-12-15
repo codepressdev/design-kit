@@ -898,6 +898,7 @@ export function PlanCanvas({
   wheelLatchMs = PLAN_WHEEL_LATCH_MS,
   coarsePointer,
   onPageInView,
+  onPagesInView,
   onMovePage,
   linkedPageId,
   onPressPage,
@@ -934,6 +935,10 @@ export function PlanCanvas({
   /** The page with the most of it in view (its `id`, else its key), or null
    *  when none is, whenever that changes once the canvas is laid out. */
   onPageInView?: (id: string | null) => void;
+  /** #31248: every page any of whose box is in view (their `id`, else their
+   *  key), in page order, whenever that set changes once the canvas is laid
+   *  out. A host that lets page HTML go keeps these. */
+  onPagesInView?: (ids: string[]) => void;
   /** #22281: records a page's move (its `id`, else its key); resolves true
    *  once recorded, false to put it back. Absent, no page is dragged. */
   onMovePage?: (id: string, move: PlanCanvasMove) => Promise<boolean>;
@@ -2293,6 +2298,30 @@ export function PlanCanvas({
   useEffect(() => {
     if (laidOut) onPageInViewRef.current?.(inView);
   }, [laidOut, inView]);
+  // #31248: every page with any of its box in view, as one key so the
+  // report goes out only when the set changes.
+  const pagesInViewKey = laidOut
+    ? pages
+        .flatMap((page, index) => {
+          const box = boxes[index];
+          return box &&
+            box.x < visible.x + visible.width &&
+            visible.x < box.x + box.width &&
+            box.y < visible.y + visible.height &&
+            visible.y < box.y + box.height
+            ? [page.id ?? page.key]
+            : [];
+        })
+        .join("\n")
+    : null;
+  const onPagesInViewRef = useRef(onPagesInView);
+  onPagesInViewRef.current = onPagesInView;
+  useEffect(() => {
+    if (pagesInViewKey !== null)
+      onPagesInViewRef.current?.(
+        pagesInViewKey ? pagesInViewKey.split("\n") : [],
+      );
+  }, [pagesInViewKey]);
 
   // #11401: the view that shows a page, as the canvas is laid out now. A
   // held controller asks for it; one made by hand is focused here.
