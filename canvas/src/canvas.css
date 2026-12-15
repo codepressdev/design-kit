@@ -121,6 +121,13 @@
   pointer-events: none;
 }
 
+/* #31247: over the frames' layer (after it), the toolbars of the pages whose
+   frames are there; it holds no frame, so the frames' layer paints nothing
+   of its own. */
+.cpc-toolbars {
+  pointer-events: none;
+}
+
 /* Over the whole canvas while it is dragged or a page is carried. */
 .cpc-sheet {
   position: absolute;
@@ -497,6 +504,14 @@ button.cpc-label-title:focus-visible {
   );
 }
 
+/* #31247: on a touch screen a cut edge has no fade: a mask in the scaled
+   content is composited, as an animation is (the pills still scroll). */
+.cpc-canvas--touch .cpc-states-scroll[data-cut-start],
+.cpc-canvas--touch .cpc-states-scroll[data-cut-end] {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
 /* On a touch screen, where the label has its full room (which holds a
    host's 32 px touch-sized actions), pills are touch-sized too, with wider
    gaps. A compact label holds them to its line. */
@@ -669,6 +684,11 @@ button.cpc-label-title:focus-visible {
   .cpc-toolbar--hover {
     transition: none;
   }
+}
+
+/* #31247: no hover there, and no opacity transition in the scaled content. */
+.cpc-canvas--touch .cpc-toolbar--hover {
+  transition: none;
 }
 
 .cpc-toolbar-box {
@@ -862,6 +882,14 @@ button.cpc-label-title:focus-visible {
   }
 }
 
+/* #31247: on a touch screen, nothing in the scaled content animates: an
+   opacity animation there makes iOS WebKit back the whole content layer at
+   full device resolution (1/zoom² the pixels at 25%). Skeleton bars are
+   drawn still. */
+.cpc-canvas--touch .cpc-skeleton-row {
+  animation: none;
+}
+
 @keyframes cpc-pulse {
   50% {
     opacity: 0.5;
@@ -1009,7 +1037,12 @@ button.cpc-label-title:focus-visible {
 }
 
 /* #30586: a twin mounted where its placeholder was fades in over it (set
-   inline, and not at all under reduced motion). */
+   inline, and not at all under reduced motion, nor on a touch screen:
+   #31247). */
+.cpc-canvas--touch [data-fade-in] {
+  animation: none !important;
+}
+
 @keyframes cpc-fade-in {
   from {
     opacity: 0;

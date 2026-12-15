@@ -134,7 +134,7 @@ import {
   twinElementAt,
   type PlanPagePaper,
 } from "./shadowTwin.ts";
-import { ShadowTwin } from "./ShadowTwinView.tsx";
+import { ShadowTwin, retainTwinCaches } from "./ShadowTwinView.tsx";
 import {
   planTextProxyWanted,
   twinTextControl,
@@ -970,6 +970,8 @@ export function PlanCanvas({
   const controller = heldView ?? ownView;
   // #30849: hidden by its host, the canvas mounts no live frame.
   const active = useContext(PlanCanvasActiveContext);
+  // #31247: the twins' caches are let go when the last canvas unmounts.
+  useEffect(() => retainTwinCaches(), []);
   const reportHeld = useContext(PlanCanvasHoldContext);
   const holdToken = useRef({}).current;
   const holdsEdit = pages.some((page) => page.pinnedLive === true);
@@ -1147,6 +1149,17 @@ export function PlanCanvas({
   const frameLayerCallback = useCallback((layer: HTMLDivElement | null) => {
     frameLayerRef.current = layer;
     setFrameLayer(layer);
+  }, []);
+  // #31247: and over it, frame-free, the toolbars of the pages whose frames
+  // are in that layer (and a toolbar whose menu is open), so the frames'
+  // layer itself paints nothing.
+  const toolbarsLayerRef = useRef<HTMLDivElement | null>(null);
+  const [toolbarsLayer, setToolbarsLayer] = useState<HTMLDivElement | null>(
+    null,
+  );
+  const toolbarsLayerCallback = useCallback((layer: HTMLDivElement | null) => {
+    toolbarsLayerRef.current = layer;
+    setToolbarsLayer(layer);
   }, []);
 
   // Measured before paint, so the first frame is drawn at the right width.
@@ -1338,9 +1351,11 @@ export function PlanCanvas({
     // The frames' layer and the dotted ground follow the pages through a
     // pinch.
     onPinchDraw: (view, scroll) => {
-      const layer = frameLayerRef.current;
-      if (layer && view)
-        layer.style.transform = contentRef.current?.style.transform ?? "";
+      if (view) {
+        const transform = contentRef.current?.style.transform ?? "";
+        for (const layer of [frameLayerRef.current, toolbarsLayerRef.current])
+          if (layer) layer.style.transform = transform;
+      }
       const sizer = sizerRef.current;
       if (!sizer) return;
       const size = view ? Math.max(8, 16 * view.scale) : 0;
@@ -1694,18 +1709,34 @@ export function PlanCanvas({
     const snapshot = snapshots[page.key];
     return snapshot && snapshot.source === page.html ? snapshot : null;
   };
-  // A page gone from the plan takes its snapshot with it.
-  const liveKeys = pages.map((page) => page.key).join("\n");
+  // A page gone from the plan takes its snapshot with it, and so does a page
+  // whose HTML went (#31247: a host that lets a far page's HTML go, its key
+  // kept) or changed: that snapshot is never drawn again, and it holds the
+  // page's DOM and the HTML it was taken of. A page given null keeps the
+  // snapshot its frame said (null for null), as before.
+  // Read when the host gives new pages (or the Scratchpad folds), not on
+  // every render.
+  const prunePagesRef = useRef(pages);
+  prunePagesRef.current = pages;
   useEffect(() => {
-    const keep = new Set(liveKeys.split("\n"));
-    setSnapshots((current) =>
-      Object.keys(current).every((key) => keep.has(key))
-        ? current
-        : Object.fromEntries(
-            Object.entries(current).filter(([key]) => keep.has(key)),
-          ),
+    const byKey = new Map(
+      prunePagesRef.current.map((page) => [page.key, page]),
     );
-  }, [liveKeys]);
+    setSnapshots((current) => {
+      const stale = Object.entries(current).filter(([key, snapshot]) => {
+        const page = byKey.get(key);
+        return (
+          page === undefined ||
+          page.html === undefined ||
+          snapshot.source !== page.html
+        );
+      });
+      if (stale.length === 0) return current;
+      const next = { ...current };
+      for (const [key] of stale) delete next[key];
+      return next;
+    });
+  }, [finalPages, scratchpadPages, scratchpadOpen]);
   // #30658: a state chosen in a page's strip is drawn on its twin at once
   // (its frame, when it has one, is switched as well, and says its DOM
   // again); a new frame of the page is given it back.
@@ -2862,6 +2893,20 @@ export function PlanCanvas({
             }
             layered={touch}
             frameLayer={frameLayer}
+            toolbarsLayer={toolbarsLayer}
+            // #31247: on a touch screen, a page far from the view (past the
+            // keep window) mounts no toolbar, and so no observer, unless it
+            // is the one in use (edited, carried, pressed, focused, linked).
+            toolbarKept={
+              !touch ||
+              !laidOut ||
+              (kept[index] ?? true) ||
+              page.pinnedLive === true ||
+              pageDrag?.index === index ||
+              activePageId === (page.id ?? page.key) ||
+              controller.focused === (page.id ?? page.key) ||
+              (linked !== null && linked === (page.id ?? page.key))
+            }
             onTapToLoad={loadPage}
             onFrameDone={onFrameDone}
             known={
@@ -2878,7 +2923,10 @@ export function PlanCanvas({
                 : undefined
             }
             engine={page.html !== undefined || page.loading === true}
-            fadeTwin={!reducedMotion}
+            // #31247: on a touch screen a twin never fades in: an opacity
+            // animation in the scaled content makes WebKit draw all of it
+            // at full device resolution.
+            fadeTwin={!reducedMotion && !touch}
             twin={
               twinBacked[index] &&
               (twinSlice[index] || livePool[index] || bakingIndex === index)
@@ -2990,6 +3038,19 @@ export function PlanCanvas({
           data-testid="plan-canvas-frames"
           className="cpc-layer cpc-frames"
           style={touchContentStyle}
+        />
+      ) : null}
+      {touch ? (
+        // #31247: the toolbars of the pages whose frames are in the frames'
+        // layer, over it, at the same place and scale. The frames' layer
+        // stays empty of anything that paints (a toolbar in it made WebKit
+        // back the whole layer at full device resolution); this one holds
+        // no frame, and no size of its own, so only its toolbars are drawn.
+        <div
+          ref={toolbarsLayerCallback}
+          data-testid="plan-canvas-toolbars"
+          className="cpc-layer cpc-toolbars"
+          style={{ ...touchContentStyle, width: 0, height: 0 }}
         />
       ) : null}
       {!touch && (spaceHeld || dragging) ? (
@@ -3236,6 +3297,8 @@ function CanvasPage({
   onFrameDone,
   layered = false,
   frameLayer = null,
+  toolbarsLayer = null,
+  toolbarKept = true,
   engine = false,
   fadeTwin = true,
   twin = null,
@@ -3318,6 +3381,14 @@ function CanvasPage({
    *  there, it draws none. */
   layered?: boolean;
   frameLayer?: HTMLElement | null;
+  /** #31247: on a touch screen, the frame-free layer over the frames' layer
+   *  where its toolbar is drawn while its frame is in that layer (or its
+   *  menu is open); null, its toolbar is always in its box. */
+  toolbarsLayer?: HTMLElement | null;
+  /** #31247: whether its toolbar is mounted: false for a page far from the
+   *  view on a touch screen, unless its toolbar is in use (menu open, or
+   *  the focus in it). */
+  toolbarKept?: boolean;
   /** #23116: wanted live, waiting its turn to start: its placeholder says
    *  "Loading…" in place of "Tap to load". */
   waiting?: boolean;
@@ -4356,8 +4427,14 @@ function CanvasPage({
     wantTwinCovered &&
     (typeof requestAnimationFrame !== "function" || twinCoveredReady);
 
+  // #31247: its box, where a layered toolbar is put while it is not raised;
+  // and whether its toolbar is in use (its menu open, or the focus in it),
+  // which keeps it mounted however far the page is from the view.
+  const [pageBox, setPageBox] = useState<HTMLDivElement | null>(null);
+  const [toolbarHeld, setToolbarHeld] = useState(false);
   return (
     <div
+      ref={setPageBox}
       data-testid="plan-canvas-page"
       data-page-key={page.key}
       data-state={state.kind}
@@ -4430,7 +4507,7 @@ function CanvasPage({
         onKitState={chooseKitState}
         coarse={coarse}
       />
-      {page.actions ? (
+      {page.actions && (toolbarKept || toolbarHeld) ? (
         <PageToolbar
           page={page}
           placement={toolbar}
@@ -4439,10 +4516,16 @@ function CanvasPage({
           coarse={coarse}
           scale={scale}
           onSize={onToolbarSize}
-          // #23116: on a touch screen the frames are drawn in a layer over
-          // the content; the toolbar is drawn there too, so its page's frame
-          // never covers it.
-          layer={layered ? frameLayer : null}
+          // #23116, #31247: on a touch screen the frames are drawn in a
+          // layer over the content. The toolbar is drawn in its box, unless
+          // its page's frame is in that layer (or its menu is open, or the
+          // page is carried): then in the frame-free toolbars' layer over
+          // it, so no frame covers it and the frames' layer paints nothing.
+          layered={layered}
+          home={pageBox}
+          layer={toolbarsLayer}
+          raise={(mounted && !baking) || lifted !== null}
+          onHeld={setToolbarHeld}
           box={{
             x: lifted?.x ?? position.x,
             y: lifted?.y ?? position.y,
@@ -5072,7 +5155,11 @@ function PageToolbar({
   coarse,
   scale,
   onSize,
-  layer,
+  layered = false,
+  home = null,
+  layer = null,
+  raise = false,
+  onHeld,
   box,
   lifted,
 }: {
@@ -5086,9 +5173,17 @@ function PageToolbar({
   scale: number;
   /** Its unscaled layout height, in CSS px, whenever that changes. */
   onSize?: (id: string, height: number) => void;
-  /** #23116: the frames' layer it is drawn in, over the page's frame; null,
-   *  in the page's box. */
-  layer: HTMLElement | null;
+  /** #31247: on a touch screen, it is drawn in a box of its own that is
+   *  put in the page's box (`home`) or, raised, in the toolbars' layer
+   *  (`layer`): moved, never drawn again, so its buttons, its menu and the
+   *  focus stay. Off one, it is drawn in the page's box. */
+  layered?: boolean;
+  home?: HTMLElement | null;
+  layer?: HTMLElement | null;
+  /** #31247: drawn in `layer`, over the frames: its page's frame is there. */
+  raise?: boolean;
+  /** #31247: whether it is in use (its menu open, or the focus in it). */
+  onHeld?: (held: boolean) => void;
   /** The page's box, in content px: where it is drawn in `layer`. */
   box: CanvasRect;
   lifted: boolean;
@@ -5098,6 +5193,7 @@ function PageToolbar({
   const collapsed =
     placement === "collapsed-outside" || (coarse && touchLowZoom(scale));
   const [open, setOpen] = useState(false);
+  const [focusWithin, setFocusWithin] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const stackRef = useRef<HTMLDivElement>(null);
@@ -5141,6 +5237,67 @@ function PageToolbar({
       document.removeEventListener("keydown", onKey, true);
     };
   }, [open]);
+  // #31247: in use, it stays mounted however far its page is from the view.
+  const onHeldRef = useRef(onHeld);
+  onHeldRef.current = onHeld;
+  // The focus can leave without a blur (its button removed, as ⋯ is when
+  // the toolbar unfolds): then it is not in use.
+  useLayoutEffect(() => {
+    if (
+      focusWithin &&
+      !rootRef.current?.contains(rootRef.current.ownerDocument.activeElement)
+    )
+      setFocusWithin(false);
+  }, [focusWithin, collapsed, open]);
+  const held = open || focusWithin;
+  useEffect(() => {
+    onHeldRef.current?.(held);
+  }, [held]);
+  useEffect(() => () => onHeldRef.current?.(false), []);
+  // #31247: on a touch screen, its own anchor box, created once: React draws
+  // the toolbar into it, and it is moved between the page's box and the
+  // toolbars' layer as a node, so nothing in it mounts again.
+  const [ownAnchor] = useState(() =>
+    typeof document !== "undefined" ? document.createElement("div") : null,
+  );
+  const anchor = layered ? ownAnchor : null;
+  const raised = layer !== null && (raise || open);
+  const anchorClass = cx(
+    "cpc-toolbar-anchor",
+    (lifted || open || (hoverReveal && Boolean(revealed || lifted || open))) &&
+      "cpc-toolbar-anchor--raised",
+  );
+  useLayoutEffect(() => {
+    if (!anchor) {
+      ownAnchor?.remove();
+      return;
+    }
+    anchor.className = anchorClass;
+    // Raised, it is a point at its page's top-right corner, not the page's
+    // box: the layer's bounds are what WebKit backs, so they hold the
+    // toolbar alone (`100%` is then 0, and the toolbar sits as beside the
+    // box).
+    anchor.style.left = raised ? `${box.x + box.width}px` : "";
+    anchor.style.top = raised ? `${box.y}px` : "";
+    anchor.style.width = raised ? "0px" : "";
+    anchor.style.height = raised ? "0px" : "";
+    const parent = raised ? layer : home;
+    if (!parent) {
+      anchor.remove();
+      return;
+    }
+    if (anchor.parentNode === parent) return;
+    // Moving a node drops the focus in it: it is given back.
+    const focused =
+      document.activeElement instanceof HTMLElement &&
+      anchor.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    parent.appendChild(anchor);
+    if (focused && document.activeElement !== focused)
+      focused.focus({ preventScroll: true });
+  });
+  useLayoutEffect(() => () => ownAnchor?.remove(), [ownAnchor]);
   const barScale = toolbarScale(scale, coarse);
   // Linked pages draw a 3 px ring + 5 px outer glow (8 px total); add 2 px on
   // top of `PLAN_TOOLBAR_GAP` (6 px) so the glow clears the toolbar cleanly.
@@ -5148,86 +5305,79 @@ function PageToolbar({
   const gap = screenGap / scale;
   const isRevealed = Boolean(revealed || lifted || open);
   const name = `${page.title} actions`;
-  const toolbar = (
+  const bar = (
     <div
+      ref={rootRef}
+      data-testid="plan-canvas-toolbar"
+      data-placement={placement}
+      data-revealed={hoverReveal && isRevealed ? "true" : undefined}
+      role="toolbar"
+      aria-orientation="vertical"
+      aria-label={name}
       className={cx(
-        "cpc-toolbar-anchor",
-        (lifted || open || (hoverReveal && isRevealed)) &&
-          "cpc-toolbar-anchor--raised",
+        "cpc-toolbar",
+        coarse && "cpc-toolbar--coarse",
+        hoverReveal && "cpc-toolbar--hover",
+        hoverReveal && isRevealed && "cpc-toolbar--revealed",
+        coarse && hoverReveal && !isRevealed && "cpc-toolbar--touch-hidden",
       )}
       style={
-        layer
-          ? { left: box.x, top: box.y, width: box.width, height: box.height }
-          : undefined
+        {
+          left: `calc(100% + ${gap}px)`,
+          top: 0,
+          transformOrigin: "0 0",
+          transform: `scale(${barScale / scale})`,
+          "--cpc-toolbar-scale": String(barScale),
+          "--cpc-toolbar-bridge": `${screenGap / barScale + 2}px`,
+        } as CSSProperties
       }
+      // A press on it is its own: never the page's, the canvas's pan or a
+      // page pick-up.
+      onPointerDown={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onFocus={() => setFocusWithin(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+          setFocusWithin(false);
+      }}
     >
-      <div
-        ref={rootRef}
-        data-testid="plan-canvas-toolbar"
-        data-placement={placement}
-        data-revealed={hoverReveal && isRevealed ? "true" : undefined}
-        role="toolbar"
-        aria-orientation="vertical"
-        aria-label={name}
-        className={cx(
-          "cpc-toolbar",
-          coarse && "cpc-toolbar--coarse",
-          hoverReveal && "cpc-toolbar--hover",
-          hoverReveal && isRevealed && "cpc-toolbar--revealed",
-          coarse && hoverReveal && !isRevealed && "cpc-toolbar--touch-hidden",
-        )}
-        style={
-          {
-            left: `calc(100% + ${gap}px)`,
-            top: 0,
-            transformOrigin: "0 0",
-            transform: `scale(${barScale / scale})`,
-            "--cpc-toolbar-scale": String(barScale),
-            "--cpc-toolbar-bridge": `${screenGap / barScale + 2}px`,
-          } as CSSProperties
-        }
-        // A press on it is its own: never the page's, the canvas's pan or a
-        // page pick-up.
-        onPointerDown={(event) => event.stopPropagation()}
-        onDoubleClick={(event) => event.stopPropagation()}
-        onClick={(event) => event.stopPropagation()}
-      >
-        {collapsed ? (
-          <button
-            ref={triggerRef}
-            type="button"
-            data-testid="plan-canvas-toolbar-more"
-            aria-label={name}
-            title={name}
-            // A disclosure: what it shows are the toolbar's own buttons,
-            // not a menu's items.
-            aria-expanded={open}
-            aria-controls={stackId}
-            onClick={() => setOpen((was) => !was)}
-            className="cpc-toolbar-box cpc-toolbar-more"
-          >
-            <MoreIcon />
-          </button>
-        ) : null}
-        <div
-          ref={stackRef}
-          id={stackId}
-          data-testid="plan-canvas-toolbar-actions"
-          data-open={collapsed ? open : undefined}
-          className={cx(
-            "cpc-toolbar-box cpc-toolbar-stack",
-            collapsed && "cpc-toolbar-stack--menu",
-            collapsed && !open && "cpc-toolbar-stack--closed",
-          )}
-          // An action taken from the menu closes it.
-          onClick={collapsed ? () => setOpen(false) : undefined}
+      {collapsed ? (
+        <button
+          ref={triggerRef}
+          type="button"
+          data-testid="plan-canvas-toolbar-more"
+          aria-label={name}
+          title={name}
+          // A disclosure: what it shows are the toolbar's own buttons,
+          // not a menu's items.
+          aria-expanded={open}
+          aria-controls={stackId}
+          onClick={() => setOpen((was) => !was)}
+          className="cpc-toolbar-box cpc-toolbar-more"
         >
-          {page.actions}
-        </div>
+          <MoreIcon />
+        </button>
+      ) : null}
+      <div
+        ref={stackRef}
+        id={stackId}
+        data-testid="plan-canvas-toolbar-actions"
+        data-open={collapsed ? open : undefined}
+        className={cx(
+          "cpc-toolbar-box cpc-toolbar-stack",
+          collapsed && "cpc-toolbar-stack--menu",
+          collapsed && !open && "cpc-toolbar-stack--closed",
+        )}
+        // An action taken from the menu closes it.
+        onClick={collapsed ? () => setOpen(false) : undefined}
+      >
+        {page.actions}
       </div>
     </div>
   );
-  return layer ? createPortal(toolbar, layer) : toolbar;
+  if (anchor) return createPortal(bar, anchor);
+  return <div className={anchorClass}>{bar}</div>;
 }
 
 /** The ⋯ of a page's toolbar folded to one button (#30590). */

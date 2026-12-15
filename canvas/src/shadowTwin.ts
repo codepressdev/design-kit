@@ -1535,9 +1535,60 @@ export function twinSheet(
     return null;
   }
   sheets.set(key, sheet);
-  if (sheets.size > TWIN_SHEET_CACHE)
-    sheets.delete(sheets.keys().next().value as string);
+  if (sheets.size > TWIN_SHEET_CACHE) {
+    const oldest = sheets.keys().next().value as string;
+    sheets.delete(oldest);
+    sheetRoots.delete(oldest);
+  }
   return sheet;
+}
+
+/** #31247: the shadow roots drawn with each shared sheet, so the sheets no
+ *  twin on the page draws with can be let go (`releaseTwinSheets`). */
+const sheetRoots = new Map<string, WeakRef<ShadowRoot>[]>();
+
+function noteSheetRoot(key: string, root: ShadowRoot): void {
+  const users = (sheetRoots.get(key) ?? []).filter((ref) => {
+    const held = ref.deref();
+    return held !== undefined && held !== root;
+  });
+  users.push(new WeakRef(root));
+  sheetRoots.set(key, users);
+}
+
+/**
+ * #31247: lets go of every shared sheet no twin on the page still draws
+ * with (its root's host gone from the document, or drawn since with another
+ * sheet). Called when the last plan canvas unmounts, so a phone that left
+ * its canvases keeps no transformed CSS of theirs.
+ */
+export function releaseTwinSheets(): void {
+  for (const [key, sheet] of [...sheets]) {
+    const users = (sheetRoots.get(key) ?? []).filter((ref) => {
+      const root = ref.deref();
+      return (
+        root !== undefined &&
+        root.host.isConnected &&
+        root.adoptedStyleSheets.includes(sheet)
+      );
+    });
+    if (users.length > 0) {
+      sheetRoots.set(key, users);
+      continue;
+    }
+    sheets.delete(key);
+    sheetRoots.delete(key);
+  }
+  for (const key of [...sheetRoots.keys()])
+    if (!sheets.has(key)) sheetRoots.delete(key);
+}
+
+/** #31247: how many shadow roots are held as users of shared sheets, counted
+ *  once per sheet (for tests). */
+export function twinSheetRootCount(): number {
+  let count = 0;
+  for (const users of sheetRoots.values()) count += users.length;
+  return count;
 }
 
 /** How many shared sheets are kept now (for tests). */
@@ -1790,6 +1841,7 @@ export function renderTwin(root: ShadowRoot, compiled: CompiledTwin): void {
   const nodes: Node[] = [];
   if (sheet && host) {
     root.adoptedStyleSheets = [host, sheet];
+    noteSheetRoot(compiled.cssKey, root);
   } else {
     if ("adoptedStyleSheets" in root) root.adoptedStyleSheets = [];
     const style = doc.createElement("style");

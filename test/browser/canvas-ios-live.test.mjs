@@ -216,13 +216,15 @@ test("on a touch screen Home is also in the card's menu, and reaches the simulat
   try {
     await page.goto(server.url);
     await page.locator("[data-testid=ios-sim-count]").waitFor();
-    // The card's toolbar is its "⋯" menu on a touch screen.
+    // The card's toolbar is its "⋯" menu on a touch screen. Every card's
+    // closed menu stays in the page, and an open one is raised over the
+    // frames (#31247), so the toggle is the one in the open menu.
     const more = page.getByRole("button", { name: "Home Feed · iOS actions" });
     const menu = page.locator(
-      "[data-testid=plan-canvas-toolbar-actions]:has([data-testid=ios-live-toggle])",
+      "[data-testid=plan-canvas-toolbar-actions][data-open=true]:has([data-testid=ios-live-toggle])",
     );
     await more.click();
-    await menu.first().locator("[data-testid=ios-live-toggle]").click();
+    await menu.locator("[data-testid=ios-live-toggle]").click();
     await page.locator("[data-testid=ios-live-tile][data-streaming]").waitFor();
     // Home sits in the menu beside Stop live, at the menu's touch size.
     await more.click();

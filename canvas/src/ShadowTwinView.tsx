@@ -10,6 +10,7 @@ import {
 import {
   compileTwin,
   elementAtPath,
+  releaseTwinSheets,
   renderTwin,
   twinHash,
   type CompiledTwin,
@@ -18,8 +19,30 @@ import type { PlanScrollState } from "./planBridge.ts";
 
 /** The last pages compiled, by HTML and box: a twin that mounts again (a
  *  page scrolled back into the window) is drawn without compiling again. */
-const compiled = new Map<string, CompiledTwin>();
+const compiled = new Map<string, { twin: CompiledTwin; bytes: number }>();
 const MAX_COMPILED = 24;
+/** #31247: how many bytes of compiled twins are kept at most (UTF-16, two
+ *  bytes a character) on a touch screen, where one base64 iOS Static Twin
+ *  can be megabytes and WebKit's tab is killed near 1 GB. */
+export const TWIN_COMPILED_BYTES_TOUCH = 8 * 1024 * 1024;
+/** #31247: the same, off a touch screen. */
+export const TWIN_COMPILED_BYTES_DESKTOP = 24 * 1024 * 1024;
+let compiledBytes = 0;
+
+function compiledBytesOf(twin: CompiledTwin): number {
+  let characters = twin.markup.length + twin.css.length;
+  for (const font of twin.fonts) characters += font.length;
+  return characters * 2;
+}
+
+/** The byte cap for this screen: a coarse pointer's, else a fine one's. */
+function compiledByteCap(): number {
+  const coarse =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches === true;
+  return coarse ? TWIN_COMPILED_BYTES_TOUCH : TWIN_COMPILED_BYTES_DESKTOP;
+}
 
 function compileCached(html: string, width: number, height: number) {
   const key = `${twinHash(html)}@${width}x${height}`;
@@ -27,13 +50,59 @@ function compileCached(html: string, width: number, height: number) {
   if (known) {
     compiled.delete(key);
     compiled.set(key, known);
-    return known;
+    return known.twin;
   }
   const next = compileTwin(html, { width, height });
-  compiled.set(key, next);
-  if (compiled.size > MAX_COMPILED)
-    compiled.delete(compiled.keys().next().value as string);
+  const bytes = compiledBytesOf(next);
+  compiled.set(key, { twin: next, bytes });
+  compiledBytes += bytes;
+  // The least recently drawn go first, past the count or the bytes; the one
+  // drawn now always stays, however large, so it is drawn.
+  const cap = compiledByteCap();
+  while (
+    compiled.size > MAX_COMPILED ||
+    (compiled.size > 1 && compiledBytes > cap)
+  ) {
+    const oldest = compiled.keys().next().value as string;
+    compiledBytes -= compiled.get(oldest)!.bytes;
+    compiled.delete(oldest);
+  }
   return next;
+}
+
+/** #31247: how many plan canvases are mounted (`retainTwinCaches`). */
+let canvasesMounted = 0;
+
+/**
+ * #31247: a plan canvas holds the twins' caches while it is mounted; when
+ * the last one unmounts, the compiled twins and every shared sheet no twin
+ * still on the page draws with are let go. Returns the release.
+ */
+export function retainTwinCaches(): () => void {
+  canvasesMounted += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    canvasesMounted -= 1;
+    if (canvasesMounted > 0) return;
+    compiled.clear();
+    compiledBytes = 0;
+    releaseTwinSheets();
+  };
+}
+
+/** #31247: the compiled twins kept now (for tests). */
+export function compiledTwinCacheForTest(): {
+  entries: number;
+  bytes: number;
+  canvases: number;
+} {
+  return {
+    entries: compiled.size,
+    bytes: compiledBytes,
+    canvases: canvasesMounted,
+  };
 }
 
 const TRANSPARENT =
