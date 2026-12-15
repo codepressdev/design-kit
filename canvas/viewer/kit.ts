@@ -30,10 +30,19 @@ interface KitItemBase {
   rev: Record<string, string>;
 }
 
+/** A native iOS screen's own metadata (`design-kit capture ios`). */
+export interface KitIosMeta {
+  bundle_id: string;
+  device?: string;
+  url?: string;
+  states_urls?: Record<string, string>;
+}
+
 export interface KitScreen extends KitItemBase {
   path?: string;
   group?: string;
   source?: string;
+  ios?: KitIosMeta;
   gaps: { id: string; state: string; width?: number; reason: string }[];
 }
 
@@ -118,11 +127,17 @@ export function useKitIndex(config: ViewerConfig): {
   share: ShareStatus;
   retry: () => void;
   updatedAt: number | null;
+  /** #31100: the latest `ios-live` event (the simulator pool changed). */
+  liveEvent: { seq: number; data: unknown } | null;
 } {
   const [load, setLoad] = useState<KitLoad>({ status: "loading" });
   const [share, setShare] = useState<ShareStatus>({ phase: "idle" });
   const [attempt, setAttempt] = useState(0);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [liveEvent, setLiveEvent] = useState<{
+    seq: number;
+    data: unknown;
+  } | null>(null);
   const asked = useRef(0);
   const read = useCallback(
     async (version: number) => {
@@ -172,6 +187,14 @@ export function useKitIndex(config: ViewerConfig): {
         // The next event says it again.
       }
     });
+    source.addEventListener("ios-live", (event) => {
+      try {
+        const data: unknown = JSON.parse((event as MessageEvent<string>).data);
+        setLiveEvent((before) => ({ seq: (before?.seq ?? 0) + 1, data }));
+      } catch {
+        // The next event says it again.
+      }
+    });
     source.addEventListener("share", (event) => {
       try {
         setShare(
@@ -188,7 +211,7 @@ export function useKitIndex(config: ViewerConfig): {
     if (config.mode === "live") setAttempt((n) => n + 1);
     else void read(0);
   }, [config.mode, read]);
-  return { load, share, retry, updatedAt };
+  return { load, share, retry, updatedAt, liveEvent };
 }
 
 /** One card on the canvas: a screen or component at one width. */

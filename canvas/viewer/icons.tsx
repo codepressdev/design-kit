@@ -182,3 +182,25 @@ export const AlertIcon = () => (
     <path d="M12 17h.01" />
   </Icon>
 );
+export const PlayIcon = () => (
+  <Icon>
+    <polygon points="6 3 20 12 6 21 6 3" fill="currentColor" />
+  </Icon>
+);
+export const SmartphoneIcon = () => (
+  <Icon>
+    <rect width="14" height="20" x="5" y="2" rx="2" ry="2" />
+    <path d="M12 18h.01" />
+  </Icon>
+);
+export const HomeIcon = () => (
+  <Icon>
+    <path d="M3 10.5 12 3l9 7.5" />
+    <path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5" />
+  </Icon>
+);
+export const StopIcon = () => (
+  <Icon>
+    <rect width="12" height="12" x="6" y="6" rx="2" fill="currentColor" />
+  </Icon>
+);

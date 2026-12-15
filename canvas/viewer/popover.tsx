@@ -6,6 +6,7 @@
  * `takeFocus` puts focus on its panel.
  */
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -59,6 +60,8 @@ export function Popover({
   testId,
   fixed = false,
   takeFocus = false,
+  open: controlled,
+  onOpenChange,
 }: {
   /** The trigger's content; the popover draws the button. */
   trigger: (open: boolean) => ReactNode;
@@ -76,8 +79,22 @@ export function Popover({
   /** A dialog that takes focus when it opens (its panel), so a keyboard or
    *  screen reader is in it at once. */
   takeFocus?: boolean;
+  /** Opened and closed by its host as well (a banner's "View leases"). */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [own, setOwn] = useState(false);
+  const open = controlled ?? own;
+  const current = useRef(open);
+  current.current = open;
+  const changed = useRef(onOpenChange);
+  changed.current = onOpenChange;
+  const setOpen = useCallback((next: boolean | ((was: boolean) => boolean)) => {
+    const value = typeof next === "function" ? next(current.current) : next;
+    current.current = value;
+    setOwn(value);
+    changed.current?.(value);
+  }, []);
   const box = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -150,7 +167,7 @@ export function Popover({
       document.removeEventListener("keydown", onKey);
       window.removeEventListener("blur", onBlur);
     };
-  }, [open]);
+  }, [open, setOpen]);
   return (
     <div ref={box} className={`cpv-popover ${className}`}>
       <button

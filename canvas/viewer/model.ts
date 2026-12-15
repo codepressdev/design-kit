@@ -106,6 +106,9 @@ export interface ViewerConfig {
   /** A kit canvas (#30659): where its `canvas-index.json` is, relative to
    *  this page (`design-kit canvas --kit`, or a static kit site). */
   kit?: { index: string };
+  /** #31100: this server opens iOS screens live in Terminal's simulators
+   *  (`/_canvas/ios-live/*`). Absent on a static site and a share. */
+  iosLive?: boolean;
 }
 
 export const EMPTY_STATE: ViewerState = {

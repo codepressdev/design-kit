@@ -721,6 +721,7 @@ design-kit init            [--root dir] [--dry-run] [--force] [--workflow-only]
                            [--storage github|codepress|s3|r2] [--pages]
 design-kit upload          --dir kit [--config f] [--branch b] [--sha commit] [--canvas]
 design-kit canvas --kit    [kit-dir] [--poll seconds] [--branch b] [--config f] [--port n]
+                           [--live-tiles n] [--no-simulators]
 design-kit canvas build --kit [kit-dir] --out dir [--no-components]
 design-kit canvas --live   local-url [paths…] [--config f] [--port n]
 design-kit fetch           [--branch b] [--out dir] [--config f] [--repo owner/name]
@@ -1400,6 +1401,38 @@ as `design-kit fetch` does.
   rows, documents and a revision per width), its component groups and
   components, and its gaps. `buildCanvasIndex` and `validateCanvasIndex` are
   exported for a hosted indexer.
+
+### Live iOS simulators on the kit canvas
+
+A kit with iOS screens (`design-kit capture ios`) shows each one as its
+**Static Twin**, the captured picture, and opens a live simulator in a card
+only when you ask: **▶ Live** on the card (or a double-click on it).
+
+- **Where the simulators come from.** The local server borrows them from the
+  CodePress Terminal running on this machine, which keeps a few warm
+  simulators for canvas tiles (macOS with Xcode, or x86sim). It finds
+  Terminal through `CODEPRESS_TERMINAL_SIMULATOR_URL` and
+  `CODEPRESS_TERMINAL_HOST_SECRET`, or Terminal's own files in
+  `~/.codepress-terminal`. Without Terminal, or with simulators turned off in
+  it, the cards stay Static Twins and the bar says why.
+- **The bar.** `Simulators: 1/4` counts the simulators in use (yours and
+  agents') against Terminal's cap; it turns amber when every one is taken.
+  Its popover lists each lease and **Stop live** ends yours.
+- **A live tile.** While the simulator starts, the Static Twin stays under
+  "Acquiring warm iPhone 16 Pro…". Then the card shows its frames: a click is
+  a tap, a drag a swipe, the wheel scrolls, typing types, and the tile's bar
+  names the device and has Home and Stop (Escape stops too; on a touch screen
+  Home is also in the card's "⋯" menu). Light/Dark and the Global State follow
+  onto the simulator (each state's deep link from `ios.states_urls`).
+- **Stop.** The card becomes a Static Twin again, drawn from the simulator's
+  last picture. `--live-tiles <n>` (1 to 8, default 1) is how many cards may
+  be live at once: one more moves the oldest simulator to the new card.
+  `--no-simulators` turns live tiles off.
+- **When an agent holds the simulators** the card keeps its Static Twin and
+  names the agent's tab; nothing an agent holds is taken.
+- **Security.** Every live route needs the canvas's write token, the
+  Terminal secret never leaves the server, and `canvas build --kit` and
+  **Share** carry no live controls: a shared or exported kit is Static Twins.
 
 ### Live pages (`design-kit canvas --live <local-url>`)
 

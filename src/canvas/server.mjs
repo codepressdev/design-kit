@@ -33,6 +33,11 @@
  *   screens, composed into `kitShareDir` first.
  * - `--live` pages (`live`) are framed from the app's dev server without
  *   being asked (live-source.mjs); every other URL page still is.
+ * - A kit canvas with native iOS screens opens any of them live in a
+ *   simulator from CodePress Terminal's pool (ios-live.mjs): the routes under
+ *   `/_canvas/ios-live/` and its stream's WebSocket take the write token,
+ *   and changes go to the viewer as `ios-live` events. Terminal's address
+ *   and host secret never leave this server.
  */
 import { randomBytes } from "node:crypto";
 import {
@@ -76,7 +81,13 @@ import {
   reservedNameMessage,
   resolveUnder,
 } from "./paths.mjs";
+import {
+  createIosLiveBridge,
+  DEFAULT_MAX_TILES,
+  IOS_LIVE_STREAM_PREFIX,
+} from "./ios-live.mjs";
 import { RUNTIME_FOR_KIND, runtimeAsset, runtimeFor } from "./runtime.mjs";
+import { refuseUpgrade } from "./ws.mjs";
 import { ShareFlow, callbackPage } from "./share.mjs";
 import { viewerAssets, viewerHtml } from "./viewer-shell.mjs";
 
@@ -210,6 +221,9 @@ function readBody(request, limit) {
  *   `codepress` makes the client sharing signs in and publishes with
  *   (tests give one with a stand-in `fetch`); by default the sign-in kept
  *   in the OS user config folder, for `CODEPRESS_API_URL` or production.
+ *   `iosLive` (a kit canvas only): `false` turns live simulator tiles off;
+ *   an object sets `maxTiles` and, for tests, `discover` (where Terminal's
+ *   pool is) and `request`.
  */
 export async function startCanvasServer({
   roots,
@@ -228,6 +242,7 @@ export async function startCanvasServer({
   kit = null,
   kitShareDir = null,
   live = [],
+  iosLive = {},
 }) {
   const assets = await viewerAssets(viewerDir);
   const model = new CanvasModel({ roots, urls, layoutFile, title, cwd, live });
@@ -255,6 +270,22 @@ export async function startCanvasServer({
         for (const client of clients) client.write(data);
       })
     : null;
+
+  // A kit canvas's live iOS tiles: Terminal's simulators, through here.
+  const iosBridge =
+    kit && iosLive !== false
+      ? createIosLiveBridge({
+          kit,
+          maxTiles: iosLive?.maxTiles ?? DEFAULT_MAX_TILES,
+          ...(iosLive?.discover ? { discover: iosLive.discover } : {}),
+          ...(iosLive?.request ? { request: iosLive.request } : {}),
+          log,
+          broadcast: (event) => {
+            const data = `event: ios-live\ndata: ${JSON.stringify(event)}\n\n`;
+            for (const client of clients) client.write(data);
+          },
+        })
+      : null;
 
   // Each URL page's site is asked once whether it may be framed; one that
   // could not be reached is asked again on a later read, a minute on.
@@ -507,6 +538,7 @@ export async function startCanvasServer({
               shareUrl: SHARE_URL,
               canAdd: uploadDir !== null,
               ...(kit ? { kit: { index: CANVAS_INDEX_FILE } } : {}),
+              ...(iosBridge ? { iosLive: true } : {}),
             },
           }),
           {
@@ -558,6 +590,19 @@ export async function startCanvasServer({
           roots: roots.map((root) => root.real),
         });
       if (path === "/_canvas/share") return json(response, 200, shareStatus());
+      if (iosBridge?.handles(path)) {
+        const answer = await iosBridge.route({
+          method: "GET",
+          path,
+          searchParams: url.searchParams,
+          token: request.headers["x-canvas-token"],
+          writeToken,
+          readJson: async () => ({}),
+        });
+        return answer
+          ? json(response, answer.status, answer.body)
+          : notFound(response);
+      }
       if (path === CALLBACK_PATH) {
         // The browser's way back from sign-in: answered only for the
         // sign-in this server started (its `state`), and never cached.
@@ -673,6 +718,19 @@ export async function startCanvasServer({
       if (request.headers["x-canvas-token"] !== writeToken)
         return send(response, 403, "Forbidden");
       try {
+        if (iosBridge?.handles(path)) {
+          const answer = await iosBridge.route({
+            method: "POST",
+            path,
+            searchParams: url.searchParams,
+            token: request.headers["x-canvas-token"],
+            writeToken,
+            readJson: () => readJsonBody(request),
+          });
+          return answer
+            ? json(response, answer.status, answer.body)
+            : notFound(response);
+        }
         if (path === "/_canvas/move") {
           const body = JSON.parse(
             (await readBody(request, MAX_JSON_BYTES)).toString("utf8"),
@@ -786,6 +844,17 @@ export async function startCanvasServer({
       else response.destroy();
     });
   });
+  // Only a live tile's stream is a WebSocket; every other upgrade is refused.
+  server.on("upgrade", (request, socket, head) => {
+    socket.on("error", () => {});
+    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    if (!iosBridge || !path.startsWith(IOS_LIVE_STREAM_PREFIX))
+      return refuseUpgrade(socket, "404 Not Found");
+    return iosBridge.upgrade(request, socket, head, {
+      allowedHosts: allowedHosts(),
+      writeToken,
+    });
+  });
   const heartbeat = setInterval(() => {
     for (const client of clients) client.write(": keep-alive\n\n");
   }, 25_000);
@@ -796,6 +865,8 @@ export async function startCanvasServer({
   const close = () =>
     new Promise((resolve) => {
       closed = true;
+      // Each simulator a live tile held is let go of (best effort, briefly).
+      const released = iosBridge ? iosBridge.close() : Promise.resolve();
       stopKit?.();
       if (timer) clearTimeout(timer);
       shareFlow?.close();
@@ -804,8 +875,10 @@ export async function startCanvasServer({
       for (const watcher of watchers) watcher.close();
       for (const client of clients) client.end();
       clients.clear();
-      server.close(() => resolve());
-      server.closeAllConnections?.();
+      released.finally(() => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
     });
   return {
     url: `http://127.0.0.1:${boundPort}`,
@@ -817,6 +890,7 @@ export async function startCanvasServer({
     writeToken,
     rescan,
     broadcast,
+    iosLive: iosBridge,
     close,
   };
 }

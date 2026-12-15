@@ -11,7 +11,7 @@ import { displayPath } from "./paths.mjs";
 
 export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n>] [--open] [--title <text>]
        design-kit canvas build [paths|urls…] --out <file.html> [--title <text>]
-       design-kit canvas --kit [kit folder] [--poll <seconds>] [--port <n>] [--open]
+       design-kit canvas --kit [kit folder] [--poll <seconds>] [--live-tiles <n>] [--no-simulators] [--port <n>] [--open]
        design-kit canvas build --kit [kit folder] --out <folder> [--no-components]
        design-kit canvas --live <local-url> [paths…] [--config <file>] [--port <n>]
        design-kit canvas mcp [folder] [--port <n>]
@@ -41,6 +41,16 @@ export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n
                     canvas [kit folder]
       --poll <s>    also ask the storage for a newer kit every <s> seconds
       --branch <b>  the branch whose kit is fetched or polled
+                    Native iOS screens (design-kit capture ios) show as
+                    Static Twins; with CodePress Terminal running on this
+                    machine (macOS, or x86sim), ▶ Live on a screen opens it
+                    in a pooled simulator to tap and type into, and Stop
+                    draws its Static Twin again from the last picture
+                    (CODEPRESS_TERMINAL_SIMULATOR_URL and
+                    CODEPRESS_TERMINAL_HOST_SECRET name another Terminal)
+      --live-tiles <n>  live simulators this canvas holds at once (1–8,
+                    default 1: another card's Live moves the one)
+      --no-simulators   no live simulators: Static Twins only
       --config <f>  the design-kit.config.json to read (default: the nearest)
   canvas build --kit [kit folder] --out <folder>
                     the kit canvas as a static site (index.html,
@@ -227,8 +237,26 @@ export async function canvasCommand(argv, io = {}) {
     live: "value",
     config: "value",
     branch: "value",
+    "live-tiles": "value",
+    "no-simulators": "flag",
   });
   const port = portOption(options.port);
+  if (
+    (options["live-tiles"] !== undefined || options["no-simulators"]) &&
+    options.kit === undefined
+  )
+    throw new ConfigError(
+      `--live-tiles and --no-simulators go with --kit\n\n${CANVAS_USAGE}`,
+    );
+  const liveTiles =
+    options["live-tiles"] === undefined
+      ? undefined
+      : Number(options["live-tiles"]);
+  if (
+    liveTiles !== undefined &&
+    !(Number.isInteger(liveTiles) && liveTiles >= 1 && liveTiles <= 8)
+  )
+    throw new ConfigError("--live-tiles takes a whole number from 1 to 8");
   if (options.kit !== undefined && options.live !== undefined)
     throw new ConfigError(
       `--kit and --live are two canvases; give one\n\n${CANVAS_USAGE}`,
@@ -271,6 +299,16 @@ export async function canvasCommand(argv, io = {}) {
     ...(io.codepress ? { codepress: io.codepress } : {}),
     ...(kitSetup
       ? { kit: kitSetup.source, kitShareDir: kitSetup.shareDir }
+      : {}),
+    ...(kitSetup
+      ? {
+          iosLive: options["no-simulators"]
+            ? false
+            : {
+                ...(liveTiles ? { maxTiles: liveTiles } : {}),
+                ...(io.iosLive ?? {}),
+              },
+        }
       : {}),
     ...(liveSetup ? { live: liveSetup.pages } : {}),
     cwd,

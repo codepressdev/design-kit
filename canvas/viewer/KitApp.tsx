@@ -19,6 +19,14 @@
  * A newer kit (the server's `kit` event) reads the index again and only the
  * cards whose revision changed read their document again; the view's pan
  * and zoom stay.
+ *
+ * Native iOS screens (#31100) are Static Twins at rest. On a live-capable
+ * server (`config.iosLive`), a `Simulators: N/M` pill shows Terminal's pool
+ * (its leases and Stop live in its popover, a banner when it is full), and
+ * each iOS card's ▶ Live (or a double-click on it) opens it in a pooled
+ * simulator over its Static Twin (`IosLiveTile`); the theme and Global
+ * State follow onto it, and Stop draws its Static Twin again from the last
+ * picture. A static site and the hosted app show no Live control.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -33,11 +41,30 @@ import { injectPlanBridge } from "../src/planBridge.ts";
 import { planPagePaper } from "../src/shadowTwin.ts";
 import { PageAlone } from "./App.tsx";
 import { ShareControl } from "./Bar.tsx";
-import { AlertIcon, CanvasMark, MaximizeIcon, XIcon } from "./icons.tsx";
+import {
+  AlertIcon,
+  CanvasMark,
+  HomeIcon,
+  MaximizeIcon,
+  PlayIcon,
+  SmartphoneIcon,
+  XIcon,
+} from "./icons.tsx";
+import { IosLiveTile } from "./IosLiveTile.tsx";
+import {
+  iosDeviceName,
+  kitHasIos,
+  poolSummary,
+  pressIosHome,
+  useIosLive,
+  type IosLive,
+} from "./iosLive.ts";
+import { Popover } from "./popover.tsx";
 import {
   agoLabel,
   indexUrl,
   kitCards,
+  type KitScreen,
   kitPlacements,
   kitWidthKinds,
   stateLabel,
@@ -126,7 +153,13 @@ function shareState(index: KitIndex | null): ViewerState {
 }
 
 export function KitApp({ config }: { config: ViewerConfig }) {
-  const { load, share, retry: retryIndex, updatedAt } = useKitIndex(config);
+  const {
+    load,
+    share,
+    retry: retryIndex,
+    updatedAt,
+    liveEvent,
+  } = useKitIndex(config);
   const index = load.status === "ready" ? load.index : null;
   const [surface, setSurface] = useState<KitSurface>("screens");
   const [viewport, setViewport] = useState<KitViewport>("both");
@@ -136,6 +169,8 @@ export function KitApp({ config }: { config: ViewerConfig }) {
   const [alone, setAlone] = useState<string | null>(null);
   const [inView, setInView] = useState<string | null>(null);
   const [gapsDismissed, setGapsDismissed] = useState(false);
+  const [poolOpen, setPoolOpen] = useState(false);
+  const [fullDismissed, setFullDismissed] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   // The view fits again when the surface, the widths or the filter change;
   // a newer kit keeps where it is.
@@ -148,6 +183,16 @@ export function KitApp({ config }: { config: ViewerConfig }) {
   useEffect(() => {
     if (index) document.title = `${index.title} · design kit`;
   }, [index]);
+
+  const ios = useIosLive({ config, index, liveEvent, theme, state });
+  const liveReady = ios.enabled && ios.status?.available === true;
+  const poolFull =
+    liveReady &&
+    (ios.status?.max ?? 0) > 0 &&
+    (ios.status?.active ?? 0) >= (ios.status?.max ?? 0);
+  useEffect(() => {
+    if (!poolFull) setFullDismissed(false);
+  }, [poolFull]);
 
   const kinds = useMemo(
     () => (index ? kitWidthKinds(index) : { desktop: [], phone: [] }),
@@ -188,9 +233,18 @@ export function KitApp({ config }: { config: ViewerConfig }) {
         const gaps = "gaps" in item ? item.gaps.length : 0;
         // The card's group leads its meta, so a row of the layout says
         // which part of the app it is.
+        const screenIos =
+          card.kind === "screens" ? (item as KitScreen).ios : undefined;
+        const twin = screenIos ? ios.twins[card.id] : undefined;
+        // A snap-back is this card's newest picture in its theme and state.
+        const snapped =
+          twin && twin.theme === theme && twin.state === shown ? twin : null;
+        const html = snapped?.html ?? ready?.html;
+        const tile = screenIos ? ios.tiles[card.id] : undefined;
         const meta = [
           card.group,
-          path ?? null,
+          screenIos ? "ios" : null,
+          screenIos?.url ?? path ?? null,
           card.kind === "components" && "story_count" in item
             ? plural(item.story_count, "story")
             : null,
@@ -198,50 +252,114 @@ export function KitApp({ config }: { config: ViewerConfig }) {
         ]
           .filter(Boolean)
           .join(" · ");
+        const liveButton =
+          screenIos && liveReady ? (
+            <button
+              type="button"
+              className="cpv-icon-button cpv-live-button"
+              aria-pressed={Boolean(tile && tile.phase !== "error")}
+              aria-label={
+                tile && tile.phase !== "error"
+                  ? `Stop live ${item.title}`
+                  : `Open ${item.title} live in a simulator`
+              }
+              title={
+                tile && tile.phase !== "error"
+                  ? "Stop the live simulator (Escape)"
+                  : `Live: open in a pooled ${iosDeviceName(item as KitScreen)} (or double-click the screen)`
+              }
+              data-testid="ios-live-toggle"
+              data-live={tile?.phase}
+              onClick={() =>
+                tile && tile.phase !== "error"
+                  ? ios.stop(card.id)
+                  : startLive(ios, card, theme, shown)
+              }
+            >
+              {tile && tile.phase !== "error" ? (
+                <span className="cpv-live-dot" aria-hidden="true" />
+              ) : (
+                <PlayIcon />
+              )}
+              <span className="cpv-live-word">Live</span>
+            </button>
+          ) : null;
         return {
-          key: `${card.id}|${card.rev}|${ready ? "ready" : (doc?.status ?? "loading")}`,
+          key: `${card.id}|${card.rev}|${snapped ? snapped.rev : ready ? "ready" : (doc?.status ?? "loading")}`,
           id: card.id,
-          title: many ? `${item.title} · ${card.width}` : item.title,
+          title: `${many ? `${item.title} · ${card.width}` : item.title}${screenIos ? " · iOS" : ""}`,
           meta: meta || null,
           placement: placements.get(card.id) ?? null,
           viewport: item.viewports[String(card.width)] ?? {
             width: card.width,
           },
-          ...(ready
-            ? { html: ready.html, paper: planPagePaper(ready.html) }
-            : {}),
+          ...(html ? { html, paper: planPagePaper(html) } : {}),
+          ...(tile ? { pinnedLive: true } : {}),
           kitState: index ? { [index.state_group]: shown } : null,
           actions: (
-            <button
-              type="button"
-              className="cpv-icon-button"
-              aria-label={`Open ${item.title}`}
-              title={`Open ${item.title}`}
-              data-testid="canvas-open-page"
-              onClick={() => setAlone(card.id)}
-            >
-              <MaximizeIcon />
-            </button>
+            <>
+              {liveButton}
+              {tile?.phase === "live" ? (
+                // On a touch screen the tile's own bar is too small to
+                // press at canvas zoom: Home is in the card's menu too.
+                <button
+                  type="button"
+                  className="cpv-icon-button cpv-touch-only"
+                  aria-label={`Home on ${item.title}'s simulator`}
+                  title="Home"
+                  data-testid="ios-live-menu-home"
+                  onClick={() => pressIosHome(card.id)}
+                >
+                  <HomeIcon />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="cpv-icon-button"
+                aria-label={`Open ${item.title}`}
+                title={`Open ${item.title}`}
+                data-testid="canvas-open-page"
+                onClick={() => setAlone(card.id)}
+              >
+                <MaximizeIcon />
+              </button>
+            </>
           ),
           render: (frame) => {
-            if (ready)
-              return (
+            if (html) {
+              const iframe = (
                 <iframe
                   ref={frame.ref}
                   style={{
                     ...frame.style,
                     ...frame.reveal,
-                    ...planPagePaper(ready.html),
+                    ...planPagePaper(html),
                   }}
                   onLoad={frame.onLoad}
                   title={item.title}
                   sandbox="allow-scripts"
-                  srcDoc={injectPlanBridge(ready.html)}
+                  srcDoc={injectPlanBridge(html)}
                   referrerPolicy="no-referrer"
                   data-testid="canvas-frame"
                   data-key={card.id}
+                  data-snapback={snapped ? snapped.rev : undefined}
                 />
               );
+              if (!tile) return iframe;
+              return (
+                <IosLiveTile
+                  tile={tile}
+                  token={config.writeToken ?? ""}
+                  width={frame.style.width}
+                  height={frame.style.height}
+                  onStop={() => ios.stop(card.id)}
+                  onDismiss={() => ios.dismiss(card.id)}
+                  onEnded={(message) => ios.ended(card.id, message)}
+                >
+                  {iframe}
+                </IosLiveTile>
+              );
+            }
             return (
               <div
                 style={frame.style}
@@ -271,8 +389,50 @@ export function KitApp({ config }: { config: ViewerConfig }) {
           },
         };
       }),
-    [cards, docs, placements, state, index, retry],
+    [
+      cards,
+      docs,
+      placements,
+      state,
+      index,
+      retry,
+      ios,
+      liveReady,
+      theme,
+      config.writeToken,
+    ],
   );
+
+  // A double-click on an iOS screen opens it live (a native listener: the
+  // canvas keeps a page's double-click to itself).
+  const stage = useRef<HTMLElement>(null);
+  const cardsRef = useRef(cards);
+  cardsRef.current = cards;
+  const liveRef = useRef({ ios, liveReady, theme, state });
+  liveRef.current = { ios, liveReady, theme, state };
+  useEffect(() => {
+    const element = stage.current;
+    if (!element) return;
+    const onDouble = (event: MouseEvent) => {
+      const now = liveRef.current;
+      if (!now.liveReady) return;
+      const box = (event.target as Element | null)?.closest?.(
+        "[data-page-key]",
+      );
+      if (!box || (event.target as Element).closest(".cpv-ios-tile")) return;
+      const id = box.getAttribute("data-page-key")?.split("|")[0];
+      const card = cardsRef.current.find((each) => each.id === id);
+      if (!card || card.kind !== "screens" || !(card.item as KitScreen).ios)
+        return;
+      if (now.ios.tiles[card.id]?.phase === "live") return;
+      const rows = card.item.rows[String(card.width)] ?? {};
+      const main =
+        card.item.main[String(card.width)] ?? card.item.states[0] ?? "";
+      startLive(now.ios, card, now.theme, now.state in rows ? now.state : main);
+    };
+    element.addEventListener("dblclick", onDouble, true);
+    return () => element.removeEventListener("dblclick", onDouble, true);
+  }, []);
 
   const states = index?.states ?? ["default"];
   const aloneCard: KitCard | undefined = alone
@@ -332,6 +492,19 @@ export function KitApp({ config }: { config: ViewerConfig }) {
           </span>
         ) : null}
         <span className="cpv-spacer" />
+        {index && kitHasIos(index) ? (
+          <SimulatorPill
+            ios={ios}
+            mode={config.mode}
+            hosted={!config.iosLive}
+            open={poolOpen}
+            onOpenChange={setPoolOpen}
+            titleOf={(screenId) =>
+              index.screens.find((screen) => screen.id === screenId)?.title ??
+              screenId
+            }
+          />
+        ) : null}
         <input
           ref={searchRef}
           type="search"
@@ -428,6 +601,52 @@ export function KitApp({ config }: { config: ViewerConfig }) {
           <ZoomControls canvas={view} />
         </div>
       </div>
+      {poolFull && !fullDismissed && ios.status ? (
+        <div className="cpv-banners" data-testid="ios-pool-banners">
+          <div
+            className="cpv-banner cpv-banner--warn"
+            role="status"
+            data-testid="ios-pool-full"
+          >
+            <AlertIcon />
+            <span>
+              <strong>
+                Simulator pool full ({ios.status.active}/{ios.status.max}):
+              </strong>{" "}
+              {poolSummary(
+                ios.status,
+                (screenId) =>
+                  index?.screens.find((screen) => screen.id === screenId)
+                    ?.title ?? screenId,
+              )}
+              .
+              <span className="cpv-wide">
+                {" "}
+                {ios.status.leases.some((lease) => lease.mine)
+                  ? "Stop a live tile or wait for an agent lease to open another live simulator."
+                  : "Wait for an agent lease to end to open a live simulator."}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="cpv-button cpv-button--small"
+              onClick={() => setPoolOpen(true)}
+              data-testid="ios-pool-view"
+            >
+              View leases
+            </button>
+            <button
+              type="button"
+              className="cpv-icon-button"
+              aria-label="Dismiss"
+              title="Dismiss"
+              onClick={() => setFullDismissed(true)}
+            >
+              <XIcon />
+            </button>
+          </div>
+        </div>
+      ) : null}
       {index && index.counts.gaps > 0 && !gapsDismissed ? (
         <div className="cpv-banners" data-testid="canvas-banners">
           <div className="cpv-banner" role="status" data-testid="kit-gaps">
@@ -455,7 +674,7 @@ export function KitApp({ config }: { config: ViewerConfig }) {
           </div>
         </div>
       ) : null}
-      <main className="cpv-stage">
+      <main className="cpv-stage" ref={stage}>
         {load.status === "error" ? (
           <div className="cpv-empty" data-testid="kit-error">
             <p className="cpv-panel-title">Couldn't load this kit canvas</p>
@@ -529,5 +748,159 @@ export function KitApp({ config }: { config: ViewerConfig }) {
         />
       ) : null}
     </div>
+  );
+}
+
+/** Starts a card live, in the theme and state it is shown in. */
+function startLive(
+  ios: IosLive,
+  card: KitCard,
+  theme: KitTheme,
+  state: string,
+) {
+  const screen = card.item as KitScreen;
+  ios.start(
+    {
+      cardId: card.id,
+      screenId: screen.id,
+      width: card.width,
+      deviceName: iosDeviceName(screen),
+    },
+    { theme, state },
+  );
+}
+
+/**
+ * The bar's `Simulators: N/M` pill (`N/M` on a phone): Terminal's pool, its
+ * leases and Stop live in its popover; warning-toned when the pool is full.
+ * Off (no Terminal, no simulator) it says so; on a static site or the
+ * hosted app it says live simulators are local only.
+ */
+function SimulatorPill({
+  ios,
+  mode,
+  hosted,
+  open,
+  onOpenChange,
+  titleOf,
+}: {
+  ios: IosLive;
+  mode: ViewerConfig["mode"];
+  hosted: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  titleOf: (screenId: string) => string;
+}) {
+  if (mode !== "live")
+    return (
+      <span
+        className="cpv-sim-pill cpv-sim-pill--muted"
+        data-testid="ios-sim-pill"
+        data-tone="static"
+        title="These iOS screens are Static Twins. Run design-kit canvas --kit on a machine with CodePress Terminal to open one live in a simulator."
+      >
+        <SmartphoneIcon />
+        <span className="cpv-sim-words">Live simulator: local only</span>
+      </span>
+    );
+  if (hosted)
+    return (
+      <span
+        className="cpv-sim-pill cpv-sim-pill--muted"
+        data-testid="ios-sim-pill"
+        data-tone="off"
+        title="This canvas was started with --no-simulators: iOS screens are Static Twins."
+      >
+        <SmartphoneIcon />
+        <span className="cpv-sim-words">Live simulator: off</span>
+      </span>
+    );
+  const status = ios.status;
+  if (!status) return null;
+  const full =
+    status.available && status.max > 0 && status.active >= status.max;
+  const tone = !status.available ? "off" : full ? "full" : "ok";
+  const mine = status.leases.some((lease) => lease.mine);
+  const label = status.available
+    ? `Simulators: ${status.active} of ${status.max} in use`
+    : `Live simulators off: ${status.message ?? ""}`;
+  return (
+    <Popover
+      label={label}
+      testId="ios-sim-pill"
+      triggerClassName={`cpv-sim-pill cpv-sim-pill--${tone}`}
+      panelClassName="cpv-sim-panel"
+      open={open}
+      onOpenChange={onOpenChange}
+      fixed
+      trigger={() =>
+        status.available ? (
+          <>
+            <span className="cpv-sim-dot" aria-hidden="true" />
+            <span className="cpv-sim-words">Simulators:</span>
+            <span className="cpv-sim-count" data-testid="ios-sim-count">
+              {status.active}/{status.max}
+            </span>
+            <span className="cpv-sim-active">active</span>
+          </>
+        ) : (
+          <>
+            <SmartphoneIcon />
+            <span className="cpv-sim-words">Live simulator: off</span>
+          </>
+        )
+      }
+    >
+      {(close) => (
+        <div className="cpv-sim-body">
+          <p className="cpv-panel-title">Simulator pool</p>
+          {status.available ? (
+            <p className="cpv-muted">
+              {status.active} of {status.max} simulators in use on this machine.
+              Agents' leases are never taken over.
+            </p>
+          ) : (
+            <p className="cpv-muted">{status.message}</p>
+          )}
+          {status.leases.length ? (
+            <ul className="cpv-sim-list" data-testid="ios-sim-leases">
+              {status.leases.map((lease, at) => (
+                <li key={`${lease.owner}-${lease.tabId ?? lease.cardId ?? at}`}>
+                  <span
+                    className={`cpv-sim-dot${lease.owner === "agent" ? " cpv-sim-dot--agent" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span className="cpv-sim-lease">
+                    <strong>{lease.deviceName}</strong>
+                    <span className="cpv-muted">
+                      {lease.owner === "agent"
+                        ? `Agent tab${lease.tabId ? ` ${lease.tabId}` : ""}`
+                        : lease.mine
+                          ? `Live here · ${lease.screenId ? titleOf(lease.screenId) : "a screen"}`
+                          : `Another canvas${lease.screenId ? ` · ${lease.screenId}` : ""}`}
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : status.available ? (
+            <p className="cpv-muted">No simulator is in use.</p>
+          ) : null}
+          {mine ? (
+            <button
+              type="button"
+              className="cpv-button cpv-button--small"
+              data-testid="ios-sim-stop-all"
+              onClick={() => {
+                ios.stopAll();
+                close();
+              }}
+            >
+              Stop live
+            </button>
+          ) : null}
+        </div>
+      )}
+    </Popover>
   );
 }

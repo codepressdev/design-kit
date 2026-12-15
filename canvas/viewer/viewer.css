@@ -1131,3 +1131,363 @@ body {
     height: 32px;
   }
 }
+
+/* ── Live iOS tiles (#31100) ─────────────────────────────────────────── */
+
+/* The bar's pool pill: green while there is room, the warning colour when
+   the pool is full, muted when live simulators are off or local only. */
+.cpv-sim-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklab, oklch(0.72 0.17 150) 45%, transparent);
+  background: color-mix(in oklab, oklch(0.72 0.17 150) 12%, transparent);
+  color: var(--cpv-foreground);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cpv-sim-pill:focus-visible {
+  outline: 2px solid var(--cpv-ring);
+  outline-offset: 1px;
+}
+
+.cpv-sim-pill--full {
+  border-color: color-mix(in oklab, var(--cpv-warning) 60%, transparent);
+  background: color-mix(in oklab, var(--cpv-warning) 14%, transparent);
+}
+
+.cpv-sim-pill--full .cpv-sim-dot {
+  background: var(--cpv-warning);
+}
+
+.cpv-sim-pill--off,
+.cpv-sim-pill--muted {
+  border-color: var(--cpv-border);
+  background: var(--cpv-muted);
+  color: var(--cpv-muted-foreground);
+  font-weight: 500;
+}
+
+.cpv-sim-pill--muted {
+  cursor: default;
+}
+
+.cpv-sim-pill .cpv-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.cpv-sim-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: oklch(0.66 0.17 150);
+}
+
+.cpv-sim-dot--agent {
+  background: var(--cpv-warning);
+}
+
+.cpv-sim-panel {
+  width: 300px;
+  padding: 10px 12px;
+}
+
+.cpv-sim-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.cpv-sim-body p {
+  margin: 0;
+}
+
+.cpv-sim-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cpv-sim-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cpv-sim-lease {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cpv-sim-lease > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The pool is full: a warning banner with View leases. */
+.cpv-banner--warn {
+  background: color-mix(
+    in oklab,
+    var(--cpv-warning) 14%,
+    var(--cpv-background)
+  );
+}
+
+/* A card's Live toggle in its side toolbar: ▶ Live, or ● Live while live. */
+.cpv-icon-button.cpv-live-button {
+  width: auto;
+  padding: 0 7px;
+  gap: 4px;
+  border: 1px solid var(--cpv-border);
+  border-radius: 999px;
+  background: var(--cpv-card);
+  color: var(--cpv-foreground);
+  font-weight: 600;
+}
+
+.cpv-live-button .cpv-icon {
+  width: 10px;
+  height: 10px;
+}
+
+.cpv-icon-button.cpv-live-button[aria-pressed="true"] {
+  border-color: oklch(0.6 0.16 150);
+  background: oklch(0.6 0.16 150);
+  color: #fff;
+}
+
+.cpv-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+/* The tile: the card's Static Twin, the simulator's frames over it. */
+.cpv-ios-tile {
+  position: relative;
+  display: block;
+  overflow: hidden;
+}
+
+.cpv-ios-tile[data-phase="live"],
+.cpv-ios-tile[data-phase="stopping"] {
+  outline: 3px solid oklch(0.6 0.16 150);
+  outline-offset: -3px;
+}
+
+.cpv-ios-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+}
+
+.cpv-ios-surface {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  cursor: pointer;
+  touch-action: none;
+  outline: none;
+  pointer-events: auto;
+}
+
+/* The tile's controls, drawn `--cpv-ios-grow` times larger as the canvas
+   zooms out, so they stay readable on screen. */
+.cpv-ios-chrome {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 2;
+  width: calc(100% / var(--cpv-ios-grow, 1));
+  height: calc(100% / var(--cpv-ios-grow, 1));
+  transform: scale(var(--cpv-ios-grow, 1));
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+.cpv-ios-bar,
+.cpv-ios-pill,
+.cpv-ios-notice {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 6px 10px;
+  border-radius: 12px;
+  font:
+    600 12px/1.3 system-ui,
+    sans-serif;
+  pointer-events: auto;
+}
+
+.cpv-ios-bar {
+  top: calc(52px / var(--cpv-ios-grow, 1));
+  background: rgb(17 24 39 / 0.88);
+  color: #fff;
+}
+
+.cpv-ios-bar-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: oklch(0.72 0.17 150);
+}
+
+.cpv-ios-bar-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cpv-ios-bar-button {
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.18);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+/* Home and Stop: icons, so the device name keeps the bar's room. */
+.cpv-ios-bar-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  padding: 0;
+}
+
+.cpv-ios-bar-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Only where a touch screen needs a second way in (the card's menu). The
+   card toolbar lays out its own buttons, so this outranks its rule. */
+.cpv-touch-only,
+.cpc-toolbar .cpc-toolbar-stack > .cpv-touch-only {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .cpv-touch-only,
+  .cpc-toolbar .cpc-toolbar-stack > .cpv-touch-only {
+    display: inline-flex;
+  }
+}
+
+.cpv-ios-bar-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.cpv-ios-pill {
+  top: calc(52px / var(--cpv-ios-grow, 1));
+  justify-content: center;
+  background: rgb(17 24 39 / 0.8);
+  color: #fff;
+}
+
+.cpv-ios-spinner {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  border: 2px solid rgb(255 255 255 / 0.35);
+  border-top-color: #fff;
+  border-radius: 999px;
+  animation: cpv-ios-spin 0.9s linear infinite;
+}
+
+@keyframes cpv-ios-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cpv-ios-spinner {
+    animation: none;
+  }
+}
+
+.cpv-ios-notice {
+  bottom: 12px;
+  border: 1px solid color-mix(in oklab, var(--cpv-warning) 60%, transparent);
+  background: color-mix(in oklab, var(--cpv-warning) 16%, #fff);
+  color: oklch(0.2 0 0);
+  font-weight: 500;
+}
+
+.cpv-ios-notice > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.cpv-ios-notice .cpv-ios-bar-button {
+  background: rgb(0 0 0 / 0.08);
+}
+
+/* Room: "Simulators: 1/4 active" on a wide bar, "Simulators: 1/4" on a
+   narrow one, "1/4" on a phone. */
+@media (max-width: 1199.98px) {
+  .cpv-sim-active {
+    display: none;
+  }
+}
+
+@media (max-width: 899.98px) {
+  .cpv-sim-words {
+    display: none;
+  }
+  .cpv-sim-pill--muted .cpv-sim-words,
+  .cpv-sim-pill--off .cpv-sim-words {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .cpv-sim-pill {
+    min-height: 36px;
+  }
+  .cpv-icon-button.cpv-live-button {
+    min-height: 36px;
+  }
+  .cpv-ios-bar-button {
+    min-height: 36px;
+  }
+  .cpv-ios-bar-icon {
+    width: 36px;
+  }
+}
