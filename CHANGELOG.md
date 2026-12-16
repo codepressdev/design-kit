@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.34.1
+
+### Patch Changes
+
+- 831a1e6: `design-kit capture stories` no longer times out on a story that shows a frame sandboxed without `allow-scripts` (a zero-JS `srcdoc` preview, for example), or a frame inside one. Such a frame runs no timer or observer callback, so the capture's wait inside it never answered and the row failed with "page stopped answering after storyRendered". The capture now skips that wait for frames that cannot run scripts: they cannot change after they load, and the host page already waits for the load. The kit output is unchanged for every other story.
+
 ## 0.34.0
 
 ### Minor Changes
