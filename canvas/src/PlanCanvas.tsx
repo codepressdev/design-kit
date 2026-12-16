@@ -482,6 +482,8 @@ type PageFocuser = (
  *  id, and by declared viewport too (#11392), so a page whose viewport
  *  changed has not measured until it measures again. */
 export type PlanCanvasController = PanZoomController<CanvasMetrics> & {
+  /** Preserve the last held view even if the controller unmounts too. */
+  rememberView?: (view: CanvasView) => void;
   pageSizes?: Record<string, PageSize>;
   setPageSizes?: Dispatch<SetStateAction<Record<string, PageSize>>>;
   measuredPages?: Record<string, true>;
@@ -660,6 +662,9 @@ export function usePlanCanvasView(
   return useMemo(
     () => ({
       ...view,
+      rememberView: (last: CanvasView) => {
+        viewForMemory.current.view = last;
+      },
       pageSizes,
       setPageSizes,
       measuredPages,
@@ -756,6 +761,11 @@ function inHiddenView(element: Element): boolean {
 interface FrameWheels {
   forwarded: boolean;
   taken: { deltaX: number; deltaY: number; zoom: boolean; at: number }[];
+}
+
+interface WheelOrigin {
+  start: ReturnType<typeof resolveView>;
+  now: ReturnType<typeof resolveView>;
 }
 
 const frameWheels = new WeakMap<HTMLIFrameElement, FrameWheels>();
@@ -1236,6 +1246,8 @@ export function PlanCanvas({
   // gesture latch: a scroll area sliding under the pointer must not start
   // scrolling in the middle of the gesture. The wheel then lands on the
   // canvas, which pans it, and a pinch there zooms as it does anywhere.
+  const wheelOrigin = useRef<WheelOrigin | null>(null);
+  const layerView = useRef(drawn);
   const wheelingTimer = useRef<number | null>(null);
   // #30016: while a pan, a wheel or a pinch moves the canvas, the live pool
   // holds still: no frame starts or is let go until it has settled for
@@ -1286,11 +1298,16 @@ export function PlanCanvas({
   const markWheeling = useCallback(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
+    wheelOrigin.current ??= {
+      start: layerView.current,
+      now: layerView.current,
+    };
     viewport.setAttribute("data-wheeling", "true");
     if (wheelingTimer.current !== null)
       window.clearTimeout(wheelingTimer.current);
     wheelingTimer.current = window.setTimeout(() => {
       wheelingTimer.current = null;
+      wheelOrigin.current = null;
       viewportRef.current?.removeAttribute("data-wheeling");
     }, wheelLatchMs);
   }, [wheelLatchMs]);
@@ -1321,6 +1338,8 @@ export function PlanCanvas({
     pinch,
     pinching,
     zooming,
+    panning,
+    commitMotion,
     viewportPoint,
     spaceHeld,
     dragging,
@@ -1373,10 +1392,14 @@ export function PlanCanvas({
     // updates (a page's refocus, a moved origin) commit it first.
     view: pageDrag ? undefined : controller.view,
     heldZoom: controller.heldZoom,
+    holdPan: active && !pageDrag,
+    onUnmountView: controller.rememberView,
     // The dotted ground follows it.
     onZoomDraw: (drawn) => {
       const viewport = viewportRef.current;
       if (!viewport || !drawn) return;
+      layerView.current = drawn;
+      if (wheelOrigin.current) wheelOrigin.current.now = drawn;
       const size = Math.max(8, 16 * drawn.scale);
       viewport.style.backgroundSize = `${size}px ${size}px`;
       viewport.style.backgroundPosition = `${drawn.x}px ${drawn.y}px`;
@@ -1384,11 +1407,16 @@ export function PlanCanvas({
     // The pages near the view mount (`twinWindow`, `mountWindow`): one
     // viewport past it on every side. A zoom that shows past that is
     // committed, so no page on screen is left unmounted.
-    zoomOutgrows: (drawn) => {
+    zoomOutgrows: (drawn, kind) => {
       const was = committedVisible.current;
       if (!was) return false;
       const now = visibleContent(drawn, drawn.scale, metrics);
       return (
+        // A host decides whether a publish resets the view from the
+        // leading page. Report a change even inside the mounted window.
+        (kind === "pan" &&
+          onPageInView !== undefined &&
+          pageInView(boxes, now) !== inViewIndex) ||
         now.x < was.x - was.width ||
         now.y < was.y - was.height ||
         now.x + now.width > was.x + 2 * was.width ||
@@ -1404,6 +1432,10 @@ export function PlanCanvas({
       sayGesture();
     }
   }, [pinching, dragging, cancelHover, sayGesture]);
+
+  useLayoutEffect(() => {
+    if (!panning && !zooming) layerView.current = drawn;
+  });
 
   // A wheel a page's bridge forwarded for the canvas.
   const panWheel = useCallback(
@@ -1677,6 +1709,10 @@ export function PlanCanvas({
   // frames come from the live pool, never the mount window or "Tap to load".
   const idOf = (page: PlanCanvasPage) => page.id ?? page.key;
   const [snapshots, setSnapshots] = useState<Record<string, TwinSnapshot>>({});
+  // The bridge and the state strip each replace the snapshot on change.
+  // Cache even an empty result, without extending the lifetime of its HTML.
+  const [visibility] = useState(() => new WeakMap<TwinSnapshot, boolean>());
+  const [bakeFailed, setBakeFailed] = useState<Record<string, string>>({});
   const onSnapshot = useCallback(
     (
       key: string,
@@ -1722,20 +1758,21 @@ export function PlanCanvas({
     const byKey = new Map(
       prunePagesRef.current.map((page) => [page.key, page]),
     );
-    setSnapshots((current) => {
-      const stale = Object.entries(current).filter(([key, snapshot]) => {
-        const page = byKey.get(key);
-        return (
-          page === undefined ||
-          page.html === undefined ||
-          snapshot.source !== page.html
-        );
-      });
-      if (stale.length === 0) return current;
-      const next = { ...current };
-      for (const [key] of stale) delete next[key];
+    function prune<T>(
+      current: Record<string, T>,
+      source: (value: T) => PlanCanvasPage["html"],
+    ) {
+      let next = current;
+      for (const [key, value] of Object.entries(current)) {
+        const html = byKey.get(key)?.html;
+        if (html !== undefined && html === source(value)) continue;
+        if (next === current) next = { ...current };
+        delete next[key];
+      }
       return next;
-    });
+    }
+    setSnapshots((current) => prune(current, (snapshot) => snapshot.source));
+    setBakeFailed((current) => prune(current, (html) => html));
   }, [finalPages, scratchpadPages, scratchpadOpen]);
   // #30658: a state chosen in a page's strip is drawn on its twin at once
   // (its frame, when it has one, is switched as well, and says its DOM
@@ -2161,32 +2198,37 @@ export function PlanCanvas({
   // drawn from that; until then the twin is its HTML's. A page live, or with
   // a DOM a frame of it said, is not baked; the page being baked waits for
   // a settled one. Keyed by the HTML that failed, so a new publish is baked.
-  const [bakeFailed, setBakeFailed] = useState<Record<string, string>>({});
   const [bakingKey, setBakingKey] = useState<string | null>(null);
-  const needsBake = pages.map((page, index) => {
-    if (typeof page.html !== "string" || !runsScriptsOf(page.html, keyOfHtml))
+  const bakingIndex = pages.findIndex((page) => page.key === bakingKey);
+  // Do not inspect any snapshots while the pool and baker are frozen.
+  const needsBake = (page: PlanCanvasPage, index: number) => {
+    if (
+      typeof page.html !== "string" ||
+      bakeFailed[page.key] === page.html ||
+      !twinWanted[index] ||
+      livePool[index] ||
+      !runsScriptsOf(page.html, keyOfHtml)
+    )
       return false;
     const snapshot = snapshotOf(page);
-    const baked =
-      snapshot !== null &&
-      snapshot !== undefined &&
-      twinDrawsSomething(snapshot.html) &&
-      (snapshot.settled === true || page.key !== bakingKey);
-    return (
-      bakeFailed[page.key] !== page.html &&
-      !baked &&
-      twinWanted[index] === true &&
-      !livePool[index]
-    );
-  });
-  const bakingIndex = pages.findIndex((page) => page.key === bakingKey);
-  if (!frozen && (bakingIndex < 0 || !needsBake[bakingIndex])) {
+    if (!snapshot || (index === bakingIndex && !snapshot.settled)) return true;
+    let draws = visibility.get(snapshot);
+    if (draws === undefined) {
+      draws = twinDrawsSomething(snapshot.html);
+      visibility.set(snapshot, draws);
+    }
+    return !draws;
+  };
+  if (
+    !frozen &&
+    (bakingIndex < 0 || !needsBake(pages[bakingIndex]!, bakingIndex))
+  ) {
     const centre = {
       x: visible.x + visible.width / 2,
       y: visible.y + visible.height / 2,
     };
-    const next = needsBake
-      .map((on, index) => ({ on, index }))
+    const next = pages
+      .map((page, index) => ({ on: needsBake(page, index), index }))
       .filter(({ on }) => on)
       .sort(
         (a, b) =>
@@ -2204,6 +2246,11 @@ export function PlanCanvas({
   }
   // Keyed by the HTML that failed: a new publish is baked again.
   const onBakeFailed = useCallback((key: string, html: string) => {
+    setSnapshots((current) => {
+      if (current[key]?.source !== html) return current;
+      const { [key]: _failed, ...rest } = current;
+      return rest;
+    });
     setBakeFailed((current) =>
       current[key] === html ? current : { ...current, [key]: html },
     );
@@ -2278,6 +2325,9 @@ export function PlanCanvas({
     lastPointer.current = { x: clientX, y: clientY };
   }, []);
   settlePointerRef.current = () => {
+    // The pool timer can fire before the transform settles. Hit-test the
+    // page under the pointer in the final view.
+    commitMotion(true);
     const at = lastPointer.current;
     if (at) pointAt(at.x, at.y);
   };
@@ -2326,7 +2376,7 @@ export function PlanCanvas({
   const inView = inViewPage ? (inViewPage.id ?? inViewPage.key) : null;
   const onPageInViewRef = useRef(onPageInView);
   onPageInViewRef.current = onPageInView;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (laidOut) onPageInViewRef.current?.(inView);
   }, [laidOut, inView]);
   // #31248: every page with any of its box in view, as one key so the
@@ -2723,7 +2773,7 @@ export function PlanCanvas({
     nudge,
     settled,
     request: onLoaded,
-  } = useTransformNudge(viewKey, pinching || zooming);
+  } = useTransformNudge(viewKey, pinching || zooming || panning);
 
   const dotsImage = "radial-gradient(currentColor 1px, transparent 1.5px)";
   const drawnScale = drawn.scale * (nudge && chromium ? 1.0001 : 1);
@@ -2770,6 +2820,10 @@ export function PlanCanvas({
       onPointerUp={touch ? undefined : endDrag}
       onPointerCancel={touch ? undefined : endDrag}
       onDoubleClick={onDoubleClick}
+      onClickCapture={() => {
+        // Momentum can queue another pan between pointer-down and click.
+        if (wheelOrigin.current) commitMotion(true);
+      }}
       onPointerDownCapture={(event) => {
         pressStart.current = { x: event.clientX, y: event.clientY };
       }}
@@ -2815,8 +2869,8 @@ export function PlanCanvas({
           ? { touchAction: pinching ? "none" : "pan-x pan-y" }
           : {
               backgroundImage: dotsImage,
-              // #30796: a zoom drawn ahead of the view draws these itself.
-              ...(zooming
+              // #30796: a held pan or zoom draws these itself.
+              ...(zooming || panning
                 ? {}
                 : {
                     backgroundSize: `${dots}px ${dots}px`,
@@ -2835,9 +2889,9 @@ export function PlanCanvas({
             : {
                 width: layout.width,
                 height: layout.height,
-                // #30796: a wheel or gesture zoom draws the transform itself
+                // #30796: a held pan or zoom draws the transform itself
                 // until it settles (`usePanZoomInput`).
-                ...(zooming
+                ...(zooming || panning
                   ? {}
                   : {
                       transform: `translate(${drawn.x}px, ${drawn.y}px) scale(${drawnScale})`,
@@ -2945,7 +2999,9 @@ export function PlanCanvas({
             kitGroups={kitGroupsOf(twinHtml[index] ?? null, keyOfHtml)}
             onKitState={onKitState}
             baking={twinBacked[index] === true && bakingIndex === index}
-            onBakeFailed={onBakeFailed}
+            // While frozen even a completed bake stays mounted. Let the
+            // baker inspect its snapshot before restarting the deadline.
+            onBakeFailed={frozen ? undefined : onBakeFailed}
             onSnapshot={onSnapshot}
             pendingTap={
               pendingTap && pendingTap.id === (page.id ?? page.key)
@@ -2992,6 +3048,7 @@ export function PlanCanvas({
             coarse={touch}
             onToolbarSize={onToolbarSize}
             onPress={pressPage}
+            wheelOrigin={touch ? undefined : wheelOrigin}
             onWheel={panWheel}
             onGesture={gesture}
             onPinch={pinch}
@@ -3282,6 +3339,7 @@ function CanvasPage({
   coarse = false,
   onToolbarSize,
   onPress,
+  wheelOrigin,
   onWheel,
   onGesture,
   onPinch,
@@ -3448,6 +3506,7 @@ function CanvasPage({
   onToolbarSize?: (id: string, height: number) => void;
   /** #25494: the page was clicked: its box, its label, or inside its frame. */
   onPress?: (id: string) => void;
+  wheelOrigin?: MutableRefObject<WheelOrigin | null>;
   onWheel: (input: {
     deltaX: number;
     deltaY: number;
@@ -3465,6 +3524,7 @@ function CanvasPage({
   viewportPoint: (clientX: number, clientY: number) => { x: number; y: number };
 }) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const latchedPress = useRef<{ x: number; y: number } | null>(null);
   const onPressRef = useRef(onPress);
   onPressRef.current = onPress;
   const pressId = page.id ?? page.key;
@@ -3473,7 +3533,8 @@ function CanvasPage({
   const [frameKitGroups, setFrameKitGroups] = useState<PlanKitGroup[] | null>(
     null,
   );
-  const kitStrip = switchableKitGroups(frameKitGroups ?? kitGroups);
+  const groups = frameKitGroups ?? kitGroups;
+  const kitStrip = useMemo(() => switchableKitGroups(groups), [groups]);
   const pageRef = useRef(page);
   pageRef.current = page;
   const onKitStateRef = useRef(onKitState);
@@ -3673,8 +3734,10 @@ function CanvasPage({
   onPointerAtRef.current = onPointerAt;
   const bakingRef = useRef(baking);
   bakingRef.current = baking;
-  // #30016: how many not-yet-settled snapshots the page being baked has
-  // said: each gives its bake its full time again.
+  // Invalidate a due deadline in the message handler itself, before React
+  // gets a chance to render the snapshot and retire the baker.
+  const bakeRevision = useRef(0);
+  const bakeDeadline = useRef<number | null>(null);
   const [bakeHeard, setBakeHeard] = useState(0);
   const pressIdRef = useRef(pressId);
   pressIdRef.current = pressId;
@@ -3890,10 +3953,15 @@ function CanvasPage({
         setFrameKitGroups(message.groups);
         return;
       }
-      if (message.type === "press") {
+      // A live replay already pressed its page box. Handle its frame use
+      // just like a native click, without notifying the host a second time.
+      if (
+        message.type === "press" ||
+        (message.type === "replayed" && message.step === 0 && message.hit)
+      ) {
         interactedRef.current = true;
         proxyRef.current.frameUsed();
-        onPressRef.current?.(pressId);
+        if (message.type === "press") onPressRef.current?.(pressId);
         // Used, in a frame the person sees: the frame is the page now, at
         // its own size. (A replayed tap's press comes before its frame is
         // shown: the floor stays until the frame's own size reaches it.)
@@ -3946,8 +4014,10 @@ function CanvasPage({
         }
         // A page being baked that is still settling has its full time again
         // from what it last said (it settles at most SETTLE_MAX after load).
-        if (bakingRef.current && message.settled !== true)
-          setBakeHeard((count) => count + 1);
+        if (bakingRef.current) {
+          if (!message.settled) bakeDeadline.current = null;
+          setBakeHeard(++bakeRevision.current);
+        }
         return;
       }
       if (message.type === "restored") {
@@ -4012,18 +4082,26 @@ function CanvasPage({
         onPinch("end", pinchRef);
         return;
       }
-      // A point in the page is a point in its frame, drawn at the canvas's
-      // scale.
       const rect = frame.getBoundingClientRect();
       const ratio = frame.offsetWidth > 0 ? rect.width / frame.offsetWidth : 1;
-      const point = viewportPoint(
-        rect.left + message.clientX * ratio,
-        rect.top + message.clientY * ratio,
-      );
+      const clientX = rect.left + message.clientX * ratio;
+      const clientY = rect.top + message.clientY * ratio;
+      const at = viewportPoint(clientX, clientY);
+      let point = at;
+      // The latch disables frame hit testing. Already queued wheels (even
+      // from another frame) measured their points before the pan was drawn.
+      const origin = message.type === "wheel" && wheelOrigin?.current;
+      if (origin) {
+        const { start, now } = origin;
+        point = {
+          x: start.x + ((at.x - now.x) * start.scale) / now.scale,
+          y: start.y + ((at.y - now.y) * start.scale) / now.scale,
+        };
+      }
       if (message.type !== "pinch")
         onPointerAtRef.current?.(
-          rect.left + message.clientX * ratio,
-          rect.top + message.clientY * ratio,
+          clientX + point.x - at.x,
+          clientY + point.y - at.y,
         );
       if (message.type === "pinch") {
         // The page measured this step in the frame as it is drawn now: it
@@ -4078,6 +4156,7 @@ function CanvasPage({
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, [
+    wheelOrigin,
     onWheel,
     onGesture,
     onPinch,
@@ -4092,15 +4171,29 @@ function CanvasPage({
   // after its frame loaded (four times that before), and after each DOM it
   // says that is not yet settled, to say a settled DOM. Counted from the
   // frame's own load, not its first size: the bridge settles after load.
-  useEffect(() => {
-    if (!baking || !mounted) return;
-    void bakeHeard;
+  useLayoutEffect(() => {
+    bakeDeadline.current = null;
+  }, [
+    baking,
+    mounted,
+    frameLoaded,
+    fallbackMs,
+    onBakeFailed,
+    page.key,
+    page.html,
+  ]);
+  useLayoutEffect(() => {
+    if (!baking || !mounted || !onBakeFailed) return;
     const html = page.html;
+    // A settled but empty snapshot cannot extend the deadline indefinitely.
+    const now = Date.now();
+    bakeDeadline.current ??= now + (frameLoaded ? fallbackMs : fallbackMs * 4);
     const timer = setTimeout(
       () => {
-        if (typeof html === "string") onBakeFailed?.(page.key, html);
+        if (bakeRevision.current === bakeHeard && typeof html === "string")
+          onBakeFailed(page.key, html);
       },
-      frameLoaded ? fallbackMs : fallbackMs * 4,
+      Math.max(0, bakeDeadline.current - now),
     );
     return () => clearTimeout(timer);
   }, [
@@ -4147,6 +4240,7 @@ function CanvasPage({
   }, [measuring, sizeKey, onMeasured]);
   const ref = useCallback((frame: HTMLIFrameElement | null) => {
     if (frame !== frameRef.current) {
+      latchedPress.current = null;
       bridgeSent.current = false;
       sentTap.current = null;
       clipOwnsScroll.current = false;
@@ -4174,6 +4268,7 @@ function CanvasPage({
     }
   }, []);
   const onFrameLoad = useCallback(() => {
+    latchedPress.current = null;
     setRevealed(true);
     setFrameLoaded(true);
     startBridge();
@@ -4452,13 +4547,58 @@ function CanvasPage({
       // (`twinAccess`).
       {...boxAccess}
       // Clicks on a page are the page's; this keeps them off the canvas's drag.
-      onPointerDown={(event) => event.stopPropagation()}
+      onPointerDown={(event) => {
+        event.stopPropagation();
+        // The wheel latch keeps a live frame out of hit testing for 200 ms.
+        // Remember only presses that fell through it onto the bare page box.
+        latchedPress.current =
+          showing &&
+          frameRef.current &&
+          event.target === event.currentTarget &&
+          event.button === 0 &&
+          event.currentTarget.closest("[data-wheeling]")
+            ? { x: event.clientX, y: event.clientY }
+            : null;
+      }}
+      onPointerCancel={() => {
+        latchedPress.current = null;
+      }}
       onDoubleClick={(event) => event.stopPropagation()}
       // #25494: a click on the page's box or label (its frame's layer too,
       // through the portal) is this page's, never the empty canvas's.
       onClick={(event) => {
         event.stopPropagation();
-        onPress?.(page.id ?? page.key);
+        // A direct frame may have no bridge. The box owns this press.
+        onPress?.(pressId);
+        const frame = frameRef.current;
+        const down = latchedPress.current;
+        latchedPress.current = null;
+        if (
+          !down ||
+          !frame?.contentWindow ||
+          !showing ||
+          event.target !== event.currentTarget ||
+          Math.hypot(event.clientX - down.x, event.clientY - down.y) > 4
+        )
+          return;
+        const rect = frame.getBoundingClientRect();
+        if (
+          down.x < rect.left ||
+          down.x >= rect.right ||
+          down.y < rect.top ||
+          down.y >= rect.bottom
+        )
+          return;
+        const ratio = frame.offsetWidth / rect.width;
+        // Step zero delivers the live click without a second host press.
+        frame.contentWindow.postMessage(
+          planReplayTap(
+            (down.x - rect.left) * ratio,
+            (down.y - rect.top) * ratio,
+            0,
+          ),
+          "*",
+        );
       }}
       data-linked={linked || undefined}
       // `cpc-bg-background`: the box is drawn in the canvas's background
@@ -4966,18 +5106,19 @@ function KitStateStrip({
   const activeRef = useRef<Map<string, string | null> | null>(null);
   // Which ends of the pills are cut off, for a fade there.
   const [cut, setCut] = useState({ start: false, end: false });
+  const look = useCallback(() => {
+    const strip = scrollRef.current;
+    if (!strip) return;
+    const max = strip.scrollWidth - strip.clientWidth;
+    const start = strip.scrollLeft > 1;
+    const end = max > 1 && strip.scrollLeft < max - 1;
+    setCut((was) =>
+      was.start === start && was.end === end ? was : { start, end },
+    );
+  }, []);
   useLayoutEffect(() => {
     const strip = scrollRef.current;
     if (!strip) return;
-    const look = () => {
-      const max = strip.scrollWidth - strip.clientWidth;
-      const start = strip.scrollLeft > 1;
-      const end = max > 1 && strip.scrollLeft < max - 1;
-      setCut((was) =>
-        was.start === start && was.end === end ? was : { start, end },
-      );
-    };
-    look();
     // A wheel over pills that do not all fit moves them, any way it turns
     // (the canvas leaves it alone: `kitStripTakesWheel`).
     const onWheel = (event: WheelEvent) => {
@@ -4987,6 +5128,20 @@ function KitStateStrip({
       kitStripWheels.add(event);
       strip.scrollLeft += delta;
     };
+    strip.addEventListener("scroll", look, { passive: true });
+    strip.addEventListener("wheel", onWheel, { passive: false });
+    const observer =
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(look);
+    observer?.observe(strip);
+    return () => {
+      strip.removeEventListener("scroll", look);
+      strip.removeEventListener("wheel", onWheel);
+      observer?.disconnect();
+    };
+  }, [look]);
+  useLayoutEffect(() => {
+    const strip = scrollRef.current;
+    if (!strip) return;
     // #30659: a state just chosen is brought into view, whoever chose it
     // (its pill, or the host's `kitState`, such as a kit canvas's Global
     // State); on a strip's first draw, a group not in its first state is.
@@ -5019,19 +5174,9 @@ function KitStateStrip({
         strip.scrollLeft = Math.max(0, left - room);
       else if (right + room > strip.scrollLeft + strip.clientWidth)
         strip.scrollLeft = right + room - strip.clientWidth;
-      look();
     }
-    strip.addEventListener("scroll", look, { passive: true });
-    strip.addEventListener("wheel", onWheel, { passive: false });
-    const observer =
-      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(look);
-    observer?.observe(strip);
-    return () => {
-      strip.removeEventListener("scroll", look);
-      strip.removeEventListener("wheel", onWheel);
-      observer?.disconnect();
-    };
-  }, [groups]);
+    look();
+  }, [groups, look]);
   return (
     <div
       role="group"

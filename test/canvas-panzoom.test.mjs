@@ -122,6 +122,11 @@ test("a pan stops with the content's ends at their room, or whole in view", () =
   assert.deepEqual([far.x, far.y], [800 - 16 - 1600, 600 - 16 - 800]);
   const near = image.panBy(far, m, 1e6, 1e6);
   assert.deepEqual([near.x, near.y], [16, 16]);
+  // Reversing within a frame moves back from the bound, even when the
+  // sum of the two deltas would still be past it.
+  const reversed = image.panBy(far, m, 80, 35);
+  assert.deepEqual([reversed.x, reversed.y], [far.x + 80, far.y + 35]);
+  assert.notDeepEqual(reversed, image.panBy(zoomed, m, -1e6 + 80, -1e6 + 35));
   // Smaller than the view: it stays whole inside it.
   const small = metrics(200, 100);
   const placed = image.zoomTo(FIT, small, 1, { x: 400, y: 300 });

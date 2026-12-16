@@ -94,6 +94,7 @@ function Host({ config }) {
       <PlanCanvas
         pages={pages}
         view={view}
+        onPressPage={(id) => window.__presses.push(id)}
         desktopLivePool={config.pool}
         coarsePointer={config.touch}
         touchLiveBudget={config.budget}
@@ -167,6 +168,7 @@ async function open(browser, options) {
   });
   await context.addInitScript(() => {
     if (window !== window.top) return;
+    window.__presses = [];
     window.__messages = [];
     window.addEventListener("message", (event) => {
       const data = event.data;
@@ -276,6 +278,75 @@ test("Chromium: a click on a live plan frame's /dashboard link keeps the frame o
     await frame.locator("#opened").waitFor({ state: "visible" });
     assert.equal(await frame.locator("#closed").isVisible(), false);
     await stillOnPlan(page, "plan", requests, responses);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Chromium: a wheel latch delivers one click to a scrolled live page before its next snapshot", async () => {
+  const browser = await chromium.launch();
+  try {
+    const { page } = await open(browser, {
+      viewport: { width: 1280, height: 800 },
+    });
+    await mount(page, {
+      pool: 2,
+      pages: [page300("plan", 0), page300("other", 1000)],
+    });
+    await page.waitForSelector('[data-page-key="plan"][data-revealed="true"]');
+    const frame = await frameOf(page, "plan");
+    // Hold both the scroll snapshot debounce and the wheel latch.
+    await page.clock.install({ time: new Date("2026-06-01T00:00:00Z") });
+    await page.clock.pauseAt(new Date("2026-06-01T00:00:05Z"));
+    assert.equal(
+      await frame.evaluate(() => {
+        document.documentElement.style.overflow = "auto";
+        document.body.style.height = "2000px";
+        // A click can land on a vector icon inside the control.
+        const kit = document.querySelector("#kit");
+        kit.innerHTML =
+          '<svg width="80" height="40"><rect width="80" height="40"/></svg>';
+        window.__clicks = 0;
+        kit.addEventListener("click", () => window.__clicks++);
+        window.scrollTo(0, 60);
+        return window.scrollY;
+      }),
+      60,
+    );
+    await page.evaluate(() => {
+      document.querySelector('[data-testid="plan-canvas"]').dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaY: 10,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await page.clock.runFor(17);
+    const target = await frame.locator("#kit rect").boundingBox();
+    assert.ok(target);
+    const x = target.x + target.width / 2,
+      y = target.y + target.height / 2;
+    assert.equal(
+      await page.evaluate(
+        ([x, y]) => document.elementFromPoint(x, y)?.dataset.testid,
+        [x, y],
+      ),
+      "plan-canvas-page",
+    );
+    await page.mouse.click(x, y);
+    await page.clock.resume();
+    await page.waitForFunction(
+      () =>
+        window.__messages.some(
+          (message) => message.type === "cp-plan-replayed",
+        ),
+      null,
+      { timeout: 5000 },
+    );
+    assert.equal(await frame.locator("#opened").isVisible(), true);
+    assert.equal(await frame.evaluate(() => window.__clicks), 1);
+    assert.deepEqual(await page.evaluate(() => window.__presses), ["plan"]);
   } finally {
     await browser.close();
   }

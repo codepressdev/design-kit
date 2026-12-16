@@ -1041,8 +1041,8 @@ function runTwinBridge(options = {}) {
     removeEventListener: () => {},
     dispatchEvent: () => {},
     scrollTo: (x, y) => scrolled.push([x, y]),
-    scrollX: 0,
-    scrollY: 0,
+    scrollX: options.scrollX ?? 0,
+    scrollY: options.scrollY ?? 0,
     innerHeight: 100,
     matchMedia: () => ({ matches: false }),
     MouseEvent: class {
@@ -1149,6 +1149,15 @@ test("the bridge says its DOM only once the canvas asks, then restores state and
     ),
     { type: "cp-plan-replayed", step: 7, hit: true },
   );
+});
+
+test("a live click during a wheel pan uses the frame viewport even before its scroll snapshot arrives", () => {
+  const bridge = runTwinBridge({ scrollX: 12, scrollY: 64 });
+  bridge.hear(planReplayTap(30, 40, 0));
+  assert.deepEqual([...bridge.clicked], ["mousedown", "mouseup", "click"]);
+  // A promoted twin still replays a document point.
+  bridge.hear(planReplayTap(42, 104, 1));
+  assert.equal(bridge.clicked.filter((name) => name === "click").length, 2);
 });
 
 test("the bridge's answers to a proxy carry back the id its begin or end had (#30096)", () => {

@@ -72,7 +72,7 @@ export interface PanZoomController<M extends PanZoomMetrics> {
    *  not yet say: the next `update` starts from it. Absent (a controller
    *  made by hand), the canvas keeps its own. */
   pendingScroll?: MutableRefObject<PanZoomScroll | null>;
-  /** #30796: a wheel or gesture zoom drawn but not yet committed, set by
+  /** #30796: a pan or zoom drawn but not yet committed, set by
    *  `usePanZoomInput` while it holds one: the next `update` commits it
    *  first, so every update starts from the view drawn. Absent (a controller
    *  made by hand), the canvas commits each zoom step as it comes. */
@@ -107,7 +107,7 @@ export function usePanZoomView<M extends PanZoomMetrics>(
   }
   const update = useCallback<PanZoomUpdate<M>>(
     (next) => {
-      // A zoom drawn but not yet committed is where the canvas is now: it is
+      // A pan or zoom drawn but not yet committed is where the canvas is now: it is
       // committed first, and this update is queued after it (#30796).
       const held = heldZoom.current;
       heldZoom.current = null;
@@ -224,13 +224,13 @@ export type PanZoomPinch = (
 ) => void;
 
 /**
- * How long a ⌘/Ctrl-wheel or WebKit gesture zoom drawn by the content's
- * transform waits with no more zoom before its view is committed (#30796).
+ * How long a transform-drawn pan or zoom waits for more input before committing.
  */
 export const ZOOM_SETTLE_MS = 150;
 
-/** A wheel or gesture zoom drawn but not yet committed (#30796). */
-interface ZoomState {
+/** One fine-pointer gesture owns the transform until it commits. */
+interface HeldView {
+  kind: "pan" | "zoom";
   /** The committed view it started from (or was last committed at), and
    *  the one before a commit made mid-zoom, until that commit renders. */
   base: PanZoomView;
@@ -299,7 +299,9 @@ interface PinchState {
  * zoom did not make (a new publish, an update queued before
  * it) wins over one still drawn. The caller
  * leaves `transform` out of the content's style while `zooming`, as it does
- * while `pinching`.
+ * while `pinching`. With `holdPan`, a wheel or drag pan uses the same
+ * transform and window check. A change between pan and zoom commits the
+ * previous gesture first. Pan preserves the controller's Fit rules.
  *
  * From the first finger down on the canvas itself, the viewport carries
  * `data-touching`, which the caller uses to keep frames inside it from
@@ -321,6 +323,8 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
   onPinchDraw,
   view,
   heldZoom,
+  holdPan = false,
+  onUnmountView,
   onZoomDraw,
   zoomOutgrows,
 }: {
@@ -350,12 +354,21 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
   /** The controller's `heldZoom`: required with `view` for a zoom to be held,
    *  so the host's own updates commit it before they read the view. */
   heldZoom?: MutableRefObject<(() => void) | null>;
-  /** Each frame a wheel or gesture zoom draws, with the view drawn (resolved),
+  /** Also draw wheel and drag pans through the held zoom's transform,
+   *  draw callback and window check. Leave React's transform off while
+   *  `panning` as well as while `zooming`. */
+  holdPan?: boolean;
+  /** A final held view for a host that unmounts along with this canvas. */
+  onUnmountView?: (view: PanZoomView) => void;
+  /** Each frame a held pan or zoom draws, with the view drawn (resolved),
    *  for what else follows it; null once it is committed or dropped. */
   onZoomDraw?: (view: { scale: number; x: number; y: number } | null) => void;
-  /** Whether the zoom drawn now shows more than the canvas rendered for: it
+  /** Whether the view drawn now shows more than the canvas rendered for: it
    *  is committed at once and goes on from there. */
-  zoomOutgrows?: (view: { scale: number; x: number; y: number }) => boolean;
+  zoomOutgrows?: (
+    view: { scale: number; x: number; y: number },
+    kind: "pan" | "zoom",
+  ) => boolean;
 }) {
   const touchRef = useRef(touch);
   touchRef.current = touch;
@@ -379,25 +392,25 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
   const touchesRef = useRef(0);
   const [pinching, setPinching] = useState(false);
 
-  // #30796: a wheel or gesture zoom drawn but not yet committed.
+  // #30796: the transform can be ahead of the controller during input.
   const viewRef = useRef(view);
   viewRef.current = view;
   const onZoomDrawRef = useRef(onZoomDraw);
   onZoomDrawRef.current = onZoomDraw;
   const zoomOutgrowsRef = useRef(zoomOutgrows);
   zoomOutgrowsRef.current = zoomOutgrows;
-  const zoomRef = useRef<ZoomState | null>(null);
-  const [zooming, setZooming] = useState(false);
+  const motionRef = useRef<HeldView | null>(null);
+  const [motion, setMotion] = useState<HeldView["kind"] | null>(null);
   const heldZoomRef = useRef(heldZoom);
   heldZoomRef.current = heldZoom;
-  // What the controller's `update` calls to commit a held zoom first.
+  // What the controller's `update` calls to commit a held view first.
   const commitHeldRef = useRef<() => void>(() => {});
-  /** Stops the controller's `update` committing this zoom first. */
+  /** Stops the controller's `update` committing this view first. */
   const releaseHeld = useCallback(() => {
     const slot = heldZoomRef.current;
     if (slot?.current === commitHeldRef.current) slot.current = null;
   }, []);
-  /** Updates the view for the held zoom itself, without committing it. */
+  /** Updates the view for the held motion itself, without committing it. */
   const updateHeld = useCallback(
     (next: (current: PanZoomView) => PanZoomView) => {
       const slot = heldZoomRef.current;
@@ -409,9 +422,9 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
     [update],
   );
 
-  /** Draws a held zoom on the content's transform. */
-  const paintZoom = useCallback(
-    (state: ZoomState) => {
+  /** Draws a held view on the content's transform. */
+  const paintHeld = useCallback(
+    (state: HeldView) => {
       const content = contentRef?.current;
       const m = metricsRef.current;
       if (!content || !m) return null;
@@ -423,21 +436,21 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
     [ops, contentRef],
   );
 
-  /** Ends a held zoom: its last view drawn, then committed (once, with every
+  /** Ends a held gesture: its last view drawn, then committed (once, with every
    *  update queued after it starting from it). `sync` commits it before the
    *  call returns, for input whose own handler reads the view next. */
-  const commitZoom = useCallback(
+  const commitMotion = useCallback(
     (sync = false) => {
-      const state = zoomRef.current;
+      const state = motionRef.current;
       if (!state) return;
       if (state.frame !== null) cancelAnimationFrame(state.frame);
       if (state.timer !== null) clearTimeout(state.timer);
-      zoomRef.current = null;
+      motionRef.current = null;
       releaseHeld();
-      paintZoom(state);
+      paintHeld(state);
       onZoomDrawRef.current?.(null);
       const next = state.view;
-      // Only onto the view the zoom started from: an update queued before
+      // Only onto the view the gesture started from: an update queued before
       // it and not yet rendered (the host's own) wins, as a render of it
       // would have dropped the zoom.
       const { base, prior } = state;
@@ -445,20 +458,24 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
         updateHeld((current) =>
           current === base || current === prior ? next : current,
         );
-        setZooming(false);
+        setMotion(null);
       };
       if (sync) flushSync(commit);
       else commit();
     },
-    [paintZoom, releaseHeld, updateHeld],
+    [paintHeld, releaseHeld, updateHeld],
   );
 
-  /** Moves the held zoom (starting one from the committed view): drawn at
-   *  the next frame, committed once no more comes for `ZOOM_SETTLE_MS`.
-   *  False when zoom is not drawn here (on a touch screen, with no view or
-   *  content, or no frames), and the caller commits each step itself. */
-  const holdZoom = useCallback(
-    (next: (current: PanZoomView, metrics: M) => PanZoomView) => {
+  /** Apply each step in order (bounds matter on reversal), drawing once
+   *  per frame. Switching gestures commits the previous step first. */
+  const holdMotion = useCallback(
+    (
+      kind: HeldView["kind"],
+      next: (current: PanZoomView, metrics: M) => PanZoomView,
+    ) => {
+      if (motionRef.current && motionRef.current.kind !== kind)
+        commitMotion(true);
+      if (kind === "pan" && !holdPan) return false;
       const committed = viewRef.current;
       const m = metricsRef.current;
       if (
@@ -470,53 +487,56 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
         typeof requestAnimationFrame === "undefined"
       )
         return false;
-      let state = zoomRef.current;
+      let state = motionRef.current;
       if (!state) {
         // A zoom from Fit is the person leaving Fit: the committed view says
         // so at once, in the render that starts the zoom (the same place,
         // drawn the same), so a host's "unless the person moved it" check
         // (a link's page still to show) sees the move now, not at settle.
-        const from = committed.fit
-          ? { ...ops.resolveView(committed, m), fit: false }
-          : committed;
+        const from =
+          kind === "zoom" && committed.fit
+            ? { ...ops.resolveView(committed, m), fit: false }
+            : committed;
         state = {
+          kind,
           base: from,
-          prior: null,
+          prior: from === committed ? null : committed,
           view: from,
           frame: null,
           timer: null,
         };
-        zoomRef.current = state;
+        motionRef.current = state;
         heldZoomRef.current.current = commitHeldRef.current;
         if (from !== committed)
           updateHeld((current) => (current === committed ? from : current));
-        setZooming(true);
+        setMotion(kind);
       }
       state.view = next(state.view, m);
       const held = state;
       if (held.timer !== null) clearTimeout(held.timer);
       held.timer = setTimeout(() => {
         held.timer = null;
-        if (zoomRef.current === held) commitZoom(true);
+        if (motionRef.current === held) commitMotion(true);
       }, ZOOM_SETTLE_MS);
       if (held.frame === null)
         held.frame = requestAnimationFrame(() => {
           held.frame = null;
-          if (zoomRef.current !== held) return;
-          const drawn = paintZoom(held);
-          // Past what the canvas rendered for: committed now, and the zoom
-          // goes on from the view committed.
-          if (drawn && zoomOutgrowsRef.current?.(drawn)) {
+          if (motionRef.current !== held) return;
+          const drawn = paintHeld(held);
+          // Mount the incoming window before the browser paints this frame.
+          if (drawn && zoomOutgrowsRef.current?.(drawn, held.kind)) {
             const at = held.view;
             const from = held.base;
             held.prior = from;
             held.base = at;
-            updateHeld((current) => (current === from ? at : current));
+            flushSync(() =>
+              updateHeld((current) => (current === from ? at : current)),
+            );
           }
         });
       return true;
     },
-    [ops, contentRef, commitZoom, paintZoom, updateHeld],
+    [ops, contentRef, commitMotion, paintHeld, updateHeld, holdPan],
   );
 
   const viewportPoint = useCallback(
@@ -525,6 +545,15 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
       return { x: clientX - (rect?.left ?? 0), y: clientY - (rect?.top ?? 0) };
     },
     [viewportRef],
+  );
+
+  const pan = useCallback(
+    (dx: number, dy: number) => {
+      const step = (current: PanZoomView, m: M) =>
+        ops.panBy(current, m, dx, dy);
+      if (!holdMotion("pan", step)) update(step);
+    },
+    [ops, holdMotion, update],
   );
 
   const wheel = useCallback(
@@ -544,15 +573,12 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
             ops.resolveView(current, m).scale * wheelZoomFactor(dy),
             input.point,
           );
-        if (!holdZoom(step)) update(step);
+        if (!holdMotion("zoom", step)) update(step);
       } else if (!touchRef.current) {
-        // On a touch screen the canvas scrolls itself. A zoom still drawn
-        // is committed first, so the pan starts from it.
-        commitZoom();
-        update((current, m) => ops.panBy(current, m, -dx, -dy));
+        pan(-dx, -dy);
       }
     },
-    [ops, update, viewportRef, holdZoom, commitZoom],
+    [ops, update, viewportRef, holdMotion, pan],
   );
 
   const gesture = useCallback(
@@ -564,8 +590,9 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
         return;
       }
       if (phase === "start") {
+        if (motionRef.current?.kind === "pan") commitMotion(true);
         // From the scale drawn now, a zoom still held here included.
-        const held = zoomRef.current;
+        const held = motionRef.current;
         const m = metricsRef.current;
         gestureRef.current = {
           startScale:
@@ -581,9 +608,9 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
       if (!started) return;
       const step = (current: PanZoomView, m: M) =>
         ops.zoomTo(current, m, started.startScale * scale, point);
-      if (!holdZoom(step)) update(step);
+      if (!holdMotion("zoom", step)) update(step);
     },
-    [ops, update, holdZoom],
+    [ops, update, holdMotion, commitMotion],
   );
 
   const drawPinch = useCallback(() => {
@@ -689,38 +716,53 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
   // React may write the content's style while a pinch is drawn (the caller
   // drops its own transform as the pinch starts): the pinch's is put back
   // before the paint. Each render: React may write it on any. It sets
-  // state only when a held zoom is dropped, which holds no zoom after.
+  // state only when a held gesture ends.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
     if (pinchRef.current) drawPinch();
-    // #30796: the same for a held zoom. A view it did not make (a new
-    // publish, the host's own) wins: the zoom is dropped, and React's
-    // transform stands once `zooming` is off.
-    const held = zoomRef.current;
+    // A new publish or another external replacement wins over the held view.
+    const held = motionRef.current;
     if (!held) return;
     // A render before its own commit's still shows the view before it.
     const ours =
       viewRef.current === held.base || viewRef.current === held.prior;
     if (viewRef.current === held.base) held.prior = null;
+    if (ours && held.kind === "pan" && (touchRef.current || !holdPan)) {
+      commitMotion();
+      return;
+    }
     if (!ours || touchRef.current) {
       if (held.frame !== null) cancelAnimationFrame(held.frame);
       if (held.timer !== null) clearTimeout(held.timer);
-      zoomRef.current = null;
+      motionRef.current = null;
       releaseHeld();
       onZoomDrawRef.current?.(null);
-      setZooming(false);
+      setMotion(null);
       return;
     }
-    paintZoom(held);
+    // React removes its inline transform when a pan starts. Restore the
+    // committed position until the scheduled frame draws the first step.
+    if (held.kind === "zoom") paintHeld(held);
+    else if (!contentRef?.current?.style.transform)
+      paintHeld(held.frame === null ? held : { ...held, view: held.base });
   });
-  // A canvas unmounted mid-zoom commits what it drew, as a pinch does.
-  const commitZoomRef = useRef(commitZoom);
-  commitZoomRef.current = commitZoom;
-  commitHeldRef.current = useCallback(() => commitZoomRef.current(), []);
-  useEffect(() => () => commitZoomRef.current(), []);
+  // An unmounted canvas commits what it drew to the controller above it.
+  const commitMotionRef = useRef(commitMotion);
+  commitMotionRef.current = commitMotion;
+  commitHeldRef.current = useCallback(() => commitMotionRef.current(), []);
+  const onUnmountRef = useRef(onUnmountView);
+  onUnmountRef.current = onUnmountView;
+  useLayoutEffect(
+    () => () => {
+      const held = motionRef.current;
+      if (held) onUnmountRef.current?.(held.view);
+      commitMotionRef.current();
+    },
+    [],
+  );
   // #30796: any press or key anywhere (a Fit or zoom button, a page's
-  // title, the Pages menu, a shortcut) is input that is not this zoom: the
-  // zoom is committed before its handler reads the view.
+  // title, the Pages menu, a shortcut) commits the held gesture before its
+  // handler reads the view.
   useEffect(() => {
     const commitFirst = (event: Event) => {
       // ⌘ or Ctrl held for the zoom itself (Windows repeats its keydown).
@@ -729,7 +771,7 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
         ["Control", "Meta", "Shift", "Alt"].includes(event.key)
       )
         return;
-      if (zoomRef.current) commitZoomRef.current(true);
+      if (motionRef.current) commitMotionRef.current(true);
     };
     window.addEventListener("pointerdown", commitFirst, true);
     window.addEventListener("keydown", commitFirst, true);
@@ -928,17 +970,17 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
     dragRef.current = { ...drag, x: event.clientX, y: event.clientY };
-    commitZoom();
-    update((current, m) => ops.panBy(current, m, dx, dy));
+    pan(dx, dy);
   };
   const endDrag = (event: ReactPointerEvent<HTMLElement>) => {
     if (dragRef.current?.id !== event.pointerId) return;
     dragRef.current = null;
+    if (motionRef.current?.kind === "pan") commitMotion(true);
     setDragging(false);
   };
   const onDoubleClick = (event: ReactMouseEvent<HTMLElement>) => {
     const point = viewportPoint(event.clientX, event.clientY);
-    commitZoom();
+    commitMotion(true);
     update((current, m) =>
       current.fit ? ops.zoomTo(current, m, 1, point) : ops.fitView(current, m),
     );
@@ -949,8 +991,10 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
     gesture,
     pinch,
     pinching,
-    zooming,
-    commitZoom,
+    zooming: motion === "zoom",
+    panning: motion === "pan",
+    commitMotion,
+    commitZoom: commitMotion,
     viewportPoint,
     spaceHeld,
     dragging,

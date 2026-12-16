@@ -464,10 +464,12 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       clientX: event.clientX, clientY: event.clientY
     });
   }
+  var replayingLiveClick = false;
   function onClick(event) {
     // Any click in the page is a press on it (#25494): the host ends a
     // linked page's mark when another page is clicked.
-    post({ type: "cp-plan-press" });
+    // A click intercepted by the wheel latch already pressed its page box.
+    if (!replayingLiveClick) post({ type: "cp-plan-press" });
     var target = event.target;
     if (target && target.nodeType === 3) target = target.parentElement;
     var link = target && target.closest &&
@@ -1015,8 +1017,11 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     attempt();
   }
   function replayTap(data) {
-    var x = Number(data.x) - (window.scrollX || 0),
-      y = Number(data.y) - (window.scrollY || 0);
+    // A live click intercepted by the wheel latch (step zero) is already
+    // in viewport coordinates. A twin supplies a document point instead.
+    var live = data.step === 0;
+    var x = Number(data.x) - (live ? 0 : window.scrollX || 0),
+      y = Number(data.y) - (live ? 0 : window.scrollY || 0);
     var el = isFinite(x) && isFinite(y) && document.elementFromPoint ?
       document.elementFromPoint(x, y) : null;
     if (el) {
@@ -1045,7 +1050,13 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       fire(window.MouseEvent, "mousedown", {});
       fire(window.PointerEvent, "pointerup", pointer);
       fire(window.MouseEvent, "mouseup", { buttons: 0 });
-      if (el.click) el.click();
+      replayingLiveClick = live;
+      try {
+        if (el.click) el.click();
+        else if (live) fire(window.MouseEvent, "click", { buttons: 0 });
+      } finally {
+        replayingLiveClick = false;
+      }
       snapshotNow();
     }
     post({ type: "cp-plan-replayed", step: data.step, hit: !!el });
@@ -1749,8 +1760,8 @@ export function planRestore(snapshot: {
   };
 }
 
-/** A tap the person made on a page's twin (#30016), for its frame to make
- *  again: `x`, `y` in the page's own CSS px from its top-left. */
+/** A twin tap uses a positive step and document coordinates in CSS px.
+ *  Step zero delivers a click to a live frame in its viewport coordinates. */
 export function planReplayTap(
   x: number,
   y: number,
