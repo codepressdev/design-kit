@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.34.2
+
+### Patch Changes
+
+- e8cafac: Make panning across large interactive plans smoother with a mouse or trackpad. The canvas draws wheel and drag movements once per animation frame, reuses visibility checks for unchanged page snapshots, and keeps state strip listeners attached while the view moves.
+
 ## 0.34.1
 
 ### Patch Changes
