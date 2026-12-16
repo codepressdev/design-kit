@@ -374,6 +374,66 @@ test("a story with an unusable width list, or one holding the main thread before
   );
 });
 
+test("a story beside a zero-JS sandboxed frame, and a frame inside it, is captured, not timed out", async () => {
+  // A `sandbox=""` srcdoc frame (no allow-scripts) runs no timer or observer
+  // callback, so a settle evaluated in it, or in a frame inside it, never
+  // answered and every such story timed out after it rendered.
+  const build = join(scratch, "scriptless-build");
+  cpSync(join(fixture("storybook-react"), "build"), build, { recursive: true });
+  const iframe = join(build, "iframe.html");
+  writeFileSync(
+    iframe,
+    readFileSync(iframe, "utf8").replace(
+      "<body>",
+      `<body>\n    <iframe sandbox="" srcdoc="<p>Zero-JS preview</p><iframe srcdoc='<p>Nested</p>'></iframe>"></iframe>`,
+    ),
+  );
+  const out = join(scratch, "scriptless-kit");
+  const config = writeConfig("scriptless", {
+    version: 1,
+    stories: { root: fixture("storybook-react"), storybookDir: build },
+  });
+  // Short budgets: on a capture that waits on the frame, the row fails fast.
+  const budgets = {
+    DESIGN_KIT_STORY_TIMEOUT_MS: "2000",
+    DESIGN_KIT_RETRY_TIMEOUT_MS: "2500",
+  };
+  const previous = Object.keys(budgets).map((name) => process.env[name]);
+  Object.assign(process.env, budgets);
+  let result;
+  try {
+    result = await cli([
+      "capture",
+      "stories",
+      "--config",
+      config,
+      "--out",
+      out,
+      "--only",
+      "controls-button--primary",
+    ]);
+  } finally {
+    Object.keys(budgets).forEach((name, i) => {
+      if (previous[i] === undefined) delete process.env[name];
+      else process.env[name] = previous[i];
+    });
+  }
+  assert.equal(result.code, 0, result.output);
+  assert.deepEqual(
+    readJson(join(out, "gaps.json")).filter((row) => row.id),
+    [],
+  );
+  const rows = readJson(join(out, "index.json"));
+  assert.deepEqual(
+    rows.map((row) => row.id),
+    ["story:controls-button--primary@1280"],
+  );
+  // The frame is kept, without its document, as every frame is.
+  const html = readFileSync(join(out, rows[0].file), "utf8");
+  assert.match(html, /<iframe sandbox=""><\/iframe>/);
+  assert.doesNotMatch(html, /Zero-JS preview/);
+});
+
 test("a timer-driven story is captured settled, a declared phone story once, another host is refused, and the plan and sheet cache change no output", async (t) => {
   // Another port on this machine, which the OtherHost story asks (its
   // number in other-port.txt beside a copy of the build): the capture's

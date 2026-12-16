@@ -1082,6 +1082,46 @@ async function captureTimed(
     const unanswered = `page stopped answering after storyRendered (${timeout}ms)`;
     const settleOn = (target) =>
       bounded(target.evaluate(settle, quiet), timeout + 1000, unanswered);
+    // A guest sandboxed without allow-scripts (a zero-JS `srcdoc` preview,
+    // say), or inside one, runs no timer, animation frame or observer
+    // callback, so `settle` there never answers, not even at its own bound.
+    // Such a guest cannot change after its load, which the host's settle
+    // already waits for, and it reports no size: there is nothing to wait on.
+    const scriptless = new Map();
+    const runsNoScripts = (frame) => {
+      if (!scriptless.has(frame))
+        scriptless.set(
+          frame,
+          (async () => {
+            const parent = frame.parentFrame();
+            if (
+              parent &&
+              parent !== page.mainFrame() &&
+              (await runsNoScripts(parent))
+            )
+              return true;
+            const element = await bounded(
+              frame.frameElement(),
+              timeout + 1000,
+              unanswered,
+            );
+            return bounded(
+              element.evaluate(
+                (node) =>
+                  node.hasAttribute("sandbox") &&
+                  !node.sandbox.contains("allow-scripts"),
+              ),
+              timeout + 1000,
+              unanswered,
+            );
+          })(),
+        );
+      return scriptless.get(frame);
+    };
+    const settleGuest = async (frame) =>
+      (await runsNoScripts(frame))
+        ? { settled: true, mutated: false }
+        : settleOn(frame);
     let settled = (await settleOn(page)).settled;
     let known = new Set();
     while (settled) {
@@ -1095,7 +1135,7 @@ async function captureTimed(
         // A frame that navigated away or detached has nothing left to wait
         // for; one that stopped answering is a timeout like its host.
         guests.map((frame) =>
-          settleOn(frame).catch((error) => {
+          settleGuest(frame).catch((error) => {
             if (error instanceof Unresponsive) throw error;
             return { settled: true };
           }),
