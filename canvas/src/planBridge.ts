@@ -493,9 +493,59 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     // #30681: a captured route's own link (its sidebar's "/dashboard/...")
     // would take the frame away from the plan: to a route the host's origin
     // guard refuses (Terminal's 403) or one that is not the mockup (Web).
-    // Only a same-document #anchor navigates. The click itself goes on, so
-    // the kit's data-kit-* triggers and the page's own listeners still run.
-    if (!/^#/.test(href.trim())) event.preventDefault();
+    // The click itself goes on, so the kit's data-kit-* triggers and the
+    // page's own listeners still run.
+    href = href.trim();
+    if (href.charAt(0) === "#") {
+      followLater(event, href.slice(1));
+      return;
+    }
+    event.preventDefault();
+  }
+  // A #anchor is followed here: a srcdoc page's base URL is its host's, so
+  // the browser would load the host's address, not scroll. The page decides
+  // first, as a browser lets it: a tab or an href="#" button that cancels
+  // its own click is left alone. So the decision waits for the page's
+  // listeners: a click listener on the window, added now, runs after them
+  // all, and a page listener that stops the click's propagation (which
+  // would skip it) queues the same decision as a microtask, which a
+  // person's click runs before the browser acts on it. Taken once.
+  function followLater(event, fragment) {
+    var done = false;
+    function settle() {
+      if (done) return;
+      done = true;
+      window.removeEventListener("click", settle);
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      followFragment(fragment);
+    }
+    window.addEventListener("click", settle);
+    ["stopPropagation", "stopImmediatePropagation"].forEach(function (name) {
+      var stop = event[name];
+      if (typeof stop !== "function") return;
+      event[name] = function () {
+        stop.call(event);
+        Promise.resolve().then(settle);
+      };
+    });
+  }
+  // # and #top go to the top; another fragment scrolls its element (by id,
+  // else by name) into view, as the page's CSS scroll-behavior says; one
+  // with no element does nothing.
+  function followFragment(fragment) {
+    var id = fragment;
+    try { id = decodeURIComponent(fragment); } catch (error) {}
+    if (id === "" || id.toLowerCase() === "top") {
+      if (window.scrollTo) window.scrollTo(0, 0);
+    } else {
+      var element = document.getElementById(id) ||
+        document.getElementsByName(id)[0];
+      if (!element) return;
+      element.scrollIntoView();
+    }
+    try { window.history.replaceState(null, "", "#" + fragment); }
+    catch (error) {}
   }
   // #30681: a form never navigates the frame either; the page's own submit
   // listeners run first (this one is on the window, bubbling).

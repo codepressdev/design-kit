@@ -1059,6 +1059,8 @@ function runBridge({
   root = null,
   body = null,
   later = null,
+  ids = {},
+  names = {},
 } = {}) {
   let listeners = {};
   const clock = { t: 1_000_000 };
@@ -1074,13 +1076,20 @@ function runBridge({
     // Copied out of the script's realm, as a real post is.
     postMessage: (message) => posted.push(JSON.parse(JSON.stringify(message))),
   };
+  // The listeners added for the capture phase, for a click run in order.
+  const capturing = new WeakSet();
   const window = {
     parent,
     // As a real window: the same function twice is added once.
     addEventListener: (name, listener, options) => {
       const list = (listeners[name] ??= []);
       if (!list.includes(listener)) list.push(listener);
+      if (options === true || options?.capture) capturing.add(listener);
       registered.push({ name, options });
+    },
+    removeEventListener: (name, listener) => {
+      const list = listeners[name] ?? [];
+      if (list.includes(listener)) list.splice(list.indexOf(listener), 1);
     },
     MutationObserver,
     dispatchEvent: (event) => {
@@ -1105,6 +1114,9 @@ function runBridge({
             nested && name === "data-codepress-plan-nested",
         }
       : null,
+    // The page's elements by id and by name, for its #anchors.
+    getElementById: (id) => ids[id] ?? null,
+    getElementsByName: (name) => names[name] ?? [],
     // The page's iframes: all of them, and those with a srcdoc.
     getElementsByTagName: () => frames,
     querySelectorAll: () =>
@@ -1135,6 +1147,17 @@ function runBridge({
   const dispatch = (name, event) => {
     for (const listener of listeners[name] ?? []) listener(event);
   };
+  /** The window's listeners for one phase of `name`, as they are when the
+   *  phase starts (one added during dispatch joins a later phase). */
+  const dispatchPhase = (name, event, phase) => {
+    const now = (listeners[name] ?? []).filter(
+      (listener) => capturing.has(listener) === (phase === "capture"),
+    );
+    for (const listener of now) {
+      if (event.immediate) return;
+      listener(event);
+    }
+  };
   /** Fires `name` with these fingers down; whether it was prevented. */
   const fire = (name, fingers, extra = {}) => {
     let prevented = false;
@@ -1164,6 +1187,7 @@ function runBridge({
     fire,
     hear,
     dispatch,
+    dispatchPhase,
     timers,
     document,
     registered,
@@ -2336,9 +2360,11 @@ const svgLink = (value, prefix = "xlink") =>
 const textIn = (parent) => ({ nodeType: 3, parentElement: parent });
 
 /**
- * A click on `target` as a browser runs it: the bridge's capture listener on
- * the window first, then the page's own (the kit's `data-kit-*` triggers, an
- * author's) unless propagation was stopped.
+ * A click on `target` as a browser runs it: the window's capture listeners
+ * (the bridge's) first, then the page's own (the kit's `data-kit-*`
+ * triggers, an author's), then the window's bubbling listeners, unless
+ * propagation was stopped. A microtask a listener queues runs after the
+ * click: `await settled()` for it.
  */
 function clickOn(bridge, target, pageListeners = []) {
   const event = {
@@ -2346,6 +2372,7 @@ function clickOn(bridge, target, pageListeners = []) {
     target,
     defaultPrevented: false,
     stopped: false,
+    immediate: false,
     preventDefault() {
       this.defaultPrevented = true;
     },
@@ -2354,14 +2381,24 @@ function clickOn(bridge, target, pageListeners = []) {
     },
     stopImmediatePropagation() {
       this.stopped = true;
+      this.immediate = true;
     },
   };
-  bridge.dispatch("click", event);
-  if (!event.stopped) for (const listener of pageListeners) listener(event);
+  bridge.dispatchPhase("click", event, "capture");
+  for (const listener of pageListeners) {
+    if (event.stopped) break;
+    listener(event);
+  }
+  if (!event.stopped) bridge.dispatchPhase("click", event, "bubble");
   return event;
 }
 
-test("a link that would take the frame off the plan is held; a #cp-page: link focuses its page and a same-document #anchor still navigates (#30681)", () => {
+/** Lets the microtasks a click queued run. */
+const settled = async () => {
+  for (let i = 0; i < 3; i++) await Promise.resolve();
+};
+
+test("a link that would take the frame off the plan is held; a #cp-page: link focuses its page (#30681)", () => {
   const bridge = runBridge();
   const held = [
     node("a", { href: "/dashboard/test-org/apps" }),
@@ -2416,22 +2453,91 @@ test("a link that would take the frame off the plan is held; a #cp-page: link fo
     { type: "cp-plan-focus-page", page: "next one" },
   ]);
 
-  // A same-document anchor scrolls the page as it always did.
-  for (const href of ["#section", "#", "  #top"]) {
-    assert.equal(
-      clickOn(bridge, node("a", { href })).defaultPrevented,
-      false,
-      href,
-    );
-  }
-  assert.equal(clickOn(bridge, svgLink("#section")).defaultPrevented, false);
   // Not a link at all, or one with no address: nothing to hold.
   assert.equal(clickOn(bridge, node("button")).defaultPrevented, false);
   assert.equal(clickOn(bridge, node("a")).defaultPrevented, false);
   assert.deepEqual(
     bridge.posted.splice(0).map((m) => m.type),
-    Array(6).fill("cp-plan-press"),
+    Array(2).fill("cp-plan-press"),
   );
+});
+
+test("a #anchor scrolls its element into view in the page itself, never loading the host's address into the frame", () => {
+  /** An element a #anchor can scroll to, noting each scroll. */
+  const scrolled = [];
+  const at = (name) => ({ scrollIntoView: () => scrolled.push(name) });
+  const bridge = runBridge({
+    ids: { target: at("target"), café: at("café"), "a.b:c": at("a.b:c") },
+    names: { named: [at("named"), at("second")] },
+  });
+  bridge.window.scrollTo = (x, y) => scrolled.push(`top ${x},${y}`);
+  const cases = [
+    ["#target", "target"],
+    ["  #target", "target"],
+    ["#caf%C3%A9", "café"],
+    ["#a.b:c", "a.b:c"],
+    ["#named", "named"],
+    ["#", "top 0,0"],
+    ["#top", "top 0,0"],
+  ];
+  for (const [href, expected] of cases) {
+    const event = clickOn(bridge, node("a", { href }));
+    assert.equal(event.defaultPrevented, true, href);
+    assert.equal(event.stopped, false, href);
+    assert.deepEqual(scrolled.splice(0), [expected], href);
+  }
+  // An SVG link's old attribute, and a link's text, follow it too.
+  clickOn(bridge, svgLink("#target"));
+  clickOn(bridge, textIn(node("a", { href: "#target" })));
+  assert.deepEqual(scrolled.splice(0), ["target", "target"]);
+  // One with no element (or a broken escape) does nothing, and throws nothing.
+  for (const href of ["#missing", "#%E0%A4%A"]) {
+    assert.equal(clickOn(bridge, node("a", { href })).defaultPrevented, true);
+  }
+  assert.deepEqual(scrolled, []);
+  // #cp-page: is still the host's, never an anchor.
+  bridge.posted.length = 0;
+  clickOn(bridge, node("a", { href: "#cp-page:design" }));
+  assert.deepEqual(bridge.posted.splice(0), [
+    { type: "cp-plan-press" },
+    { type: "cp-plan-focus-page", page: "design" },
+  ]);
+  assert.deepEqual(scrolled, []);
+});
+
+test("a #anchor click the page cancels itself is left alone; one whose propagation it stops is still followed, once", async () => {
+  const scrolled = [];
+  const at = (name) => ({ scrollIntoView: () => scrolled.push(name) });
+  const bridge = runBridge({ ids: { tab2: at("tab2"), target: at("target") } });
+  bridge.window.scrollTo = (x, y) => scrolled.push(`top ${x},${y}`);
+  const cancel = (event) => event.preventDefault();
+  // A tab widget's own #tab2 link, and an href="#" button.
+  for (const href of ["#tab2", "#"]) {
+    const event = clickOn(bridge, node("a", { href }), [cancel]);
+    assert.equal(event.defaultPrevented, true, href);
+  }
+  await settled();
+  assert.deepEqual(scrolled, []);
+
+  // A page listener that stops the click but does not cancel it: the
+  // window's listener never runs, and the frame still scrolls, not loads.
+  for (const stop of ["stopPropagation", "stopImmediatePropagation"]) {
+    const event = clickOn(bridge, node("a", { href: "#target" }), [
+      (e) => e[stop](),
+    ]);
+    await settled();
+    assert.equal(event.defaultPrevented, true, stop);
+  }
+  assert.deepEqual(scrolled, ["target", "target"]);
+  // A page listener that stops it and then cancels it: left alone.
+  clickOn(bridge, node("a", { href: "#target" }), [
+    (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+    },
+  ]);
+  await settled();
+  assert.deepEqual(scrolled, ["target", "target"]);
 });
 
 test("a held link's click still reaches the kit's data-kit-set trigger and the page's own click listeners (#30681)", () => {
