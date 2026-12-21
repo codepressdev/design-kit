@@ -103,6 +103,11 @@ import {
   type CanvasView,
   type PageViewport,
 } from "./canvasModel.ts";
+import {
+  readerViewAfterLayout,
+  readerViewAtScroll,
+  type ReaderLayout,
+} from "./readerPosition.ts";
 import { isChromium, isWebKit } from "./engine.ts";
 import { cx, LinkIcon, PlanSkeleton } from "./parts.tsx";
 import {
@@ -461,6 +466,8 @@ const PLAN_OPS: PanZoomOps<CanvasMetrics> = {
   viewAtScroll,
 };
 
+const READER_OPS = { ...PLAN_OPS, viewAtScroll: readerViewAtScroll };
+
 /** The view that shows one page (its `id`, else its key), and whether that
  *  page has measured itself yet, or null when it is not on the canvas: the
  *  canvas says, as it is laid out now. `measureKey` is what its measuring
@@ -483,6 +490,11 @@ type PageFocuser = (
  *  id, and by declared viewport too (#11392), so a page whose viewport
  *  changed has not measured until it measures again. */
 export type PlanCanvasController = PanZoomController<CanvasMetrics> & {
+  /** Opted-in touch readers retain only the last visible page geometry. */
+  reader?: {
+    layout: MutableRefObject<ReaderLayout | null>;
+    restore: (from: CanvasView, to: CanvasView, ids: string[]) => void;
+  };
   /** Preserve the last held view even if the controller unmounts too. */
   rememberView?: (view: CanvasView) => void;
   pageSizes?: Record<string, PageSize>;
@@ -525,10 +537,15 @@ export const PlanCanvasHoldContext = createContext<
 /**
  * #30849: where a canvas's view was when it was last drawn, kept by its host
  * so a canvas that is unmounted (the hidden Plans view let go) and mounted
- * again opens at the same pan and zoom. Only the view's few numbers are kept.
+ * again opens at the same pan and zoom. Touch readers also keep page IDs
+ * and boxes, never page contents.
  */
 export interface PlanCanvasViewMemory {
-  current: { view: CanvasView; resetKey: string } | null;
+  current: {
+    view: CanvasView;
+    resetKey: string;
+    reader?: ReaderLayout | null;
+  } | null;
 }
 
 /** #30849: the memory the canvases under it open from and write back to. */
@@ -540,10 +557,13 @@ export const PlanCanvasViewMemoryContext =
  * keeps the zoom and goes back to the top. Never stored, apart from a host's
  * `PlanCanvasViewMemoryContext` (#30849): with one (and `remember`), the view
  * opens where the memory says, for the same `resetKey`, and is written back.
+ * With `preserveTouchPosition`, a scoped touch reader follows the page in
+ * view through passive reflow. Its host keeps `resetKey` stable on publish.
  */
 export function usePlanCanvasView(
   resetKey = "",
   remember = true,
+  preserveTouchPosition = false,
 ): PlanCanvasController {
   const memoryContext = useContext(PlanCanvasViewMemoryContext);
   const memory = remember ? memoryContext : null;
@@ -551,12 +571,13 @@ export function usePlanCanvasView(
     const kept = memory?.current;
     return kept && kept.resetKey === resetKey ? kept.view : INITIAL_CANVAS_VIEW;
   });
-  const view = usePanZoomView(
-    PLAN_OPS,
-    initialView,
-    EMPTY_CANVAS_METRICS,
-    resetKey,
+  const lastLayout = useRef(
+    memory?.current?.resetKey === resetKey
+      ? (memory.current.reader ?? null)
+      : null,
   );
+  const ops = preserveTouchPosition ? READER_OPS : PLAN_OPS;
+  const view = usePanZoomView(ops, initialView, EMPTY_CANVAS_METRICS, resetKey);
   // #30849: the view, with a scroll not yet taken in, written back as it
   // changes and once more as the canvas goes.
   const viewForMemory = useRef({ view: view.view, resetKey });
@@ -572,21 +593,23 @@ export function usePlanCanvasView(
     // The latest scroll not yet taken in, read as the canvas goes: the ref
     // is the view's, not a node's, and its value then is the one wanted.
     const pending = pendingScroll;
+    const layout = lastLayout;
     return () => {
       const scrolled = pending?.current ?? null;
       const latest = viewForMemory.current;
+      const saved = scrolled
+        ? ops.viewAtScroll(latest.view, metricsForMemory.current, scrolled)
+        : latest.view;
       memory.current = {
-        view: scrolled
-          ? PLAN_OPS.viewAtScroll(
-              latest.view,
-              metricsForMemory.current,
-              scrolled,
-            )
-          : latest.view,
+        view: saved,
         resetKey: latest.resetKey,
+        reader:
+          preserveTouchPosition && layout.current
+            ? { ...layout.current, view: saved }
+            : undefined,
       };
     };
-  }, [memory, pendingScroll]);
+  }, [memory, pendingScroll, preserveTouchPosition, ops]);
   const [pageSizes, setPageSizes] = useState<Record<string, PageSize>>({});
   const [measuredPages, setMeasuredPages] = useState<Record<string, true>>({});
   const focuser = useRef<PageFocuser | null>(null);
@@ -636,6 +659,27 @@ export function usePlanCanvasView(
     },
     [update],
   );
+  const reader = useMemo(
+    () =>
+      preserveTouchPosition
+        ? {
+            layout: lastLayout,
+            restore(from: CanvasView, to: CanvasView, ids: string[]) {
+              // A newer explicit command wins. Moving an already focused page
+              // keeps its pending measurement without requesting a new focus.
+              update((current) => (sameView(current, from) ? to : current));
+              setFocus((current) =>
+                current && sameView(current.view, from)
+                  ? ids.includes(current.id)
+                    ? { ...current, view: to }
+                    : null
+                  : current,
+              );
+            },
+          }
+        : undefined,
+    [preserveTouchPosition, update],
+  );
   const focused = focus && sameView(view.view, focus.view) ? focus.id : null;
   // The page shown before it measured is shown again from its measured box,
   // once (the canvas does, once it has laid that box out); a pan, a zoom,
@@ -664,6 +708,7 @@ export function usePlanCanvasView(
   return useMemo(
     () => ({
       ...view,
+      reader,
       rememberView: (last: CanvasView) => {
         viewForMemory.current.view = last;
       },
@@ -681,6 +726,7 @@ export function usePlanCanvasView(
     }),
     [
       view,
+      reader,
       pageSizes,
       measuredPages,
       focusPage,
@@ -1144,6 +1190,7 @@ export function PlanCanvas({
   const drawn = resolveView(controller.view, metrics);
   const coarse = useCoarsePointer();
   const touch = coarsePointer ?? coarse;
+  const reader = touch ? controller.reader : undefined;
   const [webkit] = useState(isWebKit);
   const separatePages = touch && webkit;
   // #30718: reserve right room in canvas metrics whenever any page has a side
@@ -1200,7 +1247,11 @@ export function PlanCanvas({
     setMeasured(true);
     const measure = () => {
       // Hidden (#11454): not a size to lay the pages out at.
-      if (viewport.clientWidth === 0 && viewport.clientHeight === 0) {
+      if (
+        reader
+          ? !viewport.clientWidth || !viewport.clientHeight
+          : !viewport.clientWidth && !viewport.clientHeight
+      ) {
         setViewHidden(true);
         return;
       }
@@ -1246,7 +1297,7 @@ export function PlanCanvas({
       observer.disconnect();
       forget();
     };
-  }, [setMetrics, separatePages]);
+  }, [reader, setMetrics, separatePages]);
 
   // Wheel, pinch, drag, Space + drag and double-click, over the canvas
   // itself; over a page, its bridge sends the wheel and the pinch (`wheel`,
@@ -1552,9 +1603,12 @@ export function PlanCanvas({
   // before paint, not when the observer next reports. A view set just after
   // (a page shown again once it measures, #11401) then scrolls within the
   // content's real extents on a touch screen.
+  // After a hidden publication the layout may already have its final size.
+  // Measure on reveal too, before the observer's first visible frame.
+  const readerActive = reader && active;
   useLayoutEffect(() => {
     measureRef.current();
-  }, [layout.width, layout.height, insetRight]);
+  }, [layout.width, layout.height, insetRight, readerActive]);
   // #31179: the person unfolded the Scratchpad: once it is laid out open,
   // the view pans down (zooming out only as far as it must, never under
   // 25%) to show it. The content's new size is given here, before the canvas
@@ -1614,11 +1668,21 @@ export function PlanCanvas({
   );
   const dots = Math.max(8, 16 * drawn.scale);
 
-  // A touch screen's canvas (#10356): the pan is the viewport's scroll. A
-  // view change from anywhere else (a zoom, Fit, a new publish) sets it;
-  // pages changing size do not, so a page that reports its size mid-fling
-  // never stops it.
-  const extents = scrollLayout(metrics, drawn.scale);
+  // On touch the pan is native scroll (#10356). Default canvases keep
+  // the raw offset when pages resize, including during a fling.
+  // Use the same bounds for anchoring, the native sizer and the visible
+  // window in this commit. The observer's metrics are one layout behind.
+  const laidOut = metrics.viewWidth > 0 && metrics.viewHeight > 0;
+  const scrollMetrics =
+    reader && laidOut
+      ? {
+          ...metrics,
+          contentWidth: layout.width,
+          contentHeight: layout.height,
+          insetRight,
+        }
+      : metrics;
+  const extents = scrollLayout(scrollMetrics, drawn.scale);
 
   // #11220: the pages near the view keep their frames. On a touch screen
   // the view takes in a scroll only once it is still, so until then the
@@ -1629,6 +1693,106 @@ export function PlanCanvas({
     ...(layout.positions[index] ?? { x: 0, y: 0 }),
     ...sizeOf(page),
   }));
+  const followOrigin = useRef(false);
+  const previous = reader?.layout.current;
+  const pending = pendingScroll.current;
+  // Rank previews against the projected position even while hidden. Using
+  // the old scroll with new boxes could discard the reusable preview before
+  // reveal. Only a visible layout may commit that projection.
+  const geometry: ReaderLayout | null =
+    reader && laidOut && pages.length > 0
+      ? {
+          ids: pages.map((page) => page.id ?? page.key),
+          boxes,
+          metrics: scrollMetrics,
+          view: pending
+            ? readerViewAtScroll(
+                controller.view,
+                previous?.metrics ?? metrics,
+                pending,
+              )
+            : controller.view,
+        }
+      : null;
+  const reading = geometry !== null && active && !viewHidden;
+  // A newly mounted or revealed scroller can report zero until restored.
+  const wasReading = useRef(false);
+  // A gesture, a move, Scratchpad navigation or a deferred focus already
+  // owns this layout. Adopt its result instead of restoring over it.
+  const nativePending = reader ? ownPendingScroll : pendingScroll;
+  const reflow =
+    previous &&
+    geometry &&
+    !pinching &&
+    !pageDrag &&
+    !followOrigin.current &&
+    !revealAsked.current &&
+    foldFrom.current === null &&
+    !controller.refocus &&
+    !holdsEdit
+      ? readerViewAfterLayout(
+          previous,
+          geometry,
+          reading && wasReading.current ? viewportRef.current : null,
+          nativePending.current,
+          pending,
+        )
+      : null;
+  const restored = reflow?.view;
+  const queued = reflow?.queued;
+
+  // A scrollTo during a fling would cancel it. Until native scrolling
+  // settles, shift the layers by the reflow and give the controller the
+  // equivalent scroll in the new layout. Its next command (including the
+  // normal settle) consumes that offset and removes the shift before paint.
+  const swiping = useRef(false);
+  const native = queued ?? nativePending.current;
+  const coast =
+    reading &&
+    (queued || (swiping.current && pending)) &&
+    native &&
+    !restored?.fit;
+  const logical = restored
+    ? scrollForView(resolveView(restored, scrollMetrics), scrollMetrics)
+    : pending;
+  const shiftX = coast && logical ? native.left - logical.left : 0;
+  const shiftY = coast && logical ? native.top - logical.top : 0;
+  const correction = reading && !coast ? restored : null;
+  // Remember every committed layout, even a reorder with identical bounds.
+  useLayoutEffect(() => {
+    wasReading.current = reading;
+    if (!reader) return;
+    if (!pendingScroll.current) {
+      nativePending.current = null;
+      swiping.current = false;
+    }
+    const viewport = viewportRef.current;
+    if (
+      !reading ||
+      !viewport?.clientWidth ||
+      !viewport.clientHeight ||
+      pendingScroll.current !== pending
+    )
+      return;
+    reader.layout.current = restored
+      ? { ...geometry, view: restored }
+      : geometry;
+    if (!restored) return;
+    if (coast) {
+      if (queued) {
+        swiping.current = true;
+        nativeScroll(viewport);
+        // This may be the first pan out of automatic Fit. Commit its scale
+        // against the old width before the new width reaches the controller.
+        if (geometry.view.fit)
+          reader.restore(geometry.view, restored, geometry.ids);
+      }
+      pendingScroll.current = logical;
+      return;
+    }
+    nativePending.current = null;
+    reader.restore(geometry.view, restored, geometry.ids);
+  });
   // #30019: the room above each page for its label, in a tight grid.
   const rooms = labelRooms(boxes);
   // #30590, #30718: where each page's side toolbar goes: outside its right
@@ -1648,8 +1812,11 @@ export function PlanCanvas({
     at: { left: number; top: number };
     view: string;
   } | null>(null);
-  const liveScroll =
-    touchScroll && touchScroll.view === drawnKey ? touchScroll.at : null;
+  const liveScroll = reader
+    ? logical
+    : touchScroll && touchScroll.view === drawnKey
+      ? touchScroll.at
+      : null;
   const barScale = toolbarScale(drawn.scale, touch);
   const barWidth = toolbarWidth(touch, drawn.scale);
   const barHeightOf = (page: PlanCanvasPage) => {
@@ -1666,7 +1833,7 @@ export function PlanCanvas({
     PLAN_TOOLBAR_LABEL_REACH / drawn.scale,
   );
   const contentOriginX = touch
-    ? extents.left - (liveScroll ?? scrollForView(drawn, metrics)).left
+    ? extents.left - (liveScroll ?? scrollForView(drawn, scrollMetrics)).left
     : drawn.x;
   const barPlaces: ToolbarPlacement[] = boxes.map((box, index) => {
     const pageRight = contentOriginX + (box.x + box.width) * drawn.scale;
@@ -1699,8 +1866,6 @@ export function PlanCanvas({
     );
   const visible = visibleAt(liveScroll);
   committedVisible.current = visible;
-  // A canvas with no size (not laid out) cannot tell; every page mounts.
-  const laidOut = metrics.viewWidth > 0 && metrics.viewHeight > 0;
   // #23116: below 50% a touch screen spends the low-zoom budget, and each
   // page's frame is clipped to a share of it (#25260, `touchFrameHeight`,
   // a function of its width alone, so the layout never follows the live set).
@@ -2510,15 +2675,16 @@ export function PlanCanvas({
     [heldFocusPage, update],
   );
 
+  const hiddenViewport = useRef(null);
   const nativeScroll = useNativeScrollPan({
-    viewportRef,
+    viewportRef: reader && !reading ? hiddenViewport : viewportRef,
     ops: PLAN_OPS,
     update,
-    view: controller.view,
+    view: correction ?? controller.view,
     scale: drawn.scale,
-    metrics,
+    metrics: scrollMetrics,
     touch,
-    pendingScroll,
+    pendingScroll: nativePending,
   });
 
   // #22281: a page dragged by its label. `pageDrag` is what is drawn: the
@@ -2526,7 +2692,6 @@ export function PlanCanvas({
   // gesture. A touch press waits `planPagePressMs()` before it picks the page
   // up; moving sooner pans the canvas instead.
   // A move can move the content's origin (below).
-  const followOrigin = useRef(false);
   const originRef = useRef(layout.origin);
   const carrying = pageDrag !== null;
   useEffect(() => {
@@ -2846,12 +3011,12 @@ export function PlanCanvas({
   const pageScale = separatePages && lowZoom && !pinching ? drawnScale : 1;
   groundRef.current = {
     size: `${dots}px ${dots}px`,
-    position: `${extents.left}px ${extents.top}px`,
+    position: `${extents.left + shiftX}px ${extents.top + shiftY}px`,
   };
   // On a touch screen the content and the frames' layer are drawn alike.
   const touchContentStyle: CSSProperties = {
-    left: extents.left,
-    top: extents.top,
+    left: extents.left + shiftX,
+    top: extents.top + shiftY,
     width: layout.width,
     height: layout.height,
     // A pinch draws the transform itself (`usePanZoomInput`).
@@ -2864,8 +3029,8 @@ export function PlanCanvas({
     pageScale === 1
       ? touchContentStyle
       : {
-          left: extents.left,
-          top: extents.top,
+          left: touchContentStyle.left,
+          top: touchContentStyle.top,
           width: 0,
           height: 0,
           zIndex: 0,
@@ -2919,19 +3084,39 @@ export function PlanCanvas({
       }}
       onScroll={(event) => {
         const viewport = event.currentTarget;
+        if (
+          reader &&
+          (!reading || !viewport.clientWidth || !viewport.clientHeight)
+        )
+          return;
+        const at = {
+          left: viewport.scrollLeft - shiftX,
+          top: viewport.scrollTop - shiftY,
+        };
+        if (reader?.layout.current) {
+          const layout = reader.layout.current;
+          const next = readerViewAtScroll(controller.view, layout.metrics, at);
+          layout.view = next;
+          // Freeze the displayed scale on the first real swipe, before a
+          // publication can change Fit and before the scroll settles.
+          if (controller.view.fit && !next.fit)
+            update((current) => (current.fit ? next : current));
+        }
         nativeScroll(viewport);
         if (!touch) return;
         // A finger moving the canvas (not a scroll from script, nor iOS
         // bringing a focused field into view) is a pan. Its pointer is
         // cancelled once the pan starts; its touch (`data-touching`, from
         // the pan-zoom's own touch count) is not.
-        if (
+        const touching =
           fingersRef.current.down.size > 0 ||
-          viewport.hasAttribute("data-touching")
-        )
-          sayGesture();
+          viewport.hasAttribute("data-touching");
+        if (touching) sayGesture();
         markMoving();
-        const at = { left: viewport.scrollLeft, top: viewport.scrollTop };
+        if (reader) {
+          swiping.current ||= touching;
+          pendingScroll.current = at;
+        }
         if (liveScroll === null || windowAt.current(at) !== currentKey)
           setTouchScroll({ at, view: drawnKey });
       }}
@@ -2946,7 +3131,10 @@ export function PlanCanvas({
       )}
       style={
         touch
-          ? { touchAction: pinching ? "none" : "pan-x pan-y" }
+          ? {
+              touchAction: pinching ? "none" : "pan-x pan-y",
+              overflowAnchor: reader ? "none" : undefined,
+            }
           : {
               backgroundImage: dotsImage,
               // #30796: a held pan or zoom draws these itself.
@@ -3246,7 +3434,7 @@ export function PlanCanvas({
               : extents.height,
             backgroundImage: dotsImage,
             backgroundSize: `${dots}px ${dots}px`,
-            backgroundPosition: `${extents.left}px ${extents.top}px`,
+            backgroundPosition: groundRef.current.position,
           }}
         />
       ) : null}
