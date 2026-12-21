@@ -439,7 +439,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       if (data.type === "cp-plan-pinch-drawn" && data.step === step)
         drawn = true;
       else if (nested) return;
-      else if (data.type === "cp-plan-capture") startCapture();
+      else if (data.type === "cp-plan-capture") startCapture(data.checkAnimations === true);
       else if (data.type === "cp-plan-restore") restore(data);
       else if (data.type === "cp-plan-replay-tap") replayTap(data);
       else if (data.type === "cp-plan-proxy-begin") proxyBegin(data);
@@ -897,11 +897,18 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     if (key === capture.last) return;
     capture.last = key;
     var doc = document.documentElement;
-    post({
+    var message = {
       type: "cp-plan-dom-snapshot", html: html, kitStates: states, scroll: scroll,
       width: Math.ceil(doc.scrollWidth), height: lastHeight,
       settled: capture.settled
-    });
+    };
+    // A filled effect (such as a finished fade-in) still changes what the
+    // person sees. The static twin disables both playing and filled effects.
+    if (capture.checkAnimations && capture.settled) {
+      try { message.animationFree = document.getAnimations().length === 0; }
+      catch (_) { /* Without confirmation the canvas starts a live frame. */ }
+    }
+    post(message);
   }
   function snapshotSoon() {
     if (!capture || !capture.armed) return;
@@ -963,8 +970,9 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     markLoaded();
     if (capture.armed) snapshotSoon();
   }
-  function startCapture() {
+  function startCapture(checkAnimations) {
     if (nested) return;
+    capture.checkAnimations = checkAnimations;
     var first = !capture.armed;
     capture.armed = true;
     capture.until = Math.max(capture.until, Date.now() + (first ? 3000 : 0));
@@ -983,12 +991,18 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       if (!one || !one.style || kept.some(function (k) { return k[0] === one; }))
         continue;
       kept.push([one, one.style.getPropertyValue("scroll-behavior"),
-        one.style.getPropertyPriority("scroll-behavior")]);
+        one.style.getPropertyPriority("scroll-behavior"), one.hasAttribute("style")]);
       one.style.setProperty("scroll-behavior", "auto", "important");
     }
     try { act(el, value); } finally {
-      for (var m = 0; m < kept.length; m++)
-        kept[m][0].style.setProperty("scroll-behavior", kept[m][1], kept[m][2]);
+      for (var m = 0; m < kept.length; m++) {
+        var item = kept[m];
+        item[0].style.setProperty("scroll-behavior", item[1], item[2]);
+        // WebKit leaves style="" behind. Only undo our own empty attribute:
+        // otherwise scroll restoration looks like a page edit in the snapshot.
+        if (!item[3] && item[0].getAttribute("style") === "")
+          item[0].removeAttribute("style");
+      }
     }
   }
   function restore(data) {
@@ -1781,6 +1795,8 @@ export interface PlanDomSnapshot {
    *  change for 800 ms, or 1.8 s after load whatever changes. What a page's
    *  scripts add later than that is not in it. */
   settled?: boolean;
+  /** Positive confirmation from the live document, including filled effects. */
+  animationFree?: boolean;
 }
 
 /** The longest snapshot a page may say (#30016), in characters: a hostile
@@ -1789,8 +1805,13 @@ export const PLAN_SNAPSHOT_MAX_CHARS = 2_000_000;
 
 /** What the canvas asks a page's bridge for its DOM with (#30016): from then
  *  on the page says it after each use. */
-export function planCapture(): { type: "cp-plan-capture" } {
-  return { type: "cp-plan-capture" };
+export function planCapture(checkAnimations = false): {
+  type: "cp-plan-capture";
+  checkAnimations?: boolean;
+} {
+  return checkAnimations
+    ? { type: "cp-plan-capture", checkAnimations: true }
+    : { type: "cp-plan-capture" };
 }
 
 /** What the canvas gives a new frame of a page it had let go (#30016): the
@@ -2117,6 +2138,7 @@ export function parsePlanBridgeMessage(
       width: width === null ? null : Math.ceil(width),
       height: height === null ? null : Math.ceil(height),
       settled: message.settled === true,
+      ...(message.animationFree === true ? { animationFree: true } : {}),
     };
   }
   if (message.type === "cp-plan-kit-states") {

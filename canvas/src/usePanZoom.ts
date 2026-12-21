@@ -663,7 +663,10 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
           frame: null,
         };
         gestureRef.current = null;
-        setPinching(true);
+        // Hand the transform to the gesture before even a same-batch end
+        // can draw it. Otherwise React can skip both commits and leave an
+        // imperative scale on top of the pages' own scales (#32973).
+        flushSync(() => setPinching(true));
         return;
       }
       if (!active || active.source !== source) return;

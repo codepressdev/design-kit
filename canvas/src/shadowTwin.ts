@@ -1326,6 +1326,49 @@ const RUN_SCRIPT_TYPES = new Set([
   "text/babel",
 ]);
 
+/** A cold frame can create different controls before a tap is replayed.
+ * Keep normal activation for startup code. A common static plan has just
+ * one named function that its buttons call. Accept only that simple form,
+ * falling back for imports, comments, regexps, escapes or templates. */
+function declaresHandlerOnly(code: string): boolean {
+  const head = /^function\s+[$\w]+\s*\([\w$,\s]*\)\s*\{/.exec(code);
+  if (!head || /[\\/`]|<!--|-->/.test(code)) return false;
+  let depth = 1;
+  for (let i = head[0].length; i < code.length; i++) {
+    const ch = code[i]!;
+    if (ch === "'" || ch === '"') {
+      i = code.indexOf(ch, i + 1);
+      if (i < 0) return false;
+    } else if (ch === "{") depth++;
+    else if (ch === "}" && --depth === 0) return i === code.length - 1;
+  }
+  return false;
+}
+
+export function hasStartupScript(html: string): boolean {
+  let start = -1;
+  for (const tag of scanHtmlTags(html)) {
+    if (
+      tag.attributes.some(
+        ({ name }) =>
+          name.startsWith("on") &&
+          !["onclick", "oninput", "onchange"].includes(name),
+      )
+    )
+      return true;
+    if (tag.name !== "script") continue;
+    if (!tag.closing) {
+      if (tag.attributes.some(({ name }) => name === "src")) return true;
+      start = tag.end;
+    } else if (start >= 0) {
+      const code = html.slice(start, tag.start).trim();
+      if (code && !declaresHandlerOnly(code)) return true;
+      start = -1;
+    }
+  }
+  return start >= 0;
+}
+
 /**
  * Whether a page draws only once a script has run (#30016), so its twin has
  * to be baked from the live page's DOM: it names a canvas runtime

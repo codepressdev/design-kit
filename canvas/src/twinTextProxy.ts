@@ -35,6 +35,7 @@ import {
   useState,
   type RefObject,
 } from "react";
+import { isWebKit } from "./engine.ts";
 import {
   planProxyBegin,
   planProxyEnd,
@@ -91,7 +92,7 @@ export function planTextProxyWanted(): boolean {
   const forced = (window as { __CODEPRESS_PLAN_TEXT_PROXY__?: unknown })
     .__CODEPRESS_PLAN_TEXT_PROXY__;
   if (typeof forced === "boolean") return forced;
-  return /^Apple/.test(window.navigator?.vendor ?? "");
+  return isWebKit();
 }
 
 const editsValue = (

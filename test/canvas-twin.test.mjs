@@ -18,6 +18,7 @@ const {
   compileTwin,
   compileTwinCss,
   inertStyleText,
+  hasStartupScript,
   isScriptRenderedHtml,
   isRiskyUrl,
   planPagePaper,
@@ -374,6 +375,24 @@ test("an SVG's self-closed shapes stay self-closed, so each draws beside the oth
     ),
     '<svg><g fill="red"><rect width="5" height="5"/></g><circle cx="1" hidden/><circle cx="2"/></svg>',
   );
+});
+
+test("only static controls and simple handler declarations can resume without running startup code (#32973)", () => {
+  const handler = `function change(item) { if (item) { item.textContent = '}' } }`;
+  assert.equal(
+    hasStartupScript(
+      `<button onclick="change(this)">Add</button><script>${handler}</script>`,
+    ),
+    false,
+  );
+  for (const html of [
+    `<script>${handler} change(document.body)</script>`,
+    `<script>function f(){ /* } */ } f()</script>`,
+    '<script src="mockup.js"></script>',
+    '<img onerror="change(this)">',
+    "<script>render(Date.now())</script>",
+  ])
+    assert.equal(hasStartupScript(html), true, html);
 });
 
 test("a page that draws only once its scripts run is script-only; one with content, or no script, is not (#30016)", () => {
@@ -1112,6 +1131,60 @@ test("the bridge says its DOM settled once the page has loaded and gone quiet, e
   bridge.fire("load");
   bridge.runTimers();
   assert.equal(snapshots().length, count);
+});
+
+test("a static return requires the settled frame to confirm there are no applied animations (#32973)", () => {
+  for (const effects of [[], [{ playState: "finished" }], undefined]) {
+    const bridge = runTwinBridge();
+    if (effects) bridge.document.getAnimations = () => effects;
+    bridge.hear(planCapture(true));
+    bridge.runTimers();
+    const settled = bridge.posted.find(
+      (m) => m.type === "cp-plan-dom-snapshot" && m.settled,
+    );
+    assert.ok(settled);
+    assert.equal(
+      parsePlanBridgeMessage(settled).animationFree === true,
+      effects?.length === 0,
+    );
+  }
+});
+
+test("restoring scroll leaves absent and authored style attributes distinct (#32973)", () => {
+  const bridge = runTwinBridge();
+  const { documentElement, body } = bridge.document;
+  // WebKit leaves style="" when the last inline property is removed.
+  function withStyle(element, initial) {
+    let attribute = initial;
+    Object.assign(element, {
+      hasAttribute: (name) => name === "style" && attribute !== null,
+      getAttribute: (name) => (name === "style" ? attribute : null),
+      removeAttribute: (name) => {
+        if (name === "style") attribute = null;
+      },
+      style: {
+        getPropertyValue: () => (initial ? "smooth" : ""),
+        getPropertyPriority: () => (initial ? "important" : ""),
+        setProperty: (name, value, priority) => {
+          attribute = value ? `${name}: ${value} !${priority};` : "";
+        },
+      },
+    });
+  }
+  const restore = () =>
+    bridge.hear({ type: "cp-plan-restore", scroll: { x: 0, y: 64 } });
+  withStyle(documentElement, null);
+  withStyle(body, null);
+  restore();
+  assert.deepEqual(bridge.scrolled.at(-1), [0, 64]);
+  assert.equal(documentElement.getAttribute("style"), null);
+  assert.equal(body.getAttribute("style"), null);
+  const authored = "scroll-behavior: smooth !important;";
+  withStyle(documentElement, authored);
+  withStyle(body, "");
+  restore();
+  assert.equal(documentElement.getAttribute("style"), authored);
+  assert.equal(body.getAttribute("style"), "");
 });
 
 test("the bridge says its DOM only once the canvas asks, then restores state and replays a tap, saying each (#30016)", () => {

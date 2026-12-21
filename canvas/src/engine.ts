@@ -4,6 +4,14 @@ export interface EngineNavigator {
   userAgentData?: { brands?: ReadonlyArray<{ brand: string }> };
 }
 
+/** Safari and iOS WebViews, including browsers with a different user agent. */
+export function isWebKit(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    /^Apple/.test(window.navigator?.vendor ?? "")
+  );
+}
+
 /**
  * Whether the page runs in Chromium (#11454): Chrome, Edge, Electron and
  * Android's WebView, not Safari or Terminal's WKWebView (Chrome on iOS is

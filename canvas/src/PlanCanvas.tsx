@@ -103,7 +103,7 @@ import {
   type CanvasView,
   type PageViewport,
 } from "./canvasModel.ts";
-import { isChromium } from "./engine.ts";
+import { isChromium, isWebKit } from "./engine.ts";
 import { cx, LinkIcon, PlanSkeleton } from "./parts.tsx";
 import {
   PLAN_PAGE_TOUCH_MAX_HEIGHT,
@@ -128,6 +128,7 @@ import {
   type PlanKitGroup,
 } from "./kitStates.ts";
 import {
+  hasStartupScript,
   isScriptRenderedHtml,
   twinDrawsSomething,
   twinHash,
@@ -506,7 +507,8 @@ export type PlanCanvasController = PanZoomController<CanvasMetrics> & {
  * #30849: whether the canvas is on screen. A host that keeps the canvas
  * mounted while it is hidden (the Plans view behind the thread) says false:
  * the canvas then mounts no page's live frame (no `<iframe>`, no bake), and
- * its twins stay as they were. True again, the frames come back as before.
+ * its twins stay as they were. A low-zoom touch WebKit view can resume a
+ * settled twin without starting its frame again until the person uses it.
  */
 export const PlanCanvasActiveContext = createContext(true);
 
@@ -1025,7 +1027,13 @@ export function PlanCanvas({
   // #30016: the pages the person used, newest first: a page clicked or
   // tapped in the last ten seconds is never let go for nearness alone.
   const [recent, setRecent] = useState<{ id: string; at: number }[]>([]);
+  // One automatic frame on touch. The live frame owns eligibility, so
+  // using or replacing it invalidates even a still-pending DOM capture.
+  const unusedFrame = useRef<string | null>(null);
+  const [deferredPage, setDeferredPage] = useState<string | null>(null);
   const noteUse = useCallback((id: string) => {
+    unusedFrame.current = null;
+    setDeferredPage(null);
     const at = Date.now();
     setRecent((current) =>
       current[0]?.id === id && at - current[0].at < 50
@@ -1066,13 +1074,12 @@ export function PlanCanvas({
   // goes. A page's window losing the focus is not that: the person may have
   // gone to another app with their input still open in it.
   const [frameFocus, setFrameFocus] = useState<string | null>(null);
-  const onFrameFocus = useCallback(
-    (id: string, focused: boolean) =>
-      setFrameFocus((current) =>
-        focused ? id : current === id ? null : current,
-      ),
-    [],
-  );
+  const onFrameFocus = useCallback((id: string, focused: boolean) => {
+    if (focused) unusedFrame.current = null;
+    setFrameFocus((current) =>
+      focused ? id : current === id ? null : current,
+    );
+  }, []);
   useEffect(() => {
     // Focus moving between frames: the document's focusin on the frame.
     const onFocusIn = (event: FocusEvent) => {
@@ -1137,6 +1144,8 @@ export function PlanCanvas({
   const drawn = resolveView(controller.view, metrics);
   const coarse = useCoarsePointer();
   const touch = coarsePointer ?? coarse;
+  const [webkit] = useState(isWebKit);
+  const separatePages = touch && webkit;
   // #30718: reserve right room in canvas metrics whenever any page has a side
   // toolbar so desktop Fit, scrollable touch canvases, and title-click focus
   // all leave room for the rightmost/focused page's outside toolbar (`fitScale`
@@ -1184,7 +1193,9 @@ export function PlanCanvas({
   const seenFrame = useRef<number | null>(null);
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
-    const content = contentRef.current;
+    // The frames' layer always has the full unscaled layout, even when
+    // the pages are scaled separately and their parent has no size.
+    const content = separatePages ? frameLayerRef.current : contentRef.current;
     if (!viewport || !content) return;
     setMeasured(true);
     const measure = () => {
@@ -1235,7 +1246,7 @@ export function PlanCanvas({
       observer.disconnect();
       forget();
     };
-  }, [setMetrics]);
+  }, [setMetrics, separatePages]);
 
   // Wheel, pinch, drag, Space + drag and double-click, over the canvas
   // itself; over a page, its bridge sends the wheel and the pinch (`wheel`,
@@ -1712,6 +1723,17 @@ export function PlanCanvas({
   // The bridge and the state strip each replace the snapshot on change.
   // Cache even an empty result, without extending the lifetime of its HTML.
   const [visibility] = useState(() => new WeakMap<TwinSnapshot, boolean>());
+  const snapshotDraws = useCallback(
+    (snapshot: TwinSnapshot) => {
+      let draws = visibility.get(snapshot);
+      if (draws === undefined) {
+        draws = twinDrawsSomething(snapshot.html);
+        visibility.set(snapshot, draws);
+      }
+      return draws;
+    },
+    [visibility],
+  );
   const [bakeFailed, setBakeFailed] = useState<Record<string, string>>({});
   const onSnapshot = useCallback(
     (
@@ -1778,7 +1800,9 @@ export function PlanCanvas({
   // (its frame, when it has one, is switched as well, and says its DOM
   // again); a new frame of the page is given it back.
   const onKitState = useCallback(
-    (page: PlanCanvasPage, change: PlanKitStateChange) =>
+    (page: PlanCanvasPage, change: PlanKitStateChange) => {
+      unusedFrame.current = null;
+      setDeferredPage(null);
       setSnapshots((current) => {
         const known = current[page.key];
         // Reset of the whole page: its twin is its HTML as written again,
@@ -1820,7 +1844,8 @@ export function PlanCanvas({
             useHtml: true,
           },
         };
-      }),
+      });
+    },
     [],
   );
   const twinHtml = pages.map((page) => {
@@ -2187,8 +2212,51 @@ export function PlanCanvas({
     explicitRef.current = explicitKey;
     if (!sameList(wantedPool, poolIds)) setPoolIds(wantedPool);
   }
+  const [pendingTap, setPendingTap] = useState<PendingTap | null>(null);
+  // #32973: rebuilding the same frame on every tab return grows WebContent.
+  // Remember only its key on hide. A settled snapshot must still match the
+  // source, and the mounted twin must draw something. A tap or keyboard
+  // focus clears the deferral in noteUse, even for the last-used page.
+  const passiveIndex =
+    lowZoom && webkit && poolIds.length === 1 ? indexOfId(poolIds[0]!) : -1;
+  const passive = pages[passiveIndex];
+  const captured = passive && snapshotOf(passive);
+  const resumable =
+    passive &&
+    typeof passive.html === "string" &&
+    !passive.pinnedLive &&
+    twinSlice[passiveIndex] &&
+    controller.focused !== idOf(passive) &&
+    linked !== idOf(passive) &&
+    pendingTap?.id !== idOf(passive) &&
+    captured?.settled
+      ? pageSizeKey(passive.key, passive.viewport)
+      : null;
+  const wasActive = useRef(active);
+  useLayoutEffect(() => {
+    if (wasActive.current && !active) {
+      setDeferredPage(
+        resumable &&
+          unusedFrame.current === resumable &&
+          captured &&
+          snapshotDraws(captured) &&
+          (deferredPage === resumable ||
+            (typeof captured.source === "string" &&
+              !hasStartupScript(captured.source)))
+          ? resumable
+          : null,
+      );
+    } else if (deferredPage !== null && deferredPage !== resumable) {
+      setDeferredPage(null);
+    }
+    wasActive.current = active;
+  }, [active, deferredPage, captured, resumable, snapshotDraws]);
+  const deferFrame = deferredPage !== null && deferredPage === resumable;
   const livePool = pages.map(
-    (page, index) => twinBacked[index] === true && poolIds.includes(idOf(page)),
+    (page, index) =>
+      twinBacked[index] === true &&
+      poolIds.includes(idOf(page)) &&
+      !(deferFrame && index === passiveIndex),
   );
 
   // #30016: a page whose HTML has a script it would run (a JSX or Mermaid
@@ -2212,12 +2280,7 @@ export function PlanCanvas({
       return false;
     const snapshot = snapshotOf(page);
     if (!snapshot || (index === bakingIndex && !snapshot.settled)) return true;
-    let draws = visibility.get(snapshot);
-    if (draws === undefined) {
-      draws = twinDrawsSomething(snapshot.html);
-      visibility.set(snapshot, draws);
-    }
-    return !draws;
+    return !snapshotDraws(snapshot);
   };
   if (
     !frozen &&
@@ -2258,7 +2321,6 @@ export function PlanCanvas({
 
   // #30016: a tap on a twin promotes its page and is made again in its
   // frame once that frame is ready (dropped after `PLAN_TAP_REPLAY_MS`).
-  const [pendingTap, setPendingTap] = useState<PendingTap | null>(null);
   const tapStep = useRef(0);
   // Below 50% on a touch screen a tall page's frame is clipped: it is drawn
   // over the part of the page that was tapped (content px from its top).
@@ -2777,6 +2839,11 @@ export function PlanCanvas({
 
   const dotsImage = "radial-gradient(currentColor 1px, transparent 1.5px)";
   const drawnScale = drawn.scale * (nudge && chromium ? 1.0001 : 1);
+  // #32973: a composited descendant of a Static Twin can make WebKit
+  // rasterize the entire transformed canvas at device resolution. Below
+  // 50%, scale each page about its own origin instead. Its contents still
+  // lay out at their original width. A pinch drives the layers together.
+  const pageScale = separatePages && lowZoom && !pinching ? drawnScale : 1;
   groundRef.current = {
     size: `${dots}px ${dots}px`,
     position: `${extents.left}px ${extents.top}px`,
@@ -2793,6 +2860,18 @@ export function PlanCanvas({
       : { transform: `scale(${drawnScale})` }),
     transformOrigin: "0 0",
   };
+  const touchPagesStyle: CSSProperties =
+    pageScale === 1
+      ? touchContentStyle
+      : {
+          left: extents.left,
+          top: extents.top,
+          width: 0,
+          height: 0,
+          zIndex: 0,
+          // Replace any transform written directly during a pinch.
+          transform: "none",
+        };
   return (
     <div
       ref={viewportRef}
@@ -2803,6 +2882,7 @@ export function PlanCanvas({
       // Pans by itself; never one of the column's sideways scrollers.
       data-allow-x-scroll
       data-scale={drawn.scale}
+      data-deferred-preview={(!active && deferFrame && !holdsEdit) || undefined}
       data-fit={controller.view.fit || undefined}
       data-settled={settled || undefined}
       data-touch={touch || undefined}
@@ -2885,7 +2965,7 @@ export function PlanCanvas({
         className="cpc-layer"
         style={
           touch
-            ? touchContentStyle
+            ? touchPagesStyle
             : {
                 width: layout.width,
                 height: layout.height,
@@ -2904,6 +2984,7 @@ export function PlanCanvas({
           <ScratchpadArea
             band={band}
             scale={drawn.scale}
+            pageScale={pageScale}
             title={scratchpad.title}
             detail={scratchpad.detail}
             onToggle={toggleScratchpad}
@@ -2917,6 +2998,7 @@ export function PlanCanvas({
             key={pageSizeKey(page.key, page.viewport)}
             page={page}
             position={layout.positions[index] ?? { x: 0, y: 0 }}
+            pageScale={pageScale}
             // #22281: a carried page keeps its frame wherever it is carried.
             // Below 50% on a touch screen (#23116) the budget alone decides:
             // a carried page that is not live is carried as its placeholder.
@@ -3003,6 +3085,7 @@ export function PlanCanvas({
             // baker inspect its snapshot before restarting the deadline.
             onBakeFailed={frozen ? undefined : onBakeFailed}
             onSnapshot={onSnapshot}
+            unusedFrame={separatePages ? unusedFrame : undefined}
             pendingTap={
               pendingTap && pendingTap.id === (page.id ?? page.key)
                 ? pendingTap
@@ -3072,8 +3155,7 @@ export function PlanCanvas({
             aria-hidden="true"
             className="cpc-drag-origin"
             style={{
-              left: pageDrag.from.x,
-              top: pageDrag.from.y,
+              ...pagePosition(pageDrag.from, pageScale),
               width: boxes[pageDrag.index]?.width ?? 0,
               height: boxes[pageDrag.index]?.height ?? 0,
               borderWidth: 2 / drawn.scale,
@@ -3184,12 +3266,14 @@ export function PlanCanvas({
 function ScratchpadArea({
   band,
   scale,
+  pageScale,
   title,
   detail,
   onToggle,
 }: {
   band: ScratchpadBand;
   scale: number;
+  pageScale: number;
   title: string;
   detail: string;
   onToggle: (open: boolean) => void;
@@ -3207,11 +3291,11 @@ function ScratchpadArea({
       data-count={band.count}
       className={cx("cpc-scratchpad", !band.open && "cpc-scratchpad--folded")}
       style={{
-        left: -SCRATCHPAD_OUTSET / at,
-        top,
+        left: (-SCRATCHPAD_OUTSET / at) * pageScale,
+        top: top * pageScale,
         width: band.width * at + 2 * SCRATCHPAD_OUTSET,
         height,
-        transform: `scale(${1 / at})`,
+        transform: `scale(${pageScale / at})`,
         transformOrigin: "0 0",
       }}
     >
@@ -3305,6 +3389,22 @@ function ScratchpadHint({
   );
 }
 
+function pagePosition(
+  { x, y }: { x: number; y: number },
+  scale: number,
+): CSSProperties {
+  return scale === 1
+    ? { left: x, top: y }
+    : {
+        // Match the live layer's order. WebKit rounds layout offsets, so
+        // setting left/top after scaling can expose a seam at fractional zoom.
+        left: 0,
+        top: 0,
+        transform: `scale(${scale}) translate(${x}px, ${y}px)`,
+        transformOrigin: "0 0",
+      };
+}
+
 type FrameState =
   | { kind: "measuring" }
   | { kind: "fallback" }
@@ -3319,6 +3419,7 @@ type FrameState =
 function CanvasPage({
   page,
   position,
+  pageScale,
   mounted,
   known,
   maxHeight,
@@ -3366,6 +3467,7 @@ function CanvasPage({
   baking = false,
   onBakeFailed,
   onSnapshot,
+  unusedFrame,
   pendingTap = null,
   onTapDone,
   onTwinTap,
@@ -3380,6 +3482,7 @@ function CanvasPage({
    *  page), each of which ends the page's proxy field. */
   gestures?: PlanGestureBus | null;
   page: PlanCanvasPage;
+  pageScale: number;
   /** #30016: the page takes part in the twin engine (it was given `html`,
    *  a string or null): its frame says its DOM, and is drawn over its twin. */
   engine?: boolean;
@@ -3401,6 +3504,7 @@ function CanvasPage({
    *  DOM, never shown. */
   baking?: boolean;
   onBakeFailed?: (key: string, html: string) => void;
+  unusedFrame?: MutableRefObject<string | null>;
   onSnapshot?: (
     key: string,
     source: string | null | undefined,
@@ -3802,7 +3906,7 @@ function CanvasPage({
     const target = frameRef.current?.contentWindow;
     if (!engineRef.current || bridgeSent.current || !target) return;
     bridgeSent.current = true;
-    target.postMessage(planCapture(), "*");
+    target.postMessage(planCapture(!!unusedFrame && !bakingRef.current), "*");
     const saved = restoreRef.current;
     const clip = clipRef.current;
     if (saved || clip) {
@@ -3820,7 +3924,7 @@ function CanvasPage({
     }
     sendTap();
     readyProxy();
-  }, [sendTap, readyProxy]);
+  }, [sendTap, readyProxy, unusedFrame]);
   // A clipped frame moved to the part of the page tapped scrolls there; a
   // frame no longer clipped (zoomed past the clip, or a larger budget) has
   // its page scrolled back, at once, to where it was before it went live.
@@ -4010,6 +4114,15 @@ function CanvasPage({
             bakingRef.current ||
             interactedRef.current ||
             htmlChanged;
+          if (unusedFrame && !bakingRef.current) {
+            unusedFrame.current =
+              snapshot.settled &&
+              snapshot.animationFree &&
+              !interactedRef.current &&
+              !htmlChanged
+                ? pageSizeKey(page.key, pageRef.current.viewport)
+                : null;
+          }
           onSnapshotRef.current?.(page.key, sourceHtml, snapshot, useHtml);
         }
         // A page being baked that is still settling has its full time again
@@ -4164,6 +4277,7 @@ function CanvasPage({
     onFocusPage,
     pressId,
     page.key,
+    unusedFrame,
     startBridge,
   ]);
 
@@ -4238,35 +4352,40 @@ function CanvasPage({
   useEffect(() => {
     if (!measuring) onMeasured(sizeKey);
   }, [measuring, sizeKey, onMeasured]);
-  const ref = useCallback((frame: HTMLIFrameElement | null) => {
-    if (frame !== frameRef.current) {
-      latchedPress.current = null;
-      bridgeSent.current = false;
-      sentTap.current = null;
-      clipOwnsScroll.current = false;
-      restoresOut.current = 0;
-      ownHeight.current = null;
-      interactedRef.current = false;
-      firstSnapshotRef.current = null;
-      const current = stateRef.current;
-      floor.current =
-        frame && twinStandsInRef.current && current.kind === "sized"
-          ? current.height
-          : null;
-      // A frame that goes holds no focus, and ends its proxy.
-      if (frameRef.current) {
-        onFrameFocusRef.current?.(pressIdRef.current, false);
-        proxyRef.current.frameGone();
+  const ref = useCallback(
+    (frame: HTMLIFrameElement | null) => {
+      if (frame !== frameRef.current) {
+        if (frame && unusedFrame && !bakingRef.current)
+          unusedFrame.current = null;
+        latchedPress.current = null;
+        bridgeSent.current = false;
+        sentTap.current = null;
+        clipOwnsScroll.current = false;
+        restoresOut.current = 0;
+        ownHeight.current = null;
+        interactedRef.current = false;
+        firstSnapshotRef.current = null;
+        const current = stateRef.current;
+        floor.current =
+          frame && twinStandsInRef.current && current.kind === "sized"
+            ? current.height
+            : null;
+        // A frame that goes holds no focus, and ends its proxy.
+        if (frameRef.current) {
+          onFrameFocusRef.current?.(pressIdRef.current, false);
+          proxyRef.current.frameGone();
+        }
       }
-    }
-    frameRef.current = frame;
-    setFramed(frame !== null);
-    if (frame === null) {
-      setFrameLoaded(false);
-      setLoadFallback(false);
-      setFrameKitGroups(null);
-    }
-  }, []);
+      frameRef.current = frame;
+      setFramed(frame !== null);
+      if (frame === null) {
+        setFrameLoaded(false);
+        setLoadFallback(false);
+        setFrameKitGroups(null);
+      }
+    },
+    [unusedFrame],
+  );
   const onFrameLoad = useCallback(() => {
     latchedPress.current = null;
     setRevealed(true);
@@ -4606,8 +4725,7 @@ function CanvasPage({
       className={cx("cpc-page cpc-bg-background", lifted && "cpc-lifted")}
       style={
         {
-          left: lifted?.x ?? position.x,
-          top: lifted?.y ?? position.y,
+          ...pagePosition(lifted ?? position, pageScale),
           width,
           height,
           // #30155: its keyboard focus ring, at 2 screen px whatever the zoom.
@@ -4635,6 +4753,7 @@ function CanvasPage({
         page={page}
         width={width}
         scale={scale}
+        separateLayer={pageScale !== 1 && twin !== null}
         movable={movable}
         linked={linked}
         room={labelRoom}
@@ -4931,6 +5050,7 @@ function PageLabel({
   page,
   width,
   scale,
+  separateLayer = false,
   movable,
   lifted,
   onPointerDown,
@@ -4945,6 +5065,7 @@ function PageLabel({
   page: PlanCanvasPage;
   width: number;
   scale: number;
+  separateLayer?: boolean;
   movable: boolean;
   lifted: boolean;
   /** #25494: a Linked chip after the title. */
@@ -5005,6 +5126,9 @@ function PageLabel({
         bottom: `calc(100% + ${PLAN_LABEL_RING_OUT / scale}px)`,
         transform: `scale(${1 / scale})`,
         transformOrigin: "0 100%",
+        // #32973: WebKit can back the whole preview again to paint its
+        // counter-scaled label. Isolate just the labels of mounted twins.
+        willChange: separateLayer ? "transform" : undefined,
         ...(fit.maxHeight !== null ? { maxHeight: fit.maxHeight } : {}),
       }}
     >
