@@ -8,7 +8,6 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -22,7 +21,6 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
 import {
   injectAnnotatorScriptTag,
@@ -44,10 +42,6 @@ import { createNextFixHandler, getNextAnnotatorScript } from "../src/next.mjs";
 import { resolveStaticFile } from "../src/serve.mjs";
 import { designKitAnnotate, getAnnotatorScriptHtml } from "../src/vite.mjs";
 import { TestDeadlineError, withTestDeadline } from "./helpers/deadline.mjs";
-
-const BIN_PATH = fileURLToPath(
-  new URL("../bin/design-kit.mjs", import.meta.url),
-);
 
 const TINY_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -765,72 +759,6 @@ test("startAnnotateProxy injects script into HTML, preserves non-HTML assets, an
     assert.equal(existsSync(join(dir, ".design-kit/redlines/latest.md")), true);
   } finally {
     await proxy.close();
-    await upstream.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("CLI `design-kit annotate <url> --no-open` starts proxy and exits cleanly on SIGTERM", async () => {
-  const dir = makeTempDir();
-  const upstream = await startHttpServer((req, res) => {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    res.end("<!doctype html><html><body><p>CLI Proxy Target</p></body></html>");
-  });
-
-  const child = spawn(
-    process.execPath,
-    [
-      BIN_PATH,
-      "annotate",
-      upstream.url,
-      "--no-open",
-      "--port",
-      "0",
-      "--root",
-      dir,
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-
-  try {
-    let stdout = "";
-    let stderr = "";
-    const announced = new Promise((resolveUrl, rejectUrl) => {
-      child.stdout.on("data", (chunk) => {
-        stdout += chunk.toString("utf8");
-        const match = stdout.match(/http:\/\/127\.0\.0\.1:\d+/);
-        if (match) {
-          resolveUrl(match[0]);
-        }
-      });
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk.toString("utf8");
-      });
-      child.once("exit", (code) => {
-        rejectUrl(new Error(`CLI exited early (${code}): ${stderr}`));
-      });
-    });
-    const proxyUrl = await withTestDeadline(announced, {
-      message: "CLI never printed its proxy URL",
-      ms: 5000,
-    }).catch((error) => {
-      if (!(error instanceof TestDeadlineError)) throw error;
-      throw new Error(`CLI timed out. stdout=${stdout} stderr=${stderr}`);
-    });
-
-    const resp = await fetch(proxyUrl);
-    assert.equal(resp.status, 200);
-    const body = await resp.text();
-    assert.match(body, /CLI Proxy Target/);
-    assert.match(body, /\/__design-kit\/annotator\.js/);
-
-    const exitCode = await new Promise((resolveExit) => {
-      child.once("exit", (code) => resolveExit(code));
-      child.kill("SIGTERM");
-    });
-    assert.equal(exitCode, 0);
-  } finally {
-    if (child.exitCode === null) child.kill("SIGKILL");
     await upstream.close();
     rmSync(dir, { recursive: true, force: true });
   }

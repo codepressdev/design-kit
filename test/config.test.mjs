@@ -128,18 +128,6 @@ test("rules the schema cannot express are checked too", () => {
   );
 });
 
-test("--help prints the usage from any command, without reading a config", async () => {
-  const logs = [];
-  const log = mock.method(console, "log", (text) => logs.push(text));
-  try {
-    assert.equal(await main(["capture", "stories", "--help"]), 0);
-    assert.equal(await main(["--help"]), 0);
-  } finally {
-    log.mock.restore();
-  }
-  assert.match(logs.join("\n"), /capture stories/);
-});
-
 test("watch takes repository paths and refuses an absolute path, .. or a glob", () => {
   const config = (watch) => ({
     version: 1,

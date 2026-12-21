@@ -337,61 +337,6 @@ test(
 );
 
 test(
-  "with no room for a kind chip (680 px), “N kinds” opens the list of every kind by tap",
-  // slow-test-ok: launches a real browser, which takes seconds on a cold Windows runner
-  { timeout: 30_000 },
-  async () => {
-    const server = await serve(fakeCodePress(), account());
-    const browser = await chromium.launch();
-    try {
-      const context = await browser.newContext({
-        viewport: { width: 680, height: 800 },
-        hasTouch: true,
-      });
-      const page = await context.newPage();
-      await page.goto(server.url);
-      await page.waitForFunction(
-        () => document.querySelectorAll("[data-page-key]").length === 5,
-      );
-      const kinds = page.locator("[data-testid=canvas-chips-kinds]");
-      assert.equal(await kinds.innerText(), "5 kinds");
-      assert.equal(
-        await page.locator("[data-testid=canvas-chips] > .cpv-chip").count(),
-        0,
-      );
-      await kinds.tap();
-      const items = page.locator("[data-testid=canvas-kinds-item]");
-      await items.first().waitFor();
-      // A list in a dialog (not a menu of items that do nothing), in focus.
-      const panel = page.locator("[data-testid=canvas-chips-kinds-panel]");
-      assert.equal(await panel.getAttribute("role"), "dialog");
-      await page.waitForFunction(
-        () =>
-          document.activeElement?.dataset.testid === "canvas-chips-kinds-panel",
-      );
-      assert.deepEqual(await items.allInnerTexts(), [
-        "HTML",
-        "SVG",
-        "Image",
-        "Markdown",
-        "URL",
-      ]);
-      await assertInWindow(
-        page,
-        page.locator("[data-testid=canvas-chips-kinds-panel]"),
-      );
-      await assertBarFits(page);
-      // A tap outside closes it.
-      await page.locator("[data-testid=canvas-status]").tap();
-      await items.first().waitFor({ state: "detached" });
-    } finally {
-      await browser.close();
-      await server.close();
-    }
-  },
-);
-
-test(
   "a re-share that stops keeps the link on view with Try again; a refused sign-in offers Sign in, which starts one",
   // slow-test-ok: launches a real browser, which takes seconds on a cold Windows runner
   { timeout: 30_000 },

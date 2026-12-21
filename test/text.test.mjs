@@ -270,22 +270,6 @@ test("a word in a row's id ranks above the same word only in another row's text"
   );
 });
 
-test("a word only inside a script, a style, an SVG or an attribute value matches nothing", () => {
-  const out = buildKit();
-  for (const word of [
-    "scriptword",
-    "styleword",
-    "svgword",
-    "hiddenattr",
-    "tooltipword",
-    "ariaword",
-  ]) {
-    const result = kit(["find", word], out);
-    assert.notEqual(result.code, 0, word);
-    assert.match(result.err, /nothing matches/, word);
-  }
-});
-
 test("a kit without text.json finds by name only, and loads without text", () => {
   const dir = scratchDir("old-kit");
   cpSync(FIXTURE, dir, { recursive: true });

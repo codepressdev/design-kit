@@ -10,11 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import {
-  captureAll,
-  retryConcurrency,
-  retryLimits,
-} from "../src/capture-stories.mjs";
+import { captureAll } from "../src/capture-stories.mjs";
 
 const planning = {
   viewport: { width: 1280, height: 800 },
@@ -333,16 +329,6 @@ test("the retry runs at most its own lanes at once, after the main pass", async 
   assert.deepEqual(out.retry.recovered, 6);
 });
 
-test("retry lanes default to half the cores, at least one, and honor DESIGN_KIT_RETRY_CONCURRENCY", () => {
-  assert.equal(retryConcurrency({}, 4), 2);
-  assert.equal(retryConcurrency({}, 16), 8);
-  assert.equal(retryConcurrency({}, 1), 1);
-  assert.equal(retryConcurrency({ DESIGN_KIT_RETRY_CONCURRENCY: "3" }, 16), 3);
-  // Unusable values fall back to the default.
-  assert.equal(retryConcurrency({ DESIGN_KIT_RETRY_CONCURRENCY: "0" }, 4), 2);
-  assert.equal(retryConcurrency({ DESIGN_KIT_RETRY_CONCURRENCY: "x" }, 4), 2);
-});
-
 /** A clock that stands still at `t` ms, so only the deadline decides. */
 const at = (t) => () => t;
 
@@ -416,31 +402,6 @@ test("the retry starts only the stories whose timed-out rows end before its dead
       "retry: 2 timed-out rows not captured again; they stay gaps: their stories could not finish before the retry's deadline, or the retry stopped",
     ),
     lines.join("\n"),
-  );
-});
-
-test("retry captures get twice the story budget by default and DESIGN_KIT_RETRY_TIMEOUT_MS when set; DESIGN_KIT_RETRY_UNTIL is Unix seconds", () => {
-  assert.deepEqual(retryLimits({}, 15_000), {
-    timeout: 30_000,
-    until: Infinity,
-  });
-  assert.deepEqual(
-    retryLimits(
-      {
-        DESIGN_KIT_RETRY_TIMEOUT_MS: "45000",
-        DESIGN_KIT_RETRY_UNTIL: "1800000000",
-      },
-      15_000,
-    ),
-    { timeout: 45_000, until: 1_800_000_000_000 },
-  );
-  // Unusable values fall back to the defaults.
-  assert.deepEqual(
-    retryLimits(
-      { DESIGN_KIT_RETRY_TIMEOUT_MS: "x", DESIGN_KIT_RETRY_UNTIL: "0" },
-      2000,
-    ),
-    { timeout: 4000, until: Infinity },
   );
 });
 

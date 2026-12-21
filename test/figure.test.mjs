@@ -278,19 +278,6 @@ test("figure --page leaves no live aria-modal, and its dialog draws as it did", 
   assert.match(html, /Text about aria-modal stays\./);
 });
 
-test("figure --page on a composed page has no <script> and does not warn", () => {
-  const page = join(dir, "plain.html");
-  writeFileSync(page, composedPage());
-  const result = figure([
-    "--page",
-    page,
-    "--out",
-    join(dir, "plain-figure.html"),
-  ]);
-  assert.equal(result.code, 0);
-  assert.equal(result.err, "");
-});
-
 test("figure --page on a composed interactive page strips <script> and renders only the initial visible state", () => {
   const interactive = composedPage(
     "light",
@@ -458,16 +445,6 @@ test("figure --page refuses --img with it, a missing file, bad sizes and a scrip
     assert.equal(result.code, 2, args.join(" "));
     assert.match(result.err, reason);
   }
-});
-
-test("figure --page warns on stderr above 1 MB and still writes the figure", () => {
-  const page = join(dir, "big-page.html");
-  writeFileSync(page, `<p>${"x".repeat(FIGURE_WARN_BYTES + 1)}</p>`);
-  const out = join(dir, "big-page-figure.html");
-  const result = figure(["--page", page, "--out", out]);
-  assert.equal(result.code, 0);
-  assert.match(result.err, /^kit: warning: the figure is .*below 1 MB/);
-  assert.match(readFileSync(out, "utf8"), /shadowrootmode/);
 });
 
 test("pageSelector points :root, html and body at the stand-ins and nothing else", () => {

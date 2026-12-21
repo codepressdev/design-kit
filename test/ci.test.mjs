@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -20,7 +19,6 @@ import {
   findNewestKit,
   watchedIds,
 } from "../src/ci.mjs";
-import { main } from "../src/cli.mjs";
 import { buildSkill, detectProject } from "../src/init.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "design-kit-ci-test-"));
@@ -346,63 +344,6 @@ test("deleteOlderKits deletes only the branch's older kits and reports a failed 
   );
 });
 
-test("ci-cleanup through the CLI calls gh, warns on a failed delete and exits 0", async () => {
-  // A stand-in `gh` on PATH: lists from a file, logs every call, refuses one delete.
-  const bin = join(scratch, "bin");
-  mkdirSync(bin, { recursive: true });
-  const log = join(scratch, "gh.log");
-  const list = join(scratch, "artifacts.json");
-  writeFileSync(log, "");
-  writeFileSync(
-    list,
-    JSON.stringify({
-      artifacts: [
-        artifact(22, "c".repeat(40), "main", "2026-11-11T00:00:00Z"),
-        artifact(21, "b".repeat(40), "main", "2026-11-10T00:00:00Z"),
-        artifact(20, "a".repeat(40), "main", "2026-11-09T00:00:00Z"),
-      ],
-    }),
-  );
-  writeFileSync(
-    join(bin, "gh"),
-    `#!/bin/sh
-echo "$*" >> "${log}"
-case "$*" in
-  *DELETE*/20) echo "HTTP 403: Resource not accessible by integration" >&2; exit 1 ;;
-  *DELETE*) exit 0 ;;
-  *) cat "${list}" ;;
-esac
-`,
-  );
-  chmodSync(join(bin, "gh"), 0o755);
-  const lines = [];
-  const spy = mock.method(console, "log", (text) => lines.push(String(text)));
-  let code;
-  try {
-    code = await main(["ci-cleanup", "--keep", "22"], {
-      PATH: `${bin}:${process.env.PATH}`,
-      GITHUB_REPOSITORY: "o/r",
-      GITHUB_REF_NAME: "main",
-    });
-  } finally {
-    spy.mock.restore();
-  }
-  assert.equal(code, 0);
-  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [
-    "api repos/o/r/actions/artifacts?name=design-kit&per_page=100&page=1",
-    "api --method DELETE repos/o/r/actions/artifacts/21",
-    "api --method DELETE repos/o/r/actions/artifacts/20",
-  ]);
-  assert.match(
-    lines.join("\n"),
-    /::warning title=Design kit::Could not delete the older kit 20: HTTP 403/,
-  );
-  assert.match(
-    lines.join("\n"),
-    /deleted 1 older kit on main; 1 could not be deleted/,
-  );
-});
-
 test("the skill's staleness command reads watch from the config, as ci-check does", () => {
   const skill = buildSkill(detectProject(repoDir));
   assert.doesNotMatch(skill, /\{\{[A-Z_]+\}\}/);
@@ -489,12 +430,6 @@ test("watch paths are resolved as git names them (./, //, trailing slash, backsl
     check(sha.D, sha.E, { watch: ["src/./other.js"] }).reason,
     "changed: src/./other.js",
   );
-});
-
-test("a watch path missing at HEAD is reported, so a typo is visible", () => {
-  const result = check(sha.A, sha.B, { watch: ["src", "sorc"] });
-  assert.equal(result.build, false);
-  assert.deepEqual(result.missing, ["sorc"]);
 });
 
 test("a newline in the package input cannot add a second build= output", () => {

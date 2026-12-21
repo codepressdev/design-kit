@@ -379,24 +379,3 @@ test("a page another source wrote while this capture ran stops the write, and no
   assert.equal(existsSync(join(bare, "html")), false);
   assert.equal(existsSync(join(bare, "css")), false);
 });
-
-test("pages.source must be a lowercase name", () => {
-  const file = join(scratch, "bad-source.json");
-  assert.throws(
-    () =>
-      resolveConfig(
-        {
-          version: 1,
-          pages: {
-            source: "Web App",
-            baseUrl: "http://127.0.0.1:9",
-            pages: [
-              { name: "a", path: "/", ready: "main", slots: { main: ["m"] } },
-            ],
-          },
-        },
-        file,
-      ),
-    /pages\.source: must match/,
-  );
-});

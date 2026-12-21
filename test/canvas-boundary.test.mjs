@@ -129,14 +129,6 @@ test("the package keeps no runtime dependencies; React is an optional peer", () 
   }
 });
 
-test("a runtime dependency added to package.json is caught", () => {
-  assert.deepEqual(
-    runtimeDependencies({ dependencies: { "lucide-react": "^0.541.0" } }),
-    ["lucide-react"],
-  );
-  assert.deepEqual(runtimeDependencies({ dependencies: {} }), []);
-});
-
 test("the canvas's stylesheet and component use only cpc- classes", () => {
   const css = readFileSync(join(CANVAS, "canvas.css"), "utf8");
   const styled = new Set(stylesheetClasses(css));

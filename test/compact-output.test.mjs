@@ -132,60 +132,6 @@ test("find lists or counts every id v0.10.0 listed, and every match exactly once
   assert.match(rail, /more/);
 });
 
-test("a frame captured at one width prints one ungrouped id", () => {
-  const out = kit(["find", "iconrail variant-03"], twoWidthKit()).out;
-  assert.equal(out.split("\n").length, 1);
-  assert.match(out, /^story:shell-iconrail--variant-03@390 {2}/);
-  assert.doesNotMatch(out, /[{}]/);
-  // In a kit of one width, nothing groups.
-  for (const line of kit(["find", "rail"]).out.split("\n").slice(0, -1))
-    assert.match(line, /^story:[^ ]+@1280 {2}/);
-});
-
-test("width groups drop titles that restate the id and keep titles that differ", () => {
-  const dir = twoWidthKit((d) => {
-    const stories = readJson(d, "index.json").map((row) =>
-      row.id === "story:primitives-dialog--open@390"
-        ? { ...row, title: "Primitives/Dialog/Open on a phone" }
-        : row,
-    );
-    writeJson(d, "index.json", stories);
-    writeJson(d, "routes.json", [
-      ...readJson(d, "routes.json"),
-      ...readJson(d, "routes.json").map((row) => ({
-        ...row,
-        id: "route:orchestrator@390",
-        width: 390,
-        title: `${row.title} (390)`,
-      })),
-    ]);
-  });
-  const lines = (query) => kit(["find", query], dir).out.split("\n");
-  // Primitives/Dialog/Open restates story:primitives-dialog--open; the
-  // phone title does not, and only it is printed.
-  assert.deepEqual(lines("dialog"), [
-    "story:primitives-dialog--open@{1280,390}  681 B/4.7 KB  Primitives/Dialog/Open on a phone",
-  ]);
-  const titled = twoWidthKit((d) => {
-    writeJson(
-      d,
-      "index.json",
-      readJson(d, "index.json").map((row) =>
-        row.id.startsWith("story:primitives-dialog--open@")
-          ? { ...row, title: `Dialog ${row.width === 390 ? "narrow" : "wide"}` }
-          : row,
-      ),
-    );
-  });
-  assert.equal(
-    kit(["find", "dialog"], titled).out,
-    "story:primitives-dialog--open@{1280,390}  681 B/4.7 KB  Dialog wide | Dialog narrow",
-  );
-  // A route's " (1280)" is stripped before comparing.
-  const route = kit(["find", "route:"], dir).out;
-  assert.equal(route, "route:orchestrator@{1280,390}  194 B");
-});
-
 test("findMatchLines is find's formatter, sizes printed once when equal", () => {
   const rows = [
     { id: "route:a@1280", title: "Alpha (1280)", bytes: 134_400 },

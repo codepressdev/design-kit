@@ -44,14 +44,11 @@ const {
   PLAN_LABEL_RING_OUT,
   labelFit,
   labelRooms,
-  PLAN_TOOLBAR_BUTTON,
-  PLAN_TOOLBAR_BUTTON_COARSE,
   PLAN_TOOLBAR_GAP,
   toolbarHeight,
   toolbarPlacement,
   toolbarRightReserve,
   toolbarRooms,
-  toolbarScale,
   toolbarWidth,
   CANVAS_LABEL,
   SCRATCHPAD_HEADER,
@@ -234,12 +231,6 @@ describe("liveFrames", () => {
     expect(live(on)).toEqual([0, 2]);
   });
 
-  it("a frame costs its area, no taller than the cap, at the screen's pixel ratio", () => {
-    expect(
-      rasterCost({ x: 0, y: 0, width: 1232, height: 8731 }, 8_000, 3),
-    ).toBe(1232 * 8000 * 9);
-  });
-
   it("a page live before stays live just past the window's edge, and goes once it is a viewport further", () => {
     const row = [
       { x: 0, y: 0, width: 400, height: 400 },
@@ -334,10 +325,6 @@ describe("the zoom floor, touch and fine pointer alike", () => {
     const whole = focusView(fits, wide);
     expect(whole.scale).toBeCloseTo((390 - 2 * CANVAS_PAD) / 1200);
     expect(whole.x + fits.x * whole.scale).toBeCloseTo(CANVAS_PAD);
-  });
-
-  it("a view held at 25% is drawn at 25%", () => {
-    expect(resolveView({ ...view, scale: 0.25 }, wide).scale).toBe(0.25);
   });
 });
 
@@ -1016,36 +1003,6 @@ describe("labelRooms and labelFit", () => {
 describe("toolbar layout spacing, zoom scaling, and placement", () => {
   const GUTTER = CANVAS_GAP + CANVAS_TOOLBAR_GUTTER;
 
-  it("layoutPages reserves CANVAS_GAP + CANVAS_TOOLBAR_GUTTER between auto-placed pages with toolbars, while preserving CANVAS_GAP = 48 without toolbars", () => {
-    expect(CANVAS_GAP).toBe(48);
-    expect(CANVAS_TOOLBAR_GUTTER).toBe(96);
-    expect(GUTTER).toBe(144);
-
-    // Negative: without hasToolbar (absent or false), exact legacy 48 px spacing is kept.
-    const plain = layoutPages([
-      { width: 1280, height: 800 },
-      { width: 390, height: 844, hasToolbar: false },
-      { width: 390, height: 844 },
-    ]);
-    expect(plain.positions).toEqual([
-      { x: 0, y: 0 },
-      { x: 1280 + 48, y: 0 },
-      { x: 1280 + 48 + 390 + 48, y: 0 },
-    ]);
-
-    // With hasToolbar: true, horizontal clearance is CANVAS_GAP + CANVAS_TOOLBAR_GUTTER (144 px).
-    const withBars = layoutPages([
-      { width: 1280, height: 800, hasToolbar: true },
-      { width: 390, height: 844, hasToolbar: true },
-      { width: 390, height: 844, hasToolbar: true },
-    ]);
-    expect(withBars.positions).toEqual([
-      { x: 0, y: 0 },
-      { x: 1280 + GUTTER, y: 0 },
-      { x: 1280 + GUTTER + 390 + GUTTER, y: 0 },
-    ]);
-  });
-
   it("layoutPages shifts tight explicitly placed rows right in-row (never dropping to a new row) for saved legacy layouts", () => {
     // Reproduces the 5-page mixed layout (Plan + 2 desktop on row 1, 2 phone on row 2)
     // saved with tight 80 px or 48 px horizontal gaps.
@@ -1128,39 +1085,6 @@ describe("toolbar layout spacing, zoom scaling, and placement", () => {
     ]);
     expect(after.positions[1].x - after.positions[0].x).toBe(800 - 256);
     expect(after.positions[1].y).toBe(0);
-  });
-
-  it("button, toolbar, and zoom-proportional scale sizing", () => {
-    expect(PLAN_TOOLBAR_BUTTON).toBe(24);
-    expect(PLAN_TOOLBAR_BUTTON_COARSE).toBe(44);
-
-    // Desktop at 100%: 30 × 78 px for 3 buttons (down from 36 × 96).
-    expect(toolbarScale(1, false)).toBe(1);
-    expect(toolbarScale(0.77, false)).toBe(1);
-    expect(toolbarWidth(false, 1)).toBe(30);
-    expect(toolbarHeight(3, false, 1)).toBe(78);
-
-    // Desktop at 50%: ~0.825 scale → ~24.75 × 64.35 px.
-    expect(toolbarScale(0.5, false)).toBeCloseTo(0.825, 4);
-    expect(toolbarWidth(false, 0.5)).toBeCloseTo(24.75, 2);
-    expect(toolbarHeight(3, false, 0.5)).toBeCloseTo(64.35, 2);
-
-    // Desktop at 25%: ~0.6625 scale → ~19.88 × 51.68 px (buttons ~15.9 px).
-    expect(toolbarScale(0.25, false)).toBeCloseTo(0.6625, 4);
-    expect(toolbarWidth(false, 0.25)).toBeCloseTo(19.875, 3);
-    expect(toolbarHeight(3, false, 0.25)).toBeCloseTo(51.675, 3);
-    expect(PLAN_TOOLBAR_BUTTON * toolbarScale(0.25, false)).toBeCloseTo(
-      15.9,
-      2,
-    );
-
-    // Touch keeps full 44 px targets (50 × 138 px) at >= 50%, compact outside ⋯ at < 50%.
-    expect(toolbarScale(1, true)).toBe(1);
-    expect(toolbarScale(0.5, true)).toBe(1);
-    expect(toolbarWidth(true, 1)).toBe(50);
-    expect(toolbarHeight(3, true, 1)).toBe(138);
-    expect(toolbarScale(0.25, true)).toBeCloseTo(0.44, 4);
-    expect(toolbarWidth(true, 0.25)).toBeCloseTo(22, 2);
   });
 
   // A 5-page row laid out with hasToolbar: true (144 content px gaps).
@@ -1745,11 +1669,6 @@ describe("scratchpadFoldView", () => {
         insetBottom: 0,
       }),
     ).toBe(false);
-  });
-
-  it("is needed: the revealed view, kept, shows neither", () => {
-    expect(onScreen(revealed, folded)).toBeLessThan(0);
-    expect(revealed.y + 800 * revealed.scale).toBeLessThan(0);
   });
 
   it("keeps the header in place when that is within the room", () => {

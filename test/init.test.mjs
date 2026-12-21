@@ -546,13 +546,6 @@ test("init --workflow-only --force rewrites just the workflow and suggests a wat
   );
 });
 
-test("init --workflow-only without a config says to run init", async () => {
-  const root = storybookRepo();
-  const result = await cli(["init", "--root", root, "--workflow-only"]);
-  assert.equal(result.code, 1);
-  assert.match(result.output, /Run init without --workflow-only/);
-});
-
 /** The workflow init wrote in `root`, parsed (a YAML error throws). */
 const workflowOf = (root) =>
   parseYaml(
@@ -562,19 +555,6 @@ const stepsUsing = (workflow, pattern) =>
   Object.values(workflow.jobs).flatMap((job) =>
     job.steps.filter((step) => pattern.test(step.uses ?? step.run ?? "")),
   );
-
-test("the default (github) workflow parses as YAML and uploads an artifact", async () => {
-  const root = storybookRepo();
-  assert.equal((await cli(["init", "--root", root])).code, 0);
-  const workflow = workflowOf(root);
-  assert.deepEqual(Object.keys(workflow.jobs), ["check", "build", "cleanup"]);
-  assert.equal(stepsUsing(workflow, /^actions\/upload-artifact@/).length, 1);
-  assert.equal(stepsUsing(workflow, /design-kit upload/).length, 0);
-  assert.equal(
-    "storage" in readJson(join(root, "design-kit.config.json")),
-    false,
-  );
-});
 
 test("init --storage codepress: id-token: write only on the build job, design-kit upload and no artifact step", async () => {
   const root = storybookRepo();

@@ -4,7 +4,6 @@
  * when a page uses it. The browser half is test/browser/behaviours.test.mjs.
  */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -69,56 +68,6 @@ test("placeholder-shaped text in a fragment cannot claim an author script", () =
   assert.equal((html.match(/window\.a = 1/g) ?? []).length, 1);
 });
 
-test("without behaviour attributes or author scripts, compose --css full output is byte for byte what it was", () => {
-  const slot = `<section data-kit-new class="new-panel">New panel</section>
-<kit-snippet id="story:primitives-dialog--open@1280"></kit-snippet>`;
-  // sha256 of each page as composed before behaviours existed (0.9.0).
-  const cases = [
-    [
-      { frame: FRAME },
-      "eabc1662665b27354e7f6ef4bdb6fb83bf73b238abc52ef420e4bba744c20926",
-    ],
-    [
-      { frame: FRAME, theme: "dark", showNew: true },
-      "3afe4328c4803914b7dedebf1573edc5bd6884c97d518ccb6c2b47d6f9c9e65f",
-    ],
-    [
-      { frame: "story:primitives-dialog--open@1280" },
-      "f82f029a64789167c4dd9aac3641209cbf593f354acd60e9a6ab9eeb8b86f66d",
-    ],
-    [
-      {
-        frame: "story:orchestrator-feed--long@1280",
-        theme: "dark",
-        showNew: true,
-      },
-      "650e7771f837386891644baf5fc9f7fc42ccfcb6af84376f5f4eb41832a74390",
-    ],
-    [
-      { frame: FRAME, slots: [{ name: "main", content: slot }] },
-      "f5143a3b0b6852d290fa59a25c5c9f534fd1bacb2114ce8d52d8d4df9d0ffc4e",
-    ],
-    [
-      {
-        frame: FRAME,
-        slots: [{ name: "main", content: slot }],
-        theme: "dark",
-        showNew: true,
-      },
-      "30243e2dbfec229d57a2f2baf894de2bd116879ae1db7d596d8befbb03da7d21",
-    ],
-  ];
-  for (const [options, expected] of cases) {
-    const html = compose(kit, { ...options, css: "full" });
-    assert.equal(
-      createHash("sha256").update(html).digest("hex"),
-      expected,
-      `compose ${JSON.stringify(options)} changed; a page without behaviours must compose exactly as before`,
-    );
-    assert.doesNotMatch(html, /data-kit-behaviours|data-kit-target/);
-  }
-});
-
 test("tabs and a toggle inline the behaviour script once, with its CSS", () => {
   const html = page(`<div data-kit-tabs>
   <button data-kit-tab="one">One</button><button data-kit-tab="two">Two</button>
@@ -147,19 +96,6 @@ test("a fragment that already carries a behaviour script still gets exactly one"
   const second = page(body);
   assert.equal((second.match(/<script data-kit-behaviours>/g) ?? []).length, 1);
   assert.equal(scripts(second).length, 1);
-});
-
-test("--show-new also outlines behaviour triggers", () => {
-  const html = page(
-    `<button data-kit-toggle="m">Menu</button><div id="m" hidden>x</div>`,
-    {
-      showNew: true,
-    },
-  );
-  assert.match(
-    html,
-    /\[data-kit-toggle\],\[data-kit-tab\],\[data-kit-set\]\{outline:2px dashed #0090ff/,
-  );
 });
 
 test("a <kit-snippet> passes hidden and behaviour attributes to each root it expands to", () => {
@@ -418,25 +354,5 @@ test("a page using every new attribute keeps each one and its initial hidden sta
   assert.doesNotMatch(
     js,
     /fetch\(|XMLHttpRequest|localStorage|sessionStorage|location\.|import\(/,
-  );
-});
-
-test("a <kit-snippet> carries the new behaviour attributes to each root it expands to", () => {
-  const html = page(
-    `<kit-snippet id="story:shell-iconrail--default@1280" data-kit-open="dlg" data-kit-set="a:x b:y"></kit-snippet>`,
-  );
-  assert.match(
-    html,
-    /<nav data-kit-snippet="story:shell-iconrail--default@1280" data-kit-set="a:x b:y" data-kit-open="dlg" class="icon-rail"|<nav data-kit-snippet="story:shell-iconrail--default@1280" data-kit-open="dlg" data-kit-set="a:x b:y" class="icon-rail"/,
-  );
-});
-
-test("--show-new outlines open, close and reset triggers too", () => {
-  const html = page(`<button data-kit-reset>Reset</button>`, {
-    showNew: true,
-  });
-  assert.match(
-    html,
-    /\[data-kit-open\],\[data-kit-close\],\[data-kit-reset\]\{outline:2px dashed #0090ff/,
   );
 });

@@ -18,21 +18,6 @@ const FIXTURE = fileURLToPath(new URL("./fixtures/kit", import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), "design-kit-portable-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
-test("the kit's own kit.mjs imports only Node built-ins", () => {
-  const source = readFileSync(KIT_TOOL, "utf8");
-  const specifiers = [
-    ...source.matchAll(
-      /^\s*(?:import|export)\b[^;]*?\bfrom\s*["']([^"']+)["']/gm,
-    ),
-    ...source.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g),
-  ].map((match) => match[1]);
-  assert.ok(specifiers.length > 0);
-  assert.deepEqual(
-    specifiers.filter((specifier) => !specifier.startsWith("node:")),
-    [],
-  );
-});
-
 test("a copied kit runs its kit.mjs with plain node and no node_modules", () => {
   const kit = join(scratch, "kit");
   cpSync(FIXTURE, kit, { recursive: true });

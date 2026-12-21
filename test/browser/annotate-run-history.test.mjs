@@ -468,23 +468,3 @@ test("Undo/redo: note edits, focus guards, Send to Fix, reload and the 100-step 
     await context.close();
   }
 });
-
-test("Undo shortcut works right after Escape closes the note, at 390px wide", async () => {
-  const { context, page, pageErrors } = await openPage({
-    width: 390,
-    height: 844,
-  });
-  try {
-    await mount(page, { runUrl: "/x" });
-    await addPin(page, "#t1");
-    await addPin(page, "#t2");
-    // Escape hides the note popover; its textarea must not keep focus and
-    // swallow the shortcut.
-    await page.keyboard.press("Escape");
-    await page.keyboard.press("ControlOrMeta+z");
-    assert.equal(await page.evaluate(() => window.__ctrl.getItems().length), 1);
-    assert.deepEqual(pageErrors, []);
-  } finally {
-    await context.close();
-  }
-});

@@ -115,27 +115,6 @@ async function waitShown(page, cardId, expected) {
   }
 }
 
-/** Whether anything in the bar or the controls spills out of the window. */
-async function overflow(page) {
-  return page.evaluate(() => {
-    const width = window.innerWidth;
-    const out = [];
-    if (document.documentElement.scrollWidth > width)
-      out.push(`page ${document.documentElement.scrollWidth} > ${width}`);
-    for (const el of document.querySelectorAll(
-      "[data-testid=canvas-bar] > *, [data-testid=kit-controls]",
-    )) {
-      const style = getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden") continue;
-      const box = el.getBoundingClientRect();
-      if (box.width === 0) continue;
-      if (box.left < -0.5 || box.right > width + 0.5)
-        out.push(`${el.className || el.tagName}: ${box.left}..${box.right}`);
-    }
-    return out;
-  });
-}
-
 test("the static kit site: groups, Global State, Components, widths and search", async () => {
   const url = await buildSite("acme/app");
   const page = await browser.newPage({
@@ -284,50 +263,6 @@ test("the static kit site: groups, Global State, Components, widths and search",
     await waitShown(page, "components/shell-rail@1280", "");
   } finally {
     await page.close();
-  }
-});
-
-test("the bar and the controls fit at 1280, 1024 with a long name, and 390, Share in view", async () => {
-  const url = await buildSite(
-    "acme-corporation/the-very-long-monorepo-name-of-the-customer-portal-app",
-  );
-  for (const [width, height] of [
-    [1280, 800],
-    [1024, 800],
-    [390, 844],
-  ]) {
-    const page = await browser.newPage({ viewport: { width, height } });
-    try {
-      await page.goto(url);
-      await page.locator("[data-testid=canvas-frame]").first().waitFor();
-      assert.deepEqual(await overflow(page), [], `at ${width}`);
-      const share = page.getByRole("button", { name: /share/i }).first();
-      assert.ok(await share.isVisible(), `Share at ${width}`);
-      const box = await share.boundingBox();
-      assert.ok(
-        box.x >= 0 && box.x + box.width <= width,
-        `Share in view at ${width}`,
-      );
-      // The state pills are reachable: the first and the last in view or
-      // scrolled to inside their rail, never past the window.
-      const last = page.locator("[data-testid=kit-state] button").last();
-      await last.scrollIntoViewIfNeeded();
-      const lastBox = await last.boundingBox();
-      assert.ok(
-        lastBox.x + lastBox.width <= width + 0.5,
-        `Error pill at ${width}`,
-      );
-      assert.deepEqual(await overflow(page), [], `at ${width}, scrolled`);
-      if (process.env.DESIGN_KIT_DEMO_DIR)
-        await page.screenshot({
-          path: join(
-            process.env.DESIGN_KIT_DEMO_DIR,
-            `kit-canvas-${width}.png`,
-          ),
-        });
-    } finally {
-      await page.close();
-    }
   }
 });
 

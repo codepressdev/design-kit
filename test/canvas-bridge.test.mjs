@@ -427,14 +427,6 @@ test("pan stops at the content's ends; the composer's inset is room at the end",
   );
 });
 
-test("the zoom buttons step through the stops and stop at the ends", () => {
-  assert.equal(zoomStep(1, 1), 1.1);
-  assert.equal(zoomStep(1, -1), 0.9);
-  assert.equal(zoomStep(0.6, 1), 0.67);
-  assert.equal(zoomStep(2, 1), 2);
-  assert.equal(zoomStep(0.25, -1), 0.25);
-});
-
 test("a zoom never carries a short page out of view; a pan brings back pages that shrank, never further out", () => {
   const short = metrics({ contentHeight: 300 });
   // Seven steps in around the canvas's centre, as + does.

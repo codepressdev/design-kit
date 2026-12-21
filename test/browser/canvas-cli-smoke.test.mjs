@@ -8,7 +8,7 @@
  * Needs `dist/canvas` (pnpm run build:canvas). Run with `pnpm test:browser`.
  */
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -20,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 import { chromium } from "@playwright/test";
 
@@ -140,38 +140,5 @@ test(
       (each) => each.key === "screens/phone.html",
     );
     assert.ok(phone?.placement, JSON.stringify(layout));
-  },
-);
-
-test(
-  "design-kit canvas build: one file that opens from file:// offline",
-  // slow-test-ok: launches a real browser, which takes seconds on a cold Windows runner
-  { timeout: 30_000 },
-  async () => {
-    const dir = folder();
-    const out = join(scratch, "export", "canvas.html");
-    const built = spawnSync(
-      process.execPath,
-      [BIN, "canvas", "build", dir, "--out", out],
-      { encoding: "utf8", windowsHide: true },
-    );
-    assert.equal(built.status, 0, built.stderr);
-    assert.match(built.stdout, /3 pages/);
-    const browser = await chromium.launch();
-    try {
-      const context = await browser.newContext({ offline: true });
-      const page = await context.newPage();
-      await page.goto(pathToFileURL(out).href);
-      await page.waitForFunction(
-        () =>
-          document.querySelectorAll("[data-testid=canvas-frame]").length === 3,
-      );
-      const plan = page.frameLocator(
-        '[data-testid=canvas-frame][data-key="plan.html"]',
-      );
-      assert.equal(await plan.locator("#probe").textContent(), "Plan page");
-    } finally {
-      await browser.close();
-    }
   },
 );

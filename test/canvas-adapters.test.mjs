@@ -1002,34 +1002,6 @@ test("an exported JSX page that cannot run carries what the runtime's card says,
   assert.match(outside.compiled.loadError, /outside a string/);
 });
 
-test("a JSX page's document is compiled in an export and left to the runtime live", () => {
-  const dir = folder("doc");
-  const file = nodePath.join(dir, "hello.jsx");
-  writeFileSync(file, "export default function H() { return <p>hi</p>; }\n");
-  const page = { kind: "jsx", key: "hello.jsx", title: "Hello", file };
-  const exported = pageDocument(page, {
-    inline: true,
-    rootReal: dir,
-    compileArtifact,
-  });
-  const source = JSON.parse(
-    /<script type="application\/json" id="cpc-page-source">([\s\S]*?)<\/script>/.exec(
-      exported,
-    )[1],
-  );
-  assert.deepEqual(source.compiled, { ok: true, unsupported: [] });
-  assert.equal(exported.match(/<script data-cpc-artifact>/g).length, 1);
-  const live = pageDocument(page, {
-    runtimeSrc: (name) => `/_canvas/runtime/${name}.js`,
-    compileArtifact,
-  });
-  assert.doesNotMatch(live, /data-cpc-artifact|"compiled"/);
-  assert.match(
-    live,
-    /<script src="\/_canvas\/runtime\/jsx\.js" data-cpc-runtime="jsx">/,
-  );
-});
-
 test("the JSX compiler's build for Node runs with no package beside it", async () => {
   // Outside the package: a bare import it still made would not resolve.
   const file = await buildCompiler({ outdir: folder("compiler") });

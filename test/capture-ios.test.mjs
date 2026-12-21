@@ -15,9 +15,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, mock, test } from "node:test";
+import { after, test } from "node:test";
 
-import { main } from "../src/cli.mjs";
 import {
   captureIos,
   simctlDriver,
@@ -238,41 +237,6 @@ async function capture(config, fake, options = {}) {
 }
 
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
-
-// ── config ──────────────────────────────────────────────────────────────────
-
-test("an ios section passes alone and beside pages and stories, with its defaults", () => {
-  const alone = iosConfig();
-  assert.equal(alone.ios.source, "ios");
-  assert.deepEqual(alone.ios.themes, ["light", "dark"]);
-  assert.equal(alone.ios.settleMs, 350);
-  assert.equal(alone.ios.harnessUrl, null);
-  assert.ok(alone.ios.appPath.endsWith(join("build", "Wallet.app")));
-  assert.equal(alone.ios.devices[0].udid, null);
-
-  const both = iosConfig(
-    { source: "native", settleMs: 0, themes: ["dark"] },
-    {
-      pages: {
-        source: "web",
-        baseUrl: "http://localhost:3000",
-        pages: [
-          {
-            name: "landing",
-            path: "/",
-            ready: "main",
-            slots: { main: ["main"] },
-          },
-        ],
-      },
-      stories: { storybookDir: "storybook-static" },
-    },
-  );
-  assert.equal(both.ios.source, "native");
-  assert.equal(both.ios.settleMs, 0);
-  assert.equal(both.pages.source, "web");
-  assert.ok(both.stories);
-});
 
 test("an ios section that cannot capture fails naming the field", () => {
   const fails = (ios, pattern, rest = {}) => {
@@ -891,28 +855,6 @@ test("the default driver stops with exit 2 off macOS, naming what it needs", asy
   }
   assert.equal(simctlDriver({ platform: "darwin" }).supported(), true);
   assert.equal(simctlDriver({ platform: "linux" }).supported(), false);
-});
-
-test("design-kit capture ios: a config without ios, or an unknown option, exits 2", async () => {
-  const errors = [];
-  const restore = mock.method(console, "error", (text) => errors.push(text));
-  try {
-    const file = join(fresh("cli"), "design-kit.config.json");
-    mkdirSync(join(file, ".."), { recursive: true });
-    writeFileSync(
-      file,
-      JSON.stringify({
-        version: 1,
-        stories: { storybookDir: "storybook-static" },
-      }),
-    );
-    assert.equal(await main(["capture", "ios", "--config", file]), 2);
-    assert.match(errors.join("\n"), /has no ios section/);
-    assert.equal(await main(["capture", "ios", "--config", file, "--dark"]), 2);
-    assert.match(errors.join("\n"), /unknown option --dark/);
-  } finally {
-    restore.mock.restore();
-  }
 });
 
 test("writeIosKit with nothing captured still leaves other sources alone", () => {

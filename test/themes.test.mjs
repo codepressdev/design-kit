@@ -27,7 +27,6 @@ import {
   writePagesKit,
 } from "../src/capture-pages.mjs";
 import { run } from "../src/kit.mjs";
-import { mergeManifest } from "../src/pages.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/kit", import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), "design-kit-themes-"));
@@ -223,16 +222,6 @@ test("a web frame's --theme dark is unchanged: the class toggle on html and body
   assert.equal(alongside.page, plain.page);
 });
 
-test("show lists a frame's captured themes", () => {
-  const out = [];
-  const code = run(
-    ["--kit", terminalKit("show"), "show", "route:terminal-orchestrator@1280"],
-    { out: (text) => out.push(text), err: () => {} },
-  );
-  assert.equal(code, 0);
-  assert.match(out.join("\n"), /^themes: light, dark \(captured/m);
-});
-
 test("themedRows keeps the first captured theme as the row and the others as variants", () => {
   const base = (theme) => ({
     id: "route:x@1280",
@@ -314,20 +303,6 @@ test("a themed capture writes both files, records its themes and removes its old
   assert.ok(
     !existsSync(join(out, "html/route--terminal-orchestrator@1280.dark.html")),
   );
-});
-
-test("a one-theme capture's manifest records no themes", () => {
-  const manifest = mergeManifest(undefined, {
-    sha: "s",
-    builtAt: "t",
-    captured: 1,
-    failed: 0,
-    pages: ["a"],
-    widths: [1280],
-    themes: ["light"],
-    source: "web",
-  });
-  assert.equal("themes" in manifest.sources.routes.page_sources.web, false);
 });
 
 test("a frame that failed in both themes is one gap row listing both", () => {

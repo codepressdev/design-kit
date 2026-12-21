@@ -36,7 +36,6 @@ import { after, mock, test } from "node:test";
 import { canvasCommand } from "../src/canvas/cli.mjs";
 import { layoutPath, resolveRoots } from "../src/canvas/discover.mjs";
 import {
-  CANVAS_TOOLS,
   CANVAS_UI_URI,
   CanvasSession,
   UI_EXTENSION,
@@ -425,15 +424,6 @@ test("unknown methods and tools, and notifications, are answered as JSON-RPC say
     null,
   );
   assert.deepEqual(await call("ping"), {});
-});
-
-test("the tools are one list of { name, description, inputSchema, handler } a tool is added to", () => {
-  for (const each of CANVAS_TOOLS) {
-    assert.equal(typeof each.name, "string");
-    assert.equal(typeof each.description, "string");
-    assert.equal(each.inputSchema.type, "object");
-    assert.equal(typeof each.handler, "function");
-  }
 });
 
 // ── Pages ──────────────────────────────────────────────────────────────

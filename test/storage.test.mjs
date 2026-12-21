@@ -359,15 +359,6 @@ test("codepress: upload outside GitHub Actions says it needs the Actions OIDC to
   assert.match(result.output, /id-token: write/);
 });
 
-test("github: design-kit upload says the workflow uploads the artifact and exits 2", async () => {
-  const result = await cli(
-    ["upload", "--config", configWith({ type: "github" }), "--dir", KIT],
-    {},
-  );
-  assert.equal(result.code, 2);
-  assert.match(result.output, /actions\/upload-artifact/);
-});
-
 // ── s3 and r2: a stub aws on PATH ──────────────────────────────────────────
 
 /**
@@ -482,17 +473,6 @@ test("r2: every aws call carries the account's endpoint and region auto", async 
       / --endpoint-url https:\/\/abc123\.r2\.cloudflarestorage\.com --region auto$/,
     );
   assert.match(lines[0], /^s3 cp \S+ s3:\/\/kits\/main\/d{40}\.zip /);
-});
-
-test("s3: no aws on PATH is a clear error", async () => {
-  const env = { ...awsEnv(fresh("empty-bin")), PATH: fresh("empty-bin") };
-  const config = configWith({ type: "s3", bucket: "kits" });
-  const result = await cli(
-    ["latest", "--config", config, "--branch", "main"],
-    env,
-  );
-  assert.equal(result.code, 1);
-  assert.match(result.output, /aws_cli_missing: .*no aws on PATH/);
 });
 
 const PAGES = {

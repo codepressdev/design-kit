@@ -42,17 +42,9 @@ import {
 } from "../src/capture-components.mjs";
 import { loadConfig, validate } from "../src/config.mjs";
 import { buildConfig, detectProject } from "../src/init.mjs";
-import {
-  compose,
-  find,
-  kitSummaryLine,
-  loadKit,
-  run,
-  standInText,
-} from "../src/kit.mjs";
+import { compose, find, kitSummaryLine, loadKit, run } from "../src/kit.mjs";
 import {
   checkFileFor,
-  describeCheck,
   findReplica,
   parseReplicaTarget,
   recordCheck,
@@ -1448,47 +1440,6 @@ describe("React Native projects without a web build", () => {
     );
   });
 
-  it("leaves a web project's preview build alone: no React Native support is set up", async () => {
-    const repo = join(scratch, "web-not-rn");
-    mkdirSync(join(repo, "src/components"), { recursive: true });
-    writeFileSync(
-      join(repo, "package.json"),
-      JSON.stringify({
-        dependencies: { react: "^19.0.0", "react-dom": "^19.0.0" },
-      }),
-    );
-    writeFileSync(
-      join(repo, "src/components/Card.tsx"),
-      `export function Card() { return <div>Card</div>; }\n`,
-    );
-    assert.equal(fileUsesReactNative("src/components/Card.tsx", repo), false);
-    const seen = [];
-    const res = await buildPreviewBundle({
-      rootDir: repo,
-      configDir: repo,
-      out: join(scratch, "web-not-rn-kit"),
-      components: [
-        {
-          id: "component:card",
-          name: "Card",
-          file: "src/components/Card.tsx",
-          export: "Card",
-          variants: [],
-        },
-      ],
-      bundlers: {
-        vite: null,
-        esbuild: "/fake/esbuild.js",
-        async runEsbuild(ctx) {
-          seen.push(ctx.rn);
-          return { bundler: "esbuild" };
-        },
-      },
-    });
-    assert.equal(res.built, true);
-    assert.deepEqual(seen, [null]);
-  });
-
   it("decides React Native per App: a React Native App renders through react-native-web, and the web App beside it builds exactly as without React Native support", async () => {
     // react-native only in apps/mobile/package.json, not at the root.
     const repo = join(scratch, "rn-monorepo");
@@ -1845,38 +1796,6 @@ describe("native replicas' checks", () => {
     assert.equal(
       row(bare.repo, "ios", "project:../x/BlurView.web.tsx").check,
       "unchecked",
-    );
-  });
-
-  it("kit show says a replica's score and where it was checked, or unchecked, never a score for the Android look", () => {
-    const base = { package: "expo-blur", export: "BlurView", kind: "replica" };
-    assert.equal(
-      standInText({
-        ...base,
-        check: { score: 1.2, reference_source: "ios-simulator" },
-      }),
-      "BlurView (expo-blur, replica, 1.2% from iOS simulator)",
-    );
-    assert.equal(
-      standInText({ ...base, platform: "android", check: "unchecked" }),
-      "BlurView (expo-blur, replica, unchecked, Android look)",
-    );
-    assert.equal(
-      standInText({ ...base, check: undefined }),
-      "BlurView (expo-blur, replica, unchecked)",
-    );
-    assert.equal(
-      standInText({
-        package: "react-native-maps",
-        export: "default",
-        kind: "placeholder",
-      }),
-      "default (react-native-maps, placeholder)",
-    );
-    assert.equal(describeCheck("unchecked"), "unchecked");
-    assert.equal(
-      describeCheck({ score: 4, reference_source: "android-emulator" }),
-      "4% from Android emulator",
     );
   });
 

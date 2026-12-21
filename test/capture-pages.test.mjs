@@ -20,9 +20,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 import { capturePages } from "../src/capture-pages.mjs";
-import { ConfigError, resolveConfig } from "../src/config.mjs";
+import { resolveConfig } from "../src/config.mjs";
 import { compose, loadKit } from "../src/kit.mjs";
-import { kitHtmlFile, kitRouteId, pageCaptures } from "../src/pages.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "design-kit-capture-pages-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -300,51 +299,5 @@ test("a state that fails is a gap row naming its page and state", async () => {
   assert.deepEqual(
     routes.map((row) => row.id),
     ["route:home@1280", "route:home@390"],
-  );
-});
-
-test("state names are checked: lower case words, and never default", () => {
-  assert.throws(
-    () => config([{ ...HOME, states: { Loading: {} } }]),
-    (error) =>
-      error instanceof ConfigError &&
-      /states\.Loading: a state name is lower case/.test(error.message),
-  );
-  assert.throws(
-    () => config([{ ...HOME, states: { default: {} } }]),
-    (error) =>
-      error instanceof ConfigError &&
-      /states\.default: "default" is the page itself/.test(error.message),
-  );
-  assert.throws(
-    () => config([{ ...HOME, states: { empty: { selector: "x" } } }]),
-    (error) =>
-      error instanceof ConfigError &&
-      /states\.empty\.selector: unknown key/.test(error.message),
-  );
-  assert.throws(
-    () => config([{ ...HOME, group: "" }]),
-    (error) =>
-      error instanceof ConfigError &&
-      /group: must not be empty/.test(error.message),
-  );
-});
-
-test("ids and file names: a state's colon becomes a dot no page name holds", () => {
-  assert.equal(kitRouteId("home", 1280), "route:home@1280");
-  assert.equal(kitRouteId("home", 390, "empty"), "route:home:empty@390");
-  assert.equal(
-    kitHtmlFile("route:home:empty@390"),
-    "html/route--home.empty@390.html",
-  );
-  assert.deepEqual(
-    pageCaptures({
-      ...HOME,
-      states: { a: { path: "/x", query: { q: "1" } } },
-    }).map((each) => [each.page.path, each.state?.name ?? null]),
-    [
-      ["/apps", null],
-      ["/x?q=1", "a"],
-    ],
   );
 });

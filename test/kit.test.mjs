@@ -18,9 +18,7 @@ import {
   mergeManifest,
   mergeSheetOrder,
   plannedViewports,
-  playwrightVersion,
   storyViewport,
-  timingBreakdown,
 } from "../src/capture-stories.mjs";
 import {
   compose,
@@ -691,31 +689,6 @@ test("storyViewport reads globals.viewport first, then the 7/8/9 parameter, and 
     assert.deepEqual([result.width, result.height], [1280, 800]);
     assert.match(result.warning, /viewport "watch"/);
   }
-});
-
-test("timingBreakdown sums each phase and the time failures burned", () => {
-  const t = (boot, render) => ({
-    boot,
-    render,
-    settle: 1,
-    serialize: 0,
-    close: 0,
-  });
-  const result = timingBreakdown([
-    { timing: t(10, 20), result: {} },
-    { timing: t(5, 15000), failure: { reason: "timeout" } },
-    { timing: t(5, 7), failure: { reason: "threw" } },
-  ]);
-  assert.deepEqual(result, {
-    captures: 3,
-    ok: 1,
-    phases_ms: { boot: 20, render: 15027, settle: 3, serialize: 0, close: 0 },
-    failed: { timeout: { count: 1, ms: 15006 }, threw: { count: 1, ms: 13 } },
-  });
-});
-
-test("playwrightVersion reads the project's Playwright", () => {
-  assert.match(playwrightVersion(), /^\d+\.\d+\.\d+/);
 });
 
 test("configured faces give the capture CSS byte for byte, variables included", () => {

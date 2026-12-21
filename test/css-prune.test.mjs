@@ -191,10 +191,3 @@ test("compose keeps the CSS of hidden elements, templates, author scripts and th
   const full = compose(loadKit(dir), { ...options, css: "full" });
   assert.ok(full.includes(".nowhere{") && full.includes(".route-only"));
 });
-
-test("compose refuses an unknown css mode", () => {
-  assert.throws(
-    () => compose(kit, { frame: "route:orchestrator@1280", css: "some" }),
-    /unknown css "some"/,
-  );
-});

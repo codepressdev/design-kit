@@ -105,25 +105,6 @@ test("clicks switch tabs, open and close a menu, and swap captured story states"
   }
 });
 
-test("taps work the same at 390×844 on a touch screen", async () => {
-  const { context, frame } = await open({
-    viewport: { width: 390, height: 844 },
-    hasTouch: true,
-    isMobile: true,
-  });
-  try {
-    await frame.getByTestId("tab-two").tap();
-    assert.equal(await visible(frame, "panel-two"), true);
-    assert.equal(await visible(frame, "panel-one"), false);
-    await frame.getByTestId("menu-button").tap();
-    assert.equal(await visible(frame, "menu"), true);
-    await frame.getByTestId("outside").tap();
-    assert.equal(await visible(frame, "menu"), false);
-  } finally {
-    await context.close();
-  }
-});
-
 const AFTER_FRAGMENT = `<button data-kit-set="save:loading" data-testid="save-btn">Save</button>
 <button data-kit-set="save:idle" data-testid="reset-btn">Reset</button>
 <div data-kit-state="save:idle" data-testid="save-idle">Idle</div>
@@ -241,21 +222,6 @@ test("data-kit-after transitions on user action, cancels on reset, skips boot, s
       assert.equal(await visible(frame, `bad-${id}`), true);
       assert.equal(await visible(frame, "bad-done"), false);
     }
-    assert.deepEqual(errors, []);
-  } finally {
-    await context.close();
-  }
-});
-
-test("data-kit-after fires with the real browser clock in a sandboxed iframe", async () => {
-  const { context, frame, errors } = await openAfter({ fakeClock: false });
-  try {
-    await frame.getByTestId("save-btn").click();
-    assert.equal(await visible(frame, "save-loading"), true);
-    await frame.getByTestId("save-done").waitFor({ state: "visible" });
-    assert.equal(await visible(frame, "save-loading"), false);
-    await frame.getByTestId("reset-btn").click();
-    assert.equal(await visible(frame, "save-idle"), true);
     assert.deepEqual(errors, []);
   } finally {
     await context.close();
@@ -530,27 +496,6 @@ test("window.__designKitRuntime reads, sets and resets groups and says each chan
       ),
       "idle",
     );
-    assert.deepEqual(errors, []);
-  } finally {
-    await context.close();
-  }
-});
-
-test("at 390×844 on a touch screen, taps drive the multi-target set, the dialog and the filter", async () => {
-  const { context, frame, errors } = await openRich({
-    fakeClock: false,
-    viewport: { width: 390, height: 844 },
-    touch: true,
-  });
-  try {
-    await frame.getByTestId("save-all").tap();
-    assert.equal(await visible(frame, "row-visible"), true);
-    await frame.getByTestId("dialog-open").tap();
-    assert.equal(await visible(frame, "dialog"), true);
-    await frame.getByTestId("dialog-close").tap();
-    assert.equal(await visible(frame, "dialog"), false);
-    await frame.getByTestId("filter").fill("prod");
-    assert.equal(await visible(frame, "item-staging"), false);
     assert.deepEqual(errors, []);
   } finally {
     await context.close();

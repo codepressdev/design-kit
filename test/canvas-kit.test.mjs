@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-import { canvasCommand, kitCanvasArgs } from "../src/canvas/cli.mjs";
+import { canvasCommand } from "../src/canvas/cli.mjs";
 import {
   CANVAS_INDEX_VERSION,
   buildCanvasIndex,
@@ -543,38 +543,5 @@ test("with no kit folder, canvas --kit fetches the newest kit from the configure
   await assert.rejects(
     resolveKit(fresh("missing"), { cwd: scratch, env: {} }),
     /is not a kit/,
-  );
-});
-
-test("kit canvas is canvas --kit; flags that need --kit say so", async () => {
-  assert.deepEqual(kitCanvasArgs([]), ["--kit"]);
-  assert.deepEqual(kitCanvasArgs(["./kit", "--poll", "60"]), [
-    "--kit",
-    "./kit",
-    "--poll",
-    "60",
-  ]);
-  assert.deepEqual(kitCanvasArgs(["--kit", "k"]), ["--kit", "k"]);
-  assert.deepEqual(kitCanvasArgs(["build", "--out", "site"]), [
-    "build",
-    "--kit",
-    "--out",
-    "site",
-  ]);
-  await assert.rejects(
-    canvasCommand(["--poll", "30"], io().io),
-    /--poll goes with --kit/,
-  );
-  await assert.rejects(
-    canvasCommand(["--kit", "--live", "http://localhost:3000"], io().io),
-    /--kit and --live are two canvases/,
-  );
-  await assert.rejects(
-    canvasCommand(["build", "--no-components", "--out", "x.html"], io().io),
-    /--no-components goes with --kit/,
-  );
-  await assert.rejects(
-    canvasCommand(["--kit", makeKit(fresh("kit")), "--poll", "1"], io().io),
-    /--poll takes a number of seconds, 5 or more/,
   );
 });

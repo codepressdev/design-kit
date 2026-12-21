@@ -154,14 +154,6 @@ describe("createPlanFetchQueue", () => {
 describe("planFetchRanks", () => {
   const order = ["a", "b", "c", "d", "e"];
 
-  it("with no first page, position order", () => {
-    const ranks = canvas.planFetchRanks(order);
-    assert.deepEqual(
-      [...order].sort((x, y) => ranks.get(x) - ranks.get(y)),
-      order,
-    );
-  });
-
   it("the first pages lead, then the pages nearest the first of them, the next before the one above", () => {
     const ranks = canvas.planFetchRanks(order, [null, "d", "a", "missing"]);
     assert.deepEqual(

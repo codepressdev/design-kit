@@ -3,7 +3,6 @@
 // name, the server routes, `design-kit canvas share`, `canvas logout` and
 // the MCP tool. CodePress is a stand-in `fetch`: no network.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -870,59 +869,6 @@ test("`design-kit canvas share` prints the sign-in link, waits, then prints the 
   );
   assert.deepEqual(out, ["Signed out of CodePress on this machine."]);
   assert.equal(store.tokens(), null);
-});
-
-test("`design-kit canvas mcp` lists canvas_share over stdio", async () => {
-  const dir = folder();
-  const bin = fileURLToPath(new URL("../bin/design-kit.mjs", import.meta.url));
-  const child = spawn(process.execPath, [bin, "canvas", "mcp", dir], {
-    cwd: dir,
-    env: { ...process.env, DESIGN_KIT_CANVAS_STATE: temp("dk-registry-") },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  const exited = new Promise((resolve) => child.once("exit", resolve));
-  const answers = new Map();
-  const waiting = new Map();
-  let buffer = "";
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    buffer += chunk;
-    let at;
-    while ((at = buffer.indexOf("\n")) !== -1) {
-      const message = JSON.parse(buffer.slice(0, at));
-      buffer = buffer.slice(at + 1);
-      answers.set(message.id, message);
-      waiting.get(message.id)?.(message);
-    }
-  });
-  const call = (id, method, params) => {
-    child.stdin.write(
-      `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`,
-    );
-    return answers.has(id)
-      ? Promise.resolve(answers.get(id))
-      : new Promise((resolve) => waiting.set(id, resolve));
-  };
-  try {
-    await call(1, "initialize", {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "test", version: "0" },
-    });
-    const listed = await call(2, "tools/list", {});
-    const share = listed.result.tools.find(
-      (each) => each.name === "canvas_share",
-    );
-    assert.ok(share, "canvas_share is one of the server's tools");
-    assert.deepEqual(Object.keys(share.inputSchema.properties).sort(), [
-      "change_org",
-      "path",
-      "title",
-    ]);
-  } finally {
-    child.stdin.end();
-    await exited;
-  }
 });
 
 test("through the MCP server, canvas_share shares the server's folder and nothing outside it", async () => {

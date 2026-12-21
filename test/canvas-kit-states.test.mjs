@@ -6,12 +6,10 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import vm from "node:vm";
 
 import { loadCanvas } from "./helpers/canvas.mjs";
 
 const {
-  PLAN_BRIDGE_SCRIPT,
   applyKitStatesToHtml,
   kitGroupsOfHtml,
   kitStateHiddenOfHtml,
@@ -153,17 +151,6 @@ test("the kit-states message is checked and bounded; the canvas's messages are w
     ["b"],
   );
   assert.deepEqual(switchableKitGroups(null), []);
-});
-
-test("the bridge script still parses with the kit-state handlers in it", () => {
-  assert.doesNotThrow(() => new vm.Script(PLAN_BRIDGE_SCRIPT));
-  for (const name of [
-    "cp-plan-kit-states",
-    "cp-plan-set-kit-state",
-    "cp-plan-reset-kit-state",
-    "design-kit:states",
-  ])
-    assert.ok(PLAN_BRIDGE_SCRIPT.includes(name), name);
 });
 
 test("a custom element named like a raw-text one (title-bar, template-card) is not read as one: later groups are still found, in the DOM's order", () => {

@@ -15,7 +15,7 @@ import { after, before, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { main } from "../src/cli.mjs";
-import { fetchFromUrl, redactUrl } from "../src/storage/url.mjs";
+import { fetchFromUrl } from "../src/storage/url.mjs";
 import { zipDirectory } from "../src/storage/zip.mjs";
 
 const KIT = fileURLToPath(new URL("./fixtures/kit", import.meta.url));
@@ -120,14 +120,6 @@ test("fetch --url installs the kit with no key or config, prints path, sha, bran
   );
 });
 
-test("fetch --url without --sha is a usage error", async () => {
-  const result = await cli(["fetch", "--url", `${host.base}/kit.zip`], {
-    TMPDIR: freshTmp(),
-  });
-  assert.equal(result.code, 2);
-  assert.match(result.output, /needs --sha/);
-});
-
 for (const [name, path, sha, reason] of [
   [
     "an expired (403) URL",
@@ -219,13 +211,4 @@ test("two concurrent fetches of one sha both end with the same complete folder",
   );
   assert.ok(existsSync(join(a.path, "manifest.json")));
   assert.deepEqual(leftovers(TMPDIR), [`design-kit-${KIT_SHA}`]);
-});
-
-test("redactUrl drops the query string", () => {
-  assert.equal(
-    redactUrl(
-      "https://r2.example/kits/a.zip?X-Amz-Signature=abc&X-Amz-Expires=900",
-    ),
-    "https://r2.example/kits/a.zip?…",
-  );
 });

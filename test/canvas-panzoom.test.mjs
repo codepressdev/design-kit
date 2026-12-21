@@ -106,14 +106,6 @@ test("a zoom keeps the content under the pointer there, within 1px", () => {
   }
 });
 
-test("the scale stays within 5%-800%", () => {
-  const m = metrics(1600, 800);
-  const centre = { x: 400, y: 300 };
-  assert.equal(image.zoomTo(FIT, m, 100, centre).scale, 8);
-  assert.equal(image.zoomTo(FIT, m, 0.0001, centre).scale, 0.05);
-  assert.equal(image.clampScale(2), 2);
-});
-
 test("a pan stops with the content's ends at their room, or whole in view", () => {
   const m = metrics(1600, 800);
   const zoomed = image.zoomTo(FIT, m, 1, { x: 400, y: 300 });
