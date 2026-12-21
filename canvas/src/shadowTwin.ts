@@ -1836,7 +1836,10 @@ export function renderTwin(root: ShadowRoot, compiled: CompiledTwin): void {
   const sheet = twinSheet(compiled.css, compiled.cssKey);
   const host = hostSheet();
   const template = doc.createElement("template");
-  template.innerHTML = `<div data-cp-twin-box inert>${compiled.markup}</div>`;
+  // The box is a static, inert picture of the page (nothing in it is pressed,
+  // focused or read out), so the UI recorder leaves it out of its layout
+  // checks: a scaled-down copy of a 44px button is not an 11px tap target.
+  template.innerHTML = `<div data-cp-twin-box data-layout-ignore inert>${compiled.markup}</div>`;
   sanitizeTwinTree(template.content);
   const nodes: Node[] = [];
   if (sheet && host) {
