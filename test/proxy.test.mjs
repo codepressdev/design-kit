@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -13,6 +14,7 @@ import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { finished } from "node:stream/promises";
 import { after, before, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -35,23 +37,17 @@ let counter = 0;
 // NODE_EXTRA_CA_CERTS.
 const CERT = join(scratch, "cert.pem");
 const KEY = join(scratch, "key.pem");
-// prettier-ignore
-execFileSync("openssl", [
-  "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-  "-nodes", "-keyout", KEY, "-out", CERT, "-days", "2", "-subj", "/CN=kit.test",
-  "-addext", "subjectAltName=DNS:kit.test,DNS:localhost,IP:127.0.0.1",
-  "-addext", "basicConstraints=critical,CA:TRUE",
-], { stdio: "ignore" });
 const freshTmp = () => {
   const dir = join(scratch, `tmp-${(counter += 1)}`);
   mkdirSync(dir, { recursive: true });
   return dir;
 };
 
-const listen = (server) =>
-  new Promise((done) =>
-    server.listen(0, "127.0.0.1", () => done(server.address().port)),
-  );
+async function listen(server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
+}
 const close = (server) => new Promise((done) => server.close(done));
 
 /** Answers `/kit.zip` with the kit and anything else 404. */
@@ -73,9 +69,23 @@ const kitHandler = (req, res) => {
  */
 function makeProxy({ refuse = false } = {}) {
   const seen = [];
-  // Tunnelled sockets leave the server's own tracking, so `close()` would
-  // wait on them forever; `after` destroys them.
+  // CONNECT sockets leave HTTP's tracking. A close without end can strand
+  // the other pipe, even when the CLI already has the entire archive.
   const tunnels = new Set();
+  const completions = [];
+  function track(...sockets) {
+    for (const socket of sockets) {
+      tunnels.add(socket);
+      socket.once("close", () => tunnels.delete(socket));
+    }
+    // Capture the first error now. By child exit the peer may also have
+    // rejected with a premature close caused by our own cleanup.
+    const done = Promise.all(
+      sockets.map((socket) => finished(socket, { cleanup: true })),
+    );
+    done.catch(() => sockets.forEach((socket) => socket.destroy()));
+    completions.push(done);
+  }
   const server = http.createServer((req, res) => {
     seen.push({
       method: req.method,
@@ -97,13 +107,14 @@ function makeProxy({ refuse = false } = {}) {
     req.pipe(upstream);
   });
   server.on("connect", (req, socket, head) => {
-    tunnels.add(socket);
     seen.push({
       method: "CONNECT",
       url: req.url,
       auth: req.headers["proxy-authorization"],
     });
     if (refuse) {
+      track(socket);
+      socket.resume();
       socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
       return;
     }
@@ -112,12 +123,14 @@ function makeProxy({ refuse = false } = {}) {
       if (head.length) upstream.write(head);
       upstream.pipe(socket);
       socket.pipe(upstream);
+      // The TLS server can finish first. Unpiping pauses the client with
+      // its final TLS bytes still buffered, preventing its end from firing.
+      upstream.once("finish", () => socket.resume());
     });
-    tunnels.add(upstream);
-    upstream.on("error", () => socket.destroy());
-    socket.on("error", () => upstream.destroy());
+    track(socket, upstream);
   });
-  return { server, seen, tunnels, port: 0 };
+  const drain = () => Promise.all(completions.splice(0));
+  return { server, seen, tunnels, drain, port: 0 };
 }
 
 let tlsServer;
@@ -126,14 +139,25 @@ let plainServer;
 let plainBase;
 const open = makeProxy();
 const refusing = makeProxy({ refuse: true });
+const serverNames = [];
 
 before(async () => {
+  // prettier-ignore
+  execFileSync("openssl", [
+    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-keyout", KEY, "-out", CERT, "-days", "2", "-subj", "/CN=kit.test",
+    "-addext", "subjectAltName=DNS:kit.test,DNS:localhost,IP:127.0.0.1",
+    "-addext", "basicConstraints=critical,CA:TRUE",
+  ], { stdio: "ignore" });
   tlsServer = https.createServer(
     {
       key: readFileSync(KEY),
       cert: readFileSync(CERT),
     },
     kitHandler,
+  );
+  tlsServer.on("secureConnection", (socket) =>
+    serverNames.push(socket.servername),
   );
   tlsPort = await listen(tlsServer);
   plainServer = http.createServer(kitHandler);
@@ -143,11 +167,21 @@ before(async () => {
 });
 
 after(async () => {
-  rmSync(scratch, { recursive: true, force: true });
-  for (const socket of [...open.tunnels, ...refusing.tunnels]) socket.destroy();
-  const servers = [tlsServer, plainServer, open.server, refusing.server];
-  for (const server of servers) server.closeAllConnections();
-  await Promise.all(servers.map(close));
+  try {
+    const servers = [
+      tlsServer,
+      plainServer,
+      open.server,
+      refusing.server,
+    ].filter((server) => server?.listening);
+    const closing = servers.map(close);
+    for (const socket of [...open.tunnels, ...refusing.tunnels])
+      socket.destroy();
+    for (const server of servers) server.closeAllConnections();
+    await Promise.all(closing);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 async function cli(args, env) {
@@ -164,18 +198,22 @@ async function cli(args, env) {
 }
 
 /** Runs the real bin in a child, so NODE_EXTRA_CA_CERTS takes effect. */
-function runBin(args, env) {
-  return new Promise((done, fail) => {
-    const child = spawn(process.execPath, [BIN, ...args], {
-      env: { PATH: process.env.PATH, ...env },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let output = "";
-    child.stdout.on("data", (chunk) => (output += chunk));
-    child.stderr.on("data", (chunk) => (output += chunk));
-    child.on("error", fail);
-    child.on("close", (code) => done({ code, output: output.trim() }));
+async function runBin(t, args, env) {
+  const child = spawn(process.execPath, [BIN, ...args], {
+    env: { PATH: process.env.PATH, ...env },
+    signal: t.signal,
+    stdio: ["ignore", "pipe", "pipe"],
   });
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  let failure;
+  child.once("error", (error) => (failure = error));
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  t.after(() => closed);
+  const code = await closed;
+  if (failure) throw failure;
+  return { code, output: output.trim() };
 }
 
 test("proxyFor picks the scheme's variable, lowercase first, and honours NO_PROXY", () => {
@@ -243,10 +281,11 @@ test("NO_PROXY matches *, exact names, leading-dot and plain domain suffixes, an
     );
 });
 
-test("fetch --url through an HTTPS_PROXY CONNECT tunnel installs the kit with exactly one CONNECT and Basic proxy auth", async () => {
+test("fetch --url through an HTTPS_PROXY CONNECT tunnel installs the kit with exactly one CONNECT and Basic proxy auth", async (t) => {
   const TMPDIR = freshTmp();
   const before = open.seen.length;
   const result = await runBin(
+    t,
     [
       "fetch",
       "--url",
@@ -260,10 +299,21 @@ test("fetch --url through an HTTPS_PROXY CONNECT tunnel installs the kit with ex
       NODE_EXTRA_CA_CERTS: CERT,
     },
   );
+  try {
+    await open.drain();
+  } catch (error) {
+    if (result.code === 0) throw error;
+    throw new Error(result.output, { cause: error });
+  }
   assert.equal(result.code, 0, result.output);
+  assert.deepEqual(serverNames, ["kit.test"]);
   const path = join(TMPDIR, `design-kit-${KIT_SHA}`);
-  assert.match(result.output, new RegExp(`^path=${path}$`, "m"));
+  assert.ok(result.output.split(/\r?\n/).includes(`path=${path}`));
   assert.ok(existsSync(join(path, "manifest.json")));
+  assert.deepEqual(
+    readFileSync(join(path, "manifest.json")),
+    readFileSync(join(KIT, "manifest.json")),
+  );
   assert.deepEqual(readdirSync(TMPDIR), [`design-kit-${KIT_SHA}`]);
   const seen = open.seen.slice(before);
   assert.deepEqual(
@@ -289,6 +339,7 @@ test("a proxy refusing CONNECT with 403 exits 1 with one line that names no cred
     ],
     { TMPDIR, HTTPS_PROXY: `http://agent:s3cret@127.0.0.1:${refusing.port}` },
   );
+  await refusing.drain();
   assert.equal(result.code, 1, result.output);
   assert.equal(
     result.output,
@@ -343,4 +394,5 @@ test("the codepress store's requests follow the proxy too", async () => {
       ) &&
       !/user|pw|secret/.test(error.message),
   );
+  await refusing.drain();
 });
