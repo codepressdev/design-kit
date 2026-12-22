@@ -48,3 +48,10 @@ export function useCoarsePointer(): boolean {
 export function useReducedMotion(): boolean {
   return useMediaQuery("(prefers-reduced-motion: reduce)");
 }
+
+/** The person's system is dark, followed live: the scheme a page that asks
+ *  for it (`prefers-color-scheme`) is drawn in, live or as a twin, and so
+ *  the one its picture has to have (#33478). */
+export function useDarkScheme(): boolean {
+  return useMediaQuery("(prefers-color-scheme: dark)");
+}

@@ -10,6 +10,7 @@ const {
   PLAN_PAGE_MAX_HEIGHT,
   PLAN_PAGE_TOUCH_MAX_HEIGHT,
   PLAN_SCROLLBAR_STYLE,
+  PLAN_TEXT_SIZE_STYLE,
   injectPlanBridge,
   parsePlanBridgeMessage,
   planBridgeCspSources,
@@ -54,7 +55,7 @@ const {
 const count = (text, part) => text.split(part).length - 1;
 
 const BRIDGE_TAG = `<script data-codepress-plan-bridge>${PLAN_BRIDGE_SCRIPT}</script>`;
-const STYLE_TAG = `<style data-codepress-plan-scrollbar>${PLAN_SCROLLBAR_STYLE}</style>`;
+const STYLE_TAG = `<style data-codepress-plan-scrollbar>${PLAN_SCROLLBAR_STYLE}${PLAN_TEXT_SIZE_STYLE}</style>`;
 
 /** `served` with the bridge's two tags taken out: the page as it was. */
 const withoutBridge = (served) =>
@@ -116,6 +117,16 @@ test("the root's scrollbar style goes in once, in the head, so the page is first
   assert.match(PLAN_SCROLLBAR_STYLE, /^[\x00-\x7f]*$/);
 });
 
+test("the rule that stops iOS enlarging a live page's text comes after the page's own in the head (#33478)", () => {
+  const served = injectPlanBridge(
+    "<html><head><style>html{-webkit-text-size-adjust:auto!important}</style></head><body>a</body></html>",
+  );
+  const own = served.indexOf("auto!important");
+  // Later in the head, as strong and as specific: it wins.
+  assert.ok(served.indexOf(PLAN_TEXT_SIZE_STYLE) > own);
+  assert.match(PLAN_TEXT_SIZE_STYLE, /adjust:100%!important/);
+});
+
 test("text that only looks like a tag is never where the bridge or the style goes, and the page comes back whole (#14205)", () => {
   const target =
     '<iframe id="t" srcdoc="<html><head></head><body>m</body></html>"></iframe>';
@@ -171,7 +182,9 @@ test("the page's own Content-Security-Policy gets the bridge's and the style's h
   );
   assert.equal(
     sources.style,
-    `'sha256-${createHash("sha256").update(PLAN_SCROLLBAR_STYLE).digest("base64")}'`,
+    `'sha256-${createHash("sha256")
+      .update(PLAN_SCROLLBAR_STYLE + PLAN_TEXT_SIZE_STYLE)
+      .digest("base64")}'`,
   );
 
   // default-src 'none' is copied for the script, minus its 'none'; the

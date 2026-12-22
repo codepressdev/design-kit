@@ -29,7 +29,7 @@ import {
   type PanZoomOps,
   type PanZoomPinch,
 } from "./usePanZoom.ts";
-import { useReducedMotion } from "./useCoarsePointer.ts";
+import { useDarkScheme, useReducedMotion } from "./useCoarsePointer.ts";
 import { useReportPlanCanvasState } from "./canvasState.ts";
 import {
   CANVAS_LABEL,
@@ -63,6 +63,7 @@ import {
   settleView,
   framePriority,
   gateFrames,
+  documentWindow,
   keepWindow,
   pagesNearPointer,
   PLAN_DESKTOP_LIVE_POOL,
@@ -150,8 +151,25 @@ import {
   retainTwinCaches,
   TRANSPARENT,
 } from "./ShadowTwinView.tsx";
+import type { PagePictureField } from "./pagePicture.ts";
+import {
+  createPictureViewport,
+  PagePictureView,
+  type PictureViewport,
+} from "./PagePictureView.tsx";
+import {
+  listedCssSize,
+  pictureSizeFor,
+  samePicturedPage,
+  usablePictureSizes,
+  type PlanPagePicture,
+  type PlanPictureSize,
+} from "./pictureModel.ts";
+import { pictureRefused } from "./pictureFonts.ts";
+import { createPictureStore, type PictureStore } from "./pictureStore.ts";
 import {
   planTextProxyWanted,
+  pictureFieldAt,
   twinTextControl,
   useTwinTextProxy,
   type PlanGestureBus,
@@ -229,7 +247,39 @@ export interface PlanCanvasPage {
    *  engine as its `PendingPage` placeholder ("Drawing…") with no iframe
    *  mount and no "Tap to load" box until `html` arrives. */
   loading?: boolean;
+  /** #33478: names the content `html` is (its content sha), so a picture of
+   *  another version is never taken for it. */
+  contentSha?: string | null;
+  /**
+   * #33478: pictures of the page as published. On a touch screen below 50%
+   * the page is drawn from the tiles of it near the view, at its size on
+   * screen, until the person uses it: a tap, a press, the focus or a mouse
+   * over it makes it live. Above that a picture covers the page only until
+   * its HTML has painted. Drawn only while it is of this `contentSha`, at the
+   * width the page is drawn at and in the person's color scheme, and this
+   * device has its fonts; else, or when it cannot be loaded or the person
+   * changed the page, the page is drawn as without it. For a page in the twin
+   * engine (`html` a string, or `loading`).
+   */
+  picture?: PlanPagePicture | null;
 }
+
+/** #33478: how a page's picture is drawn now. */
+interface CanvasPicture {
+  picture: PlanPagePicture;
+  size: PlanPictureSize;
+  /** It is the page (below 50%), not a cover until its HTML has painted. */
+  stands: boolean;
+  /** A size of it could not be drawn: what is on screen is an earlier one. */
+  failed: boolean;
+  /** The page's scripts draw it, and none has yet: its HTML is not it. */
+  waitsBake: boolean;
+}
+
+/** A picture, for remembering that it could not be drawn: listed again with
+ *  other URLs, it is tried again. */
+const pictureKey = (picture: PlanPagePicture) =>
+  [picture.contentSha, ...picture.sizes.map((size) => size.url)].join("\n");
 
 /**
  * #31179: the Scratchpad, a second set of pages (drafts) drawn as their own
@@ -258,6 +308,8 @@ export interface PlanCanvasScratchpad {
 interface TwinSnapshot extends PlanDomSnapshot {
   source: string | null | undefined;
   useHtml: boolean;
+  /** #33478: the person used the page, so its picture is no longer it. */
+  changed?: boolean;
 }
 
 /** #30658: a state chosen in a page's state strip, or Reset (`state` null:
@@ -1201,7 +1253,10 @@ export function PlanCanvas({
   const touch = coarsePointer ?? coarse;
   const reader = touch ? controller.reader : undefined;
   const [webkit] = useState(isWebKit);
-  const separatePages = touch && webkit;
+  // #33478: a page drawn from a picture is laid out at its size on screen, so
+  // the pages' layer then has no scale of its own in any engine.
+  const separatePages = touch && (webkit || pages.some((page) => page.picture));
+  const flatPinch = useRef(0);
   // #30718: reserve right room in canvas metrics whenever any page has a side
   // toolbar so desktop Fit, scrollable touch canvases, and title-click focus
   // all leave room for the rightmost/focused page's outside toolbar (`fitScale`
@@ -1445,6 +1500,11 @@ export function PlanCanvas({
         const transform = contentRef.current?.style.transform ?? "";
         for (const layer of [frameLayerRef.current, toolbarsLayerRef.current])
           if (layer) layer.style.transform = transform;
+        // #33478: with pictures the pages stay laid out at the zoom the pinch
+        // began at, so only the change since is drawn.
+        const from = flatPinch.current;
+        if (contentRef.current && from > 0)
+          contentRef.current.style.transform = `${transform.slice(0, transform.lastIndexOf("scale("))}scale(${view.scale / from})`;
       }
       const sizer = sizerRef.current;
       if (!sizer) return;
@@ -1553,10 +1613,103 @@ export function PlanCanvas({
     },
     [setSizes],
   );
-  const sizeOf = (page: PlanCanvasPage) =>
-    sizes[pageSizeKey(page.id ?? page.key, page.viewport)] ?? startSize(page);
+  // #23116: below 50% a touch screen spends the low-zoom budget, and each
+  // page's frame is clipped to a share of it (#25260, `touchFrameHeight`,
+  // a function of its width alone, so the layout never follows the live set).
+  const lowZoom = touch && touchLowZoom(drawn.scale);
+  const pixelRatio =
+    typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
+  const budget = lowZoom ? touchLowZoomBudget : touchLiveBudget;
+  const frameHeightFor = (width: number) =>
+    touchFrameHeight(width, {
+      budget,
+      maxHeight: touchMaxHeight,
+      pixelRatio,
+      lowZoom,
+    });
   const startSize = (page: PlanCanvasPage) =>
     pageStartSize(page.viewport, baseWidth, fillHeight);
+  // #33478: a touch canvas leaves the pages far from the view out of the
+  // document: each costs WebKit about 0.4 MB however little of it is drawn.
+  // This is the one place that says which canvases do; `leftOut` (below) says
+  // which pages. What such a page has to come back with is in `pageMemory`.
+  const leavesFarOut = touch && pages.some((page) => page.picture);
+  const scheme = useDarkScheme() ? "dark" : "light";
+  const pageMemory = useRef(new Map<string, PageMemory>()).current;
+  const memoryOf = (page: PlanCanvasPage) => {
+    const key = pageSizeKey(page.key, page.viewport);
+    let memory = pageMemory.get(key);
+    if (!memory) {
+      const known =
+        sizes[pageSizeKey(page.id ?? page.key, page.viewport)] ?? null;
+      memory = newPageMemory(known, known?.height ?? fillHeight);
+      pageMemory.set(key, memory);
+    }
+    return memory;
+  };
+  useEffect(() => {
+    if (pageMemory.size <= pages.length) return;
+    const keys = new Set(
+      pages.map((page) => pageSizeKey(page.key, page.viewport)),
+    );
+    for (const key of pageMemory.keys())
+      if (!keys.has(key)) pageMemory.delete(key);
+  });
+  const idOf = (page: PlanCanvasPage) => page.id ?? page.key;
+  // What the pages' frames said last (#30016), by page.
+  const [snapshots, setSnapshots] = useState<Record<string, TwinSnapshot>>({});
+  const snapshotOf = (page: PlanCanvasPage): TwinSnapshot | null => {
+    const snapshot = snapshots[page.key];
+    return snapshot && snapshot.source === page.html ? snapshot : null;
+  };
+  // Of a page drawn `width` wide: what a page's height follows from is read
+  // here alone, in the document or out of it.
+  const listedSizes = (page: PlanCanvasPage, width: number) =>
+    touch && leavable(page)
+      ? usablePictureSizes(page.picture, {
+          contentSha: page.contentSha,
+          width,
+          scheme,
+        })
+      : [];
+  /** Its picture is not what this device, or the person, sees there now. */
+  const pictureBarred = (page: PlanCanvasPage, picture: PlanPagePicture) =>
+    snapshotOf(page)?.changed === true || pictureRefused(picture.contentSha);
+  /** The page's size as its picture lists it, drawn from it or not. */
+  const listedSizeOf = (
+    page: PlanCanvasPage,
+    pictureSizes: readonly PlanPictureSize[],
+  ): PageSize | null =>
+    page.picture && !pictureBarred(page, page.picture)
+      ? listedCssSize(pictureSizes)
+      : null;
+  const [picturesFailed, setPicturesFailed] = useState<Record<string, string>>(
+    {},
+  );
+  const pictureFailed = (page: PlanCanvasPage) =>
+    !!page.picture && picturesFailed[idOf(page)] === pictureKey(page.picture);
+  // A page in the document says its size. One left out of it is laid out at
+  // the size it will say when it is back, so nothing moves then.
+  const sizeOf = (page: PlanCanvasPage): PageSize => {
+    const memory = memoryOf(page);
+    const said = sizes[pageSizeKey(page.id ?? page.key, page.viewport)];
+    if (!leavesFarOut || memory.mounted || !leavable(page))
+      return said ?? startSize(page);
+    const shared = { viewport: page.viewport ?? null, baseWidth, fillHeight };
+    const { width } = drawnPageSize({ ...shared, memory });
+    const pictureSizes = listedSizes(page, width);
+    const css = listedSizeOf(page, pictureSizes);
+    if (css)
+      sizeFromPicture(memory, page, css, baseWidth, !pictureFailed(page));
+    return drawnPageSize({
+      ...shared,
+      memory,
+      maxHeight:
+        typeof page.html === "string" || pictureSizes.length > 0
+          ? touchMaxHeight
+          : frameHeightFor((said ?? startSize(page)).width),
+    });
+  };
   // #22281: a page moved here is drawn where it was dropped while the host
   // records it, until the host's own placement for it changes (it took the
   // move, or something else placed it) or it says the move failed.
@@ -1875,25 +2028,9 @@ export function PlanCanvas({
     );
   const visible = visibleAt(liveScroll);
   committedVisible.current = visible;
-  // #23116: below 50% a touch screen spends the low-zoom budget, and each
-  // page's frame is clipped to a share of it (#25260, `touchFrameHeight`,
-  // a function of its width alone, so the layout never follows the live set).
-  const lowZoom = touch && touchLowZoom(drawn.scale);
-  const pixelRatio =
-    typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
-  const budget = lowZoom ? touchLowZoomBudget : touchLiveBudget;
-  const frameHeightFor = (width: number) =>
-    touchFrameHeight(width, {
-      budget,
-      maxHeight: touchMaxHeight,
-      pixelRatio,
-      lowZoom,
-    });
   // #30016: the pages drawn as Static Twins when they are not live: those
   // given `html` (or, given null, kept from a frame that was live). Their
   // frames come from the live pool, never the mount window or "Tap to load".
-  const idOf = (page: PlanCanvasPage) => page.id ?? page.key;
-  const [snapshots, setSnapshots] = useState<Record<string, TwinSnapshot>>({});
   // The bridge and the state strip each replace the snapshot on change.
   // Cache even an empty result, without extending the lifetime of its HTML.
   const [visibility] = useState(() => new WeakMap<TwinSnapshot, boolean>());
@@ -1922,6 +2059,7 @@ export function PlanCanvas({
       snapshot: PlanDomSnapshot,
       useHtml: boolean,
       bakeDone: boolean,
+      changed: boolean,
     ) => {
       if (bakeDone)
         setBakeBegun((current) => {
@@ -1945,16 +2083,18 @@ export function PlanCanvas({
           return current;
         return {
           ...current,
-          [key]: { ...snapshot, source, useHtml: keepHtml },
+          [key]: {
+            ...snapshot,
+            source,
+            useHtml: keepHtml,
+            changed:
+              changed || (prev?.source === source && prev?.changed === true),
+          },
         };
       });
     },
     [],
   );
-  const snapshotOf = (page: PlanCanvasPage): TwinSnapshot | null => {
-    const snapshot = snapshots[page.key];
-    return snapshot && snapshot.source === page.html ? snapshot : null;
-  };
   // A page gone from the plan takes its snapshot with it, and so does a page
   // whose HTML went (#31247: a host that lets a far page's HTML go, its key
   // kept) or changed: that snapshot is never drawn again, and it holds the
@@ -2031,6 +2171,7 @@ export function PlanCanvas({
             settled: prev?.settled,
             source: page.html,
             useHtml: true,
+            changed: true,
           },
         };
       });
@@ -2044,6 +2185,53 @@ export function PlanCanvas({
     return snapshot?.useHtml ? snapshot.html : page.html;
   });
   const twinBacked = twinHtml.map((html) => html !== null);
+  // #33478: the pages drawn from a picture. One whose picture failed while it
+  // was on screen keeps it until its HTML has painted.
+  const [pictureStore] = useState(createPictureStore);
+  const [pictureViewport] = useState(createPictureViewport);
+  useEffect(() => () => pictureStore.dispose(), [pictureStore]);
+  const [picturesReady, setPicturesReady] = useState<Record<string, true>>({});
+  const onPictureReady = useCallback(
+    (id: string, ready: boolean) =>
+      setPicturesReady((current) => {
+        if (ready === (current[id] === true)) return current;
+        const { [id]: _was, ...rest } = current;
+        return ready ? { ...rest, [id]: true } : rest;
+      }),
+    [],
+  );
+  const onPictureFail = useCallback(
+    (id: string, picture: PlanPagePicture) =>
+      setPicturesFailed((current) => ({
+        ...current,
+        [id]: pictureKey(picture),
+      })),
+    [],
+  );
+  const listed = pages.map((page, index) =>
+    listedSizes(page, boxes[index]!.width),
+  );
+  const pictures = pages.map((page, index): CanvasPicture | null => {
+    const { picture } = page;
+    if (!picture || !laidOut || pictureBarred(page, picture)) return null;
+    const snapshot = snapshotOf(page);
+    const failed = pictureFailed(page);
+    if (failed && !picturesReady[idOf(page)]) return null;
+    const choice = pictureSizeFor(listed[index]!, drawn.scale, pixelRatio);
+    if (!choice) return null;
+    return {
+      picture,
+      size: choice.size,
+      stands: lowZoom && choice.sharp && !failed,
+      failed,
+      waitsBake:
+        typeof page.html === "string" &&
+        (!snapshot || bakeBegun[page.key] === page.html) &&
+        bakeFailed[page.key] !== page.html &&
+        runsScriptsOf(page.html, keyOfHtml),
+    };
+  });
+  const pictureStands = (index: number) => pictures[index]?.stands === true;
   // #30711: pages whose HTML is still being fetched (`loading: true`) stay in
   // the twin engine as `PendingPage` placeholders and never fall through to
   // the legacy mountWindow or "Tap to load".
@@ -2222,9 +2410,17 @@ export function PlanCanvas({
   // `PLAN_DESKTOP_TWIN_CAP` (16) stay mounted across zooms and pans; touch
   // unmounts at `twinWindow` (#30019).
   const twinLowZoom = touchLowZoom(drawn.scale);
+  const [twinsMounted, setTwinsMounted] = useState<Record<string, true>>({});
+  // #33478: a page its picture stands for draws no twin, but the one it was
+  // drawn as stays until the picture is on screen.
   const twinNear = laidOut
     ? twinWindow(boxes, visible, { lowZoom: twinLowZoom }).map(
-        (on, index) => on && twinBacked[index] === true,
+        (on, index) =>
+          on &&
+          twinBacked[index] === true &&
+          (!pictureStands(index) ||
+            (twinsMounted[idOf(pages[index]!)] === true &&
+              !picturesReady[idOf(pages[index]!)])),
       )
     : boxes.map((_, index) => measured && twinBacked[index] === true);
   // #33476: below 50% on a touch screen the twins share a cap by area, the
@@ -2242,7 +2438,6 @@ export function PlanCanvas({
     });
   const twinWanted =
     laidOut && lowZoom ? cappedTwins(twinNear, visible) : twinNear;
-  const [twinsMounted, setTwinsMounted] = useState<Record<string, true>>({});
   const twinLruRef = useRef<string[]>([]);
   const twinHeld =
     laidOut && !touch
@@ -2351,9 +2546,33 @@ export function PlanCanvas({
     hovered: string | null;
     halo: string[];
   }>({ hovered: null, halo: [] });
+  // #33478: a mouse resting on a page of a touch layout reaches for it, but
+  // not while the focus is in another page's frame, or in the field that
+  // stands in for one: someone may be typing there, and one page is live.
+  const onTwinHover = useCallback(
+    (id: string) => {
+      const active = document.activeElement;
+      const typing =
+        active instanceof HTMLIFrameElement ||
+        active?.closest("[data-text-proxy]");
+      if (typing && viewportRef.current?.contains(active)) return;
+      noteUse(id);
+    },
+    [noteUse],
+  );
   const frozen = gesturing || dragging || pinching || (touch && !still);
   const now = Date.now();
   const kept = laidOut ? keepWindow(boxes, visible) : boxes.map(() => true);
+  // #33478: of the pages drawn from pictures only the last one reached for is
+  // live, until it is far from the view: panning back to it makes nothing
+  // live, nor does a newer one leaving. One held just now (`heldPages`) is
+  // live whatever is said here.
+  const lastReach = recent[0];
+  const leftReach = useRef<typeof lastReach>(undefined);
+  useEffect(() => {
+    const index = lastReach ? indexOfId(lastReach.id) : -1;
+    if (touch && index >= 0 && !kept[index]) leftReach.current = lastReach;
+  });
   const recentIndexes = recent
     .map((entry) => indexOfId(entry.id))
     .filter((index) => index >= 0 && (!touch || kept[index]));
@@ -2397,7 +2616,18 @@ export function PlanCanvas({
     laidOut && twinBacked.some(Boolean)
       ? selectLivePool(boxes, visible, {
           size: touch ? PLAN_TOUCH_LIVE_POOL : Math.max(0, desktopLivePool),
-          eligible: twinBacked,
+          // #33478: a page its picture stands for is live once the person
+          // reaches for it, never for being in view.
+          eligible: pages.map(
+            (page, index) =>
+              twinBacked[index] === true &&
+              (!pictureStands(index) ||
+                page.pinnedLive === true ||
+                (lastReach?.id === idOf(page) &&
+                  leftReach.current !== lastReach) ||
+                heldPages[index] === true ||
+                controller.focused === idOf(page)),
+          ),
           pinned: pages.map((page) => page.pinnedLive === true),
           touch,
           hovered: indexOfId(pointerPages.hovered),
@@ -2480,6 +2710,7 @@ export function PlanCanvas({
       typeof page.html !== "string" ||
       bakeFailed[page.key] === page.html ||
       !twinWanted[index] ||
+      pictureStands(index) ||
       livePool[index] ||
       !runsScriptsOf(page.html, keyOfHtml)
     )
@@ -2522,7 +2753,10 @@ export function PlanCanvas({
   // canvas moves (or its page is no longer drawn), and starts again once it
   // is still.
   const bakeRuns =
-    lowZoom && (frozen || !twinWanted[bakingIndex]) ? -1 : bakingIndex;
+    lowZoom &&
+    (frozen || !twinWanted[bakingIndex] || pictureStands(bakingIndex))
+      ? -1
+      : bakingIndex;
   const bakeStarts = touch ? pages[bakeRuns] : undefined;
   const bakeStartsKey = bakeStarts?.key;
   const bakeStartsHtml = bakeStarts?.html;
@@ -2640,6 +2874,51 @@ export function PlanCanvas({
     },
     [pointAt, cancelHover],
   );
+  // #33478: the pages far from the view that this render leaves out of the
+  // document (`leavesFarOut`), at any zoom, so that crossing 50% mounts none.
+  // Never one in use, live or being drawn, the first or the last, nor the one
+  // before or after a page that is in it: the keyboard finds its next stop.
+  // Before the canvas is laid out, and while its host gives it no room, the
+  // pages in the document are those that were.
+  const leftOut = (() => {
+    if (!leavesFarOut) return pages.map(() => false);
+    if (!laidOut)
+      return pages.map((page) => leavable(page) && !memoryOf(page).mounted);
+    const inWindow = documentWindow(boxes, visible, drawn.scale, 2);
+    const focused =
+      typeof document === "undefined"
+        ? undefined
+        : document.activeElement?.closest<HTMLElement>(
+            "[data-page-key], [data-frame-key]",
+          )?.dataset;
+    const focusedKey = focused?.pageKey ?? focused?.frameKey;
+    const stays = pages.map((page, index) => {
+      const id = idOf(page);
+      return (
+        inWindow[index] ||
+        !leavable(page) ||
+        page.pinnedLive === true ||
+        livePool[index] ||
+        bakeRuns === index ||
+        near[index] ||
+        pageDrag?.index === index ||
+        memoryOf(page).toolbarHeld ||
+        page.key === focusedKey ||
+        id === activePageId ||
+        id === controller.focused ||
+        id === linked
+      );
+    });
+    const last = pages.length - 1;
+    return stays.map(
+      (on, index) =>
+        !on &&
+        index !== 0 &&
+        index !== last &&
+        !stays[index - 1] &&
+        !stays[index + 1],
+    );
+  })();
   if (
     touch &&
     laidOut &&
@@ -2650,26 +2929,53 @@ export function PlanCanvas({
   const inViewIndex = laidOut ? pageInView(boxes, visible) : -1;
   // What a scroll position decides: the window (its live frames and its
   // "Tap to load" placeholders), the page in view and, below 50% on a touch
-  // screen, which pages on it are drawn (#33476): one the cap kept a box is
-  // drawn as soon as there is room for it.
+  // screen, which pages on it have still to be drawn: a twin the cap kept a
+  // box, as soon as there is room for it (#33476), and a page a picture
+  // stands for whose HTML is still to come (#33478). A page drawn already
+  // changes nothing as it enters or leaves, so the canvas does not render.
+  // And the pages left out of the document a screen before they are in view.
   const bits = (list: boolean[]) => list.map((on) => (on ? 1 : 0)).join("");
   const windowKey = (rect: ReturnType<typeof visibleContent>) => {
     const at = framesAt(rect);
+    const onScreen = lowZoom ? pagesOnScreen(boxes, rect) : [];
     const twins = lowZoom
       ? cappedTwins(
-          pagesOnScreen(boxes, rect).map(
-            (on, index) => on && twinBacked[index] === true,
+          onScreen.map(
+            (on, index) =>
+              on && twinBacked[index] === true && !pictureStands(index),
           ),
           rect,
+        ).map((on, index) => on && !twinSlice[index])
+      : [];
+    const drawnFrom = onScreen.map(
+      (on, index) =>
+        on && pictureStands(index) && pages[index]!.loading === true,
+    );
+    const missing = leavesFarOut
+      ? documentWindow(boxes, rect, drawn.scale, 1).map(
+          (on, index) => on && leftOut[index]!,
         )
       : [];
-    return `${bits(at.live)}|${bits(at.tapToLoad)}|${pageInView(boxes, rect)}|${bits(twins)}`;
+    return `${bits(at.live)}|${bits(at.tapToLoad)}|${pageInView(boxes, rect)}|${bits(twins)}|${bits(drawnFrom)}|${bits(missing)}`;
   };
   const currentKey = laidOut ? windowKey(visible) : "";
   const windowAt = useRef<(scroll: { left: number; top: number }) => string>(
     () => "",
   );
   windowAt.current = (scroll) => windowKey(visibleAt(scroll));
+  // #33478: where the pictures' tiles are drawn follows the scroll itself:
+  // each page mounts its own as they come near, with no render of the canvas.
+  const scrolledTo = useRef<{
+    at: { left: number; top: number };
+    view: string;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (!laidOut || viewHidden) return;
+    const last = scrolledTo.current;
+    pictureViewport.set(
+      !reader && last?.view === drawnKey ? visibleAt(last.at) : visible,
+    );
+  });
   // The page in view, or null once the canvas is laid out and none is (the
   // view rests between pages): no page's new content then moves the view.
   const inViewPage = pages[inViewIndex];
@@ -3089,7 +3395,17 @@ export function PlanCanvas({
   // rasterize the entire transformed canvas at device resolution. Below
   // 50%, scale each page about its own origin instead. Its contents still
   // lay out at their original width. A pinch drives the layers together.
-  const pageScale = separatePages && lowZoom && !pinching ? drawnScale : 1;
+  // #33478: but for one that starts with pages drawn from pictures: those
+  // stay as they are laid out, and the pinch draws the change (`flatPinch`).
+  if (!pinching)
+    flatPinch.current =
+      separatePages && lowZoom && pictures.some((each) => each?.stands)
+        ? drawnScale
+        : 0;
+  const pageScale =
+    separatePages && lowZoom && (!pinching || flatPinch.current > 0)
+      ? drawnScale
+      : 1;
   groundRef.current = {
     size: `${dots}px ${dots}px`,
     position: `${extents.left + shiftX}px ${extents.top + shiftY}px`,
@@ -3116,7 +3432,9 @@ export function PlanCanvas({
           height: 0,
           zIndex: 0,
           // Replace any transform written directly during a pinch.
-          transform: "none",
+          ...(pinching
+            ? { willChange: "transform", transformOrigin: "0 0" }
+            : { transform: "none" }),
         };
   return (
     <div
@@ -3185,6 +3503,8 @@ export function PlanCanvas({
         }
         nativeScroll(viewport);
         if (!touch) return;
+        scrolledTo.current = { at, view: drawnKey };
+        if (laidOut) pictureViewport.set(visibleAt(at));
         // A finger moving the canvas (not a scroll from script, nor iOS
         // bringing a focused field into view) is a pan. Its pointer is
         // cancelled once the pan starts; its touch (`data-touching`, from
@@ -3259,169 +3579,180 @@ export function PlanCanvas({
             onToggle={toggleScratchpad}
           />
         ) : null}
-        {pages.map((page, index) => (
-          <CanvasPage
-            // A new declared viewport starts the page's frame afresh
-            // (#11392): its next measurement decides its width, as for a
-            // page that never had one.
-            key={pageSizeKey(page.key, page.viewport)}
-            page={page}
-            position={layout.positions[index] ?? { x: 0, y: 0 }}
-            pageScale={pageScale}
-            // #22281: a carried page keeps its frame wherever it is carried.
-            // Below 50% on a touch screen (#23116) the budget alone decides:
-            // a carried page that is not live is carried as its placeholder.
-            // #30849: a canvas its host hides mounts no live frame, except
-            // a page being edited, whose edits live in it.
-            mounted={
-              (active || page.pinnedLive === true) &&
-              (twinBacked[index]
-                ? livePool[index] === true || bakeRuns === index
-                : page.loading === true
-                  ? false
-                  : (pageDrag?.index === index && !lowZoom) ||
-                    (near[index] ?? true))
-            }
-            // #23116: on a touch screen, a titled "Tap to load" placeholder
-            // instead of an empty box.
-            tapToLoad={
-              !engineExcluded[index] &&
-              ((frames.tapToLoad[index] ?? false) ||
-                (waiting[index] ?? false) ||
-                (lowZoom && pageDrag?.index === index))
-            }
-            waiting={waiting[index] ?? false}
-            // #25260: where its "Tap to load" title is drawn, the top of
-            // the part of its box on screen.
-            shown={
-              laidOut && boxes[index] ? shownPart(boxes[index]!, visible) : null
-            }
-            layered={touch}
-            frameLayer={frameLayer}
-            toolbarsLayer={toolbarsLayer}
-            // #31247: on a touch screen, a page far from the view (past the
-            // keep window) mounts no toolbar, and so no observer, unless it
-            // is the one in use (edited, carried, pressed, focused, linked).
-            toolbarKept={
-              !touch ||
-              !laidOut ||
-              (kept[index] ?? true) ||
-              page.pinnedLive === true ||
-              pageDrag?.index === index ||
-              activePageId === (page.id ?? page.key) ||
-              controller.focused === (page.id ?? page.key) ||
-              (linked !== null && linked === (page.id ?? page.key))
-            }
-            onTapToLoad={loadPage}
-            onFrameDone={onFrameDone}
-            known={
-              sizes[pageSizeKey(page.id ?? page.key, page.viewport)] ?? null
-            }
-            maxHeight={
-              touch
-                ? twinBacked[index]
-                  ? touchMaxHeight
-                  : frameHeightFor(
-                      sizes[pageSizeKey(page.id ?? page.key, page.viewport)]
-                        ?.width ?? startSize(page).width,
-                    )
-                : undefined
-            }
-            engine={page.html !== undefined || page.loading === true}
-            // #31247: on a touch screen a twin never fades in: an opacity
-            // animation in the scaled content makes WebKit draw all of it
-            // at full device resolution.
-            fadeTwin={!reducedMotion && !touch}
-            twin={
-              twinBacked[index] &&
-              (twinSlice[index] || livePool[index] || bakeRuns === index)
-                ? {
-                    html: twinHtml[index]!,
-                    scroll: snapshotOf(page)?.useHtml
-                      ? (snapshotOf(page)?.scroll ?? null)
-                      : null,
-                  }
-                : null
-            }
-            restore={(() => {
-              const snapshot = snapshotOf(page);
-              return snapshot?.useHtml ? snapshot : null;
-            })()}
-            kitGroups={kitGroupsOf(twinHtml[index] ?? null, keyOfHtml)}
-            onKitState={onKitState}
-            flatTwin={separatePages && lowZoom}
-            // #33476: below 50% on a touch screen, a read page with no twin
-            // is a box of its paper.
-            boxed={lowZoom && twinBacked[index] === true}
-            baking={twinBacked[index] === true && bakeRuns === index}
-            unfinished={unfinished(page)}
-            // While frozen even a completed bake stays mounted. Let the
-            // baker inspect its snapshot before restarting the deadline.
-            onBakeFailed={frozen ? undefined : onBakeFailed}
-            onSnapshot={onSnapshot}
-            unusedFrame={separatePages ? unusedFrame : undefined}
-            pendingTap={
-              pendingTap && pendingTap.id === (page.id ?? page.key)
-                ? pendingTap
-                : null
-            }
-            onTapDone={onTapDone}
-            onTwinTap={tapTwin}
-            onTwinReach={noteUse}
-            onFrameFocus={onFrameFocus}
-            onPointerAt={notePointer}
-            tapAllowed={tapAllowed}
-            gestures={gestureBus}
-            frameClip={(() => {
-              if (!touch || !twinBacked[index] || !boxes[index]) return null;
-              const box = boxes[index]!;
-              const whole = rasterCost(box, touchMaxHeight, pixelRatio);
-              if (whole <= budget) return null;
-              const clip = Math.min(box.height, frameHeightFor(box.width));
-              const tapped = clipTops[page.id ?? page.key] ?? 0;
-              const top = Math.max(
-                0,
-                Math.min(box.height - clip, Math.round(tapped - clip / 2)),
-              );
-              return clip < box.height ? { top, height: clip } : null;
-            })()}
-            onSize={onSize}
-            baseWidth={baseWidth}
-            fillHeight={startSize(page).height}
-            scale={drawn.scale}
-            fallbackMs={fallbackMs}
-            stillLoadingMs={stillLoadingMs ?? planStillLoadingMs()}
-            paused={viewHidden}
-            onLoaded={onLoaded}
-            onMeasured={onMeasured}
-            onFocusPage={onFocusPage}
-            linked={linked !== null && linked === (page.id ?? page.key)}
-            labelRoom={rooms[index] ?? Infinity}
-            toolbar={barPlaces[index] ?? "outside"}
-            toolbarRevealed={
-              page.pinnedLive === true ||
-              (touch && activePageId === (page.id ?? page.key))
-            }
-            coarse={touch}
-            onToolbarSize={onToolbarSize}
-            onPress={pressPage}
-            wheelOrigin={touch ? undefined : wheelOrigin}
-            onWheel={panWheel}
-            onGesture={gesture}
-            onPinch={pinch}
-            viewportPoint={viewportPoint}
-            movable={
-              onMovePage !== undefined && !pinching && index < finalCount
-            }
-            onGrab={grabPage}
-            index={index}
-            lifted={
-              pageDrag?.index === index
-                ? { x: pageDrag.at.x, y: pageDrag.at.y }
-                : null
-            }
-          />
-        ))}
+        {pages.map((page, index) =>
+          leftOut[index] ? null : (
+            <CanvasPage
+              // A new declared viewport starts the page's frame afresh
+              // (#11392): its next measurement decides its width, as for a
+              // page that never had one.
+              key={pageSizeKey(page.key, page.viewport)}
+              page={page}
+              memory={memoryOf(page)}
+              position={layout.positions[index] ?? { x: 0, y: 0 }}
+              pageScale={pageScale}
+              // #22281: a carried page keeps its frame wherever it is carried.
+              // Below 50% on a touch screen (#23116) the budget alone decides:
+              // a carried page that is not live is carried as its placeholder.
+              // #30849: a canvas its host hides mounts no live frame, except
+              // a page being edited, whose edits live in it.
+              mounted={
+                (active || page.pinnedLive === true) &&
+                (twinBacked[index]
+                  ? livePool[index] === true || bakeRuns === index
+                  : page.loading === true
+                    ? false
+                    : (pageDrag?.index === index && !lowZoom) ||
+                      (near[index] ?? true))
+              }
+              // #23116: on a touch screen, a titled "Tap to load" placeholder
+              // instead of an empty box.
+              tapToLoad={
+                !engineExcluded[index] &&
+                ((frames.tapToLoad[index] ?? false) ||
+                  (waiting[index] ?? false) ||
+                  (lowZoom && pageDrag?.index === index))
+              }
+              waiting={waiting[index] ?? false}
+              // #25260: where its "Tap to load" title is drawn, the top of
+              // the part of its box on screen.
+              shown={
+                laidOut && boxes[index]
+                  ? shownPart(boxes[index]!, visible)
+                  : null
+              }
+              layered={touch}
+              frameLayer={frameLayer}
+              toolbarsLayer={toolbarsLayer}
+              // #31247: on a touch screen, a page far from the view (past the
+              // keep window) mounts no toolbar, and so no observer, unless it
+              // is the one in use (edited, carried, pressed, focused, linked).
+              toolbarKept={
+                !touch ||
+                !laidOut ||
+                (kept[index] ?? true) ||
+                page.pinnedLive === true ||
+                pageDrag?.index === index ||
+                activePageId === (page.id ?? page.key) ||
+                controller.focused === (page.id ?? page.key) ||
+                (linked !== null && linked === (page.id ?? page.key))
+              }
+              onTapToLoad={loadPage}
+              onFrameDone={onFrameDone}
+              maxHeight={
+                touch
+                  ? twinBacked[index] || listed[index]!.length > 0
+                    ? touchMaxHeight
+                    : frameHeightFor(
+                        sizes[pageSizeKey(page.id ?? page.key, page.viewport)]
+                          ?.width ?? startSize(page).width,
+                      )
+                  : undefined
+              }
+              engine={page.html !== undefined || page.loading === true}
+              // #31247: on a touch screen a twin never fades in: an opacity
+              // animation in the scaled content makes WebKit draw all of it
+              // at full device resolution.
+              fadeTwin={!reducedMotion && !touch}
+              twin={
+                twinBacked[index] &&
+                (twinSlice[index] ||
+                  (livePool[index] && !pictureStands(index)) ||
+                  bakeRuns === index)
+                  ? {
+                      html: twinHtml[index]!,
+                      scroll: snapshotOf(page)?.useHtml
+                        ? (snapshotOf(page)?.scroll ?? null)
+                        : null,
+                    }
+                  : null
+              }
+              restore={(() => {
+                const snapshot = snapshotOf(page);
+                return snapshot?.useHtml ? snapshot : null;
+              })()}
+              kitGroups={kitGroupsOf(twinHtml[index] ?? null, keyOfHtml)}
+              onKitState={onKitState}
+              flatTwin={touch && webkit && lowZoom}
+              picture={pictures[index] ?? null}
+              listedSize={laidOut ? listedSizeOf(page, listed[index]!) : null}
+              pictureStore={pictureStore}
+              pictureViewport={pictureViewport}
+              onPictureReady={onPictureReady}
+              onPictureFail={onPictureFail}
+              // #33476: below 50% on a touch screen, a read page with no twin
+              // is a box of its paper.
+              boxed={lowZoom && twinBacked[index] === true}
+              baking={twinBacked[index] === true && bakeRuns === index}
+              unfinished={unfinished(page)}
+              // While frozen even a completed bake stays mounted. Let the
+              // baker inspect its snapshot before restarting the deadline.
+              onBakeFailed={frozen ? undefined : onBakeFailed}
+              onSnapshot={onSnapshot}
+              unusedFrame={touch && webkit ? unusedFrame : undefined}
+              pendingTap={
+                pendingTap && pendingTap.id === (page.id ?? page.key)
+                  ? pendingTap
+                  : null
+              }
+              onTapDone={onTapDone}
+              onTwinTap={tapTwin}
+              onTwinReach={noteUse}
+              onTwinHover={onTwinHover}
+              onFrameFocus={onFrameFocus}
+              onPointerAt={notePointer}
+              tapAllowed={tapAllowed}
+              gestures={gestureBus}
+              frameClip={(() => {
+                if (!touch || !twinBacked[index] || !boxes[index]) return null;
+                const box = boxes[index]!;
+                const whole = rasterCost(box, touchMaxHeight, pixelRatio);
+                if (whole <= budget) return null;
+                const clip = Math.min(box.height, frameHeightFor(box.width));
+                const tapped = clipTops[page.id ?? page.key] ?? 0;
+                const top = Math.max(
+                  0,
+                  Math.min(box.height - clip, Math.round(tapped - clip / 2)),
+                );
+                return clip < box.height ? { top, height: clip } : null;
+              })()}
+              onSize={onSize}
+              baseWidth={baseWidth}
+              fillHeight={startSize(page).height}
+              scale={drawn.scale}
+              fallbackMs={fallbackMs}
+              stillLoadingMs={stillLoadingMs ?? planStillLoadingMs()}
+              paused={viewHidden}
+              onLoaded={onLoaded}
+              onMeasured={onMeasured}
+              onFocusPage={onFocusPage}
+              linked={linked !== null && linked === (page.id ?? page.key)}
+              labelRoom={rooms[index] ?? Infinity}
+              toolbar={barPlaces[index] ?? "outside"}
+              toolbarRevealed={
+                page.pinnedLive === true ||
+                (touch && activePageId === (page.id ?? page.key))
+              }
+              coarse={touch}
+              onToolbarSize={onToolbarSize}
+              onPress={pressPage}
+              wheelOrigin={touch ? undefined : wheelOrigin}
+              onWheel={panWheel}
+              onGesture={gesture}
+              onPinch={pinch}
+              viewportPoint={viewportPoint}
+              movable={
+                onMovePage !== undefined && !pinching && index < finalCount
+              }
+              onGrab={grabPage}
+              index={index}
+              lifted={
+                pageDrag?.index === index
+                  ? { x: pageDrag.at.x, y: pageDrag.at.y }
+                  : null
+              }
+            />
+          ),
+        )}
         {pageDrag ? (
           // Where the dragged page was, until it is dropped.
           <div
@@ -3685,6 +4016,165 @@ type FrameState =
   | { kind: "sized"; height: number; widened: number | null };
 
 /**
+ * #33478: what a page is drawn from that its component alone knows, held by
+ * the canvas while the page is out of the document (`leftOut`), so that it
+ * comes back as it was. The component writes it as it goes; the rest of a
+ * page's state (its DOM, its size said, its picture) is the canvas's already.
+ */
+interface PageMemory {
+  /** It is in the document now. */
+  mounted: boolean;
+  state: FrameState;
+  /** The size the page last drew at, under an earlier key or canvas. */
+  known: PageSize | null;
+  /** The height its twin reads `vh` at. */
+  reference: number;
+  /** The canvas width a frame of the page's HTML said its size at. */
+  frameSizedAt: number | null;
+  /** Which HTML that was: its key, never the text. This record outlives the
+   *  page's place in the document, and a sweep passes every page there is. */
+  sizedHtml: string | null | undefined;
+  /** The listing its size was last taken from, or held against. */
+  pictured: string | null;
+  /** What said the size it has now (null: nothing has). */
+  sizedBy: "listing" | "preview" | "frame" | null;
+  /** The colour its twin painted. */
+  paper: string | null;
+  /** The host's states given to it last. */
+  kitState: string | null;
+  /** Its toolbar has the focus or an open menu. */
+  toolbarHeld: boolean;
+}
+
+const newPageMemory = (
+  known: PageSize | null,
+  reference: number,
+): PageMemory => ({
+  mounted: false,
+  state: { kind: "measuring" },
+  known,
+  reference,
+  frameSizedAt: null,
+  sizedHtml: undefined,
+  pictured: null,
+  sizedBy: null,
+  paper: null,
+  kitState: null,
+  toolbarHeld: false,
+});
+
+/** Whether a page may be out of the document: one whose HTML the canvas has,
+ *  or is given later. The state of any other is its frame's alone. */
+const leavable = (page: PlanCanvasPage) =>
+  typeof page.html === "string" || page.loading === true;
+
+/** The size a page is drawn at, from what is known of it. */
+function drawnPageSize({
+  viewport,
+  baseWidth,
+  fillHeight,
+  maxHeight,
+  memory: { state, known },
+}: {
+  viewport: PageViewport | null;
+  baseWidth: number;
+  fillHeight: number;
+  maxHeight?: number;
+  memory: Pick<PageMemory, "state" | "known">;
+}): PageSize {
+  const start = state.kind === "measuring" ? known : null;
+  return {
+    width: viewport
+      ? viewport.width
+      : Math.max(
+          baseWidth,
+          state.kind === "sized" ? (state.widened ?? 0) : (start?.width ?? 0),
+        ),
+    // Held to `maxHeight` before the page has said its size too (#23116):
+    // below 50% the budget costs the frame at its clip, and a frame still
+    // loading, or one that never says, is drawn at that cost, not past it.
+    height: viewport?.height
+      ? Math.min(viewport.height, maxHeight ?? viewport.height)
+      : state.kind === "sized"
+        ? planFrameHeight(state.height, maxHeight !== undefined, maxHeight)
+        : Math.min(start?.height ?? fillHeight, maxHeight ?? Infinity),
+  };
+}
+
+/** The state of a page that a twin or a picture says is of this size. */
+function stateOfSize(
+  current: FrameState,
+  size: PageSize,
+  declared: boolean,
+  baseWidth: number,
+): FrameState {
+  const widened =
+    current.kind === "sized" && current.widened !== null
+      ? current.widened
+      : !declared && size.width > baseWidth + 1
+        ? size.width
+        : null;
+  return current.kind === "sized" &&
+    current.height === size.height &&
+    current.widened === widened
+    ? current
+    : { kind: "sized", height: size.height, widened };
+}
+
+/** Whether a frame has said the page's size at this canvas width: no twin's
+ *  or picture's own measure replaces it. */
+const sizedByFrame = (sizedAt: number | null, baseWidth: number) =>
+  sizedAt !== null && Math.abs(sizedAt - baseWidth) <= 1;
+
+const sizedHtmlKey = (html: PlanCanvasPage["html"]) =>
+  typeof html === "string" ? planHtmlKey(html) : html;
+
+/** The canvas width a frame of this very HTML said its size at, if one has. */
+const frameSizeHeld = (
+  { frameSizedAt, sizedHtml }: PageMemory,
+  html: PlanCanvasPage["html"],
+): number | null =>
+  frameSizedAt !== null && sizedHtml === sizedHtmlKey(html)
+    ? frameSizedAt
+    : null;
+
+/** A listing: the same height listed for new content is a new one. */
+const listingOf = (page: PlanCanvasPage, { width, height }: PageSize) =>
+  `${page.picture?.contentSha}:${width}x${height}`;
+
+/** Whether a page takes its size from its listing now, in the document or out
+ *  of it: from each listing once, and again where its preview has said another
+ *  since and its picture can be what is drawn. */
+const takesListing = (
+  { pictured, sizedBy }: PageMemory,
+  listing: string,
+  drawable: boolean,
+) => pictured !== listing || (drawable && sizedBy === "preview");
+
+/** A page out of the document takes its size from its picture as it would in
+ *  it (`takesListing`), never over a frame's word. */
+function sizeFromPicture(
+  memory: PageMemory,
+  page: PlanCanvasPage,
+  size: PageSize,
+  baseWidth: number,
+  drawable: boolean,
+): void {
+  const listing = listingOf(page, size);
+  if (!takesListing(memory, listing, drawable)) return;
+  memory.pictured = listing;
+  if (sizedByFrame(frameSizeHeld(memory, page.html), baseWidth)) return;
+  memory.frameSizedAt = null;
+  memory.sizedBy = "listing";
+  memory.state = stateOfSize(
+    memory.state,
+    size,
+    Boolean(page.viewport),
+    baseWidth,
+  );
+}
+
+/**
  * One page: its label, and its frame at the page's own size. The frame
  * takes the canvas's width until the page says it is wider, then widens to
  * that once. A page with a declared viewport (#11392) is exactly its width,
@@ -3695,7 +4185,7 @@ function CanvasPage({
   position,
   pageScale,
   mounted,
-  known,
+  memory,
   maxHeight,
   onSize,
   baseWidth,
@@ -3739,6 +4229,12 @@ function CanvasPage({
   kitGroups = null,
   onKitState,
   flatTwin = false,
+  picture = null,
+  listedSize = null,
+  pictureStore,
+  pictureViewport,
+  onPictureReady,
+  onPictureFail,
   boxed = false,
   baking = false,
   unfinished = false,
@@ -3749,6 +4245,7 @@ function CanvasPage({
   onTapDone,
   onTwinTap,
   onTwinReach,
+  onTwinHover,
   onFrameFocus,
   onPointerAt,
   tapAllowed,
@@ -3785,6 +4282,15 @@ function CanvasPage({
   unfinished?: boolean;
   /** #33476: its twin asks touch WebKit for no layers (`setTwinFlat`). */
   flatTwin?: boolean;
+  /** #33478: the picture it is drawn from now, or null. */
+  picture?: CanvasPicture | null;
+  /** Its size as its picture lists it, though the picture cannot be drawn. */
+  listedSize?: PageSize | null;
+  pictureStore: PictureStore;
+  pictureViewport: PictureViewport;
+  /** Whether all of its picture near the view is on screen. */
+  onPictureReady?: (id: string, ready: boolean) => void;
+  onPictureFail?: (id: string, picture: PlanPagePicture) => void;
   /** #33476: with neither twin nor frame, it draws a box in its paper's
    *  colour, not "Drawing…": its HTML is read, it is only out of
    *  view, or past the cap. */
@@ -3797,6 +4303,7 @@ function CanvasPage({
     snapshot: PlanDomSnapshot,
     useHtml: boolean,
     bakeDone: boolean,
+    changed: boolean,
   ) => void;
   /** #30016: a tap on its twin for its frame to make again. */
   pendingTap?: PendingTap | null;
@@ -3807,6 +4314,7 @@ function CanvasPage({
   /** #30016: its twin was reached for without a point: focused (Tab, a
    *  screen reader) or pressed with Enter or Space. */
   onTwinReach?: (id: string) => void;
+  onTwinHover?: (id: string) => void;
   /** #30016: its frame's page said its window gained the focus (`true`), or
    *  its frame went (`false`). A page's window losing the focus is not
    *  passed on: that may be to another app. */
@@ -3860,8 +4368,8 @@ function CanvasPage({
   lifted?: { x: number; y: number } | null;
   /** Near the view: its frame is drawn; else a placeholder at its size. */
   mounted: boolean;
-  /** The size the page last drew at, under an earlier key or frame. */
-  known: PageSize | null;
+  /** What it was when it was last in the document, and where that is kept. */
+  memory: PageMemory;
   /** The tallest its frame grows: a touch screen's cap (below 50%, clipped
    *  to the budget, #23116), else the bridge's. A declared height is held to
    *  it too. */
@@ -3967,6 +4475,9 @@ function CanvasPage({
   const kitGroupsRef = useRef(kitGroups);
   kitGroupsRef.current = frameKitGroups ?? kitGroups;
   useEffect(() => {
+    // Not again as the page comes back: the person may have switched since.
+    if (memory.kitState === wantedKitState) return;
+    memory.kitState = wantedKitState;
     if (!wantedKitState) return;
     const wanted = JSON.parse(wantedKitState) as [string, string][];
     for (const [group, state] of wanted) {
@@ -3975,7 +4486,7 @@ function CanvasPage({
         continue;
       chooseKitState({ group, state });
     }
-  }, [wantedKitState, chooseKitState]);
+  }, [wantedKitState, chooseKitState, memory]);
   // The page's pinch in progress: how far apart its fingers were on the
   // canvas when it started.
   const pinchRef = useRef<{ spread: number } | null>(null);
@@ -3987,7 +4498,7 @@ function CanvasPage({
     },
     [],
   );
-  const [state, setState] = useState<FrameState>({ kind: "measuring" });
+  const [state, setState] = useState<FrameState>(memory.state);
   const stateRef = useRef(state);
   stateRef.current = state;
   // #30016: a frame started behind its twin draws no shorter than the twin's
@@ -4043,11 +4554,17 @@ function CanvasPage({
     setAwaitTap(null);
   }
   const twinShown = twin !== null;
+  // #33478: its picture is drawn while it stands for the page, or until the
+  // page's HTML (its twin or its frame) has painted. Either is `backed`: the
+  // page is on screen without its frame, which is drawn over it once ready.
+  const [htmlPainted, setHtmlPainted] = useState(false);
+  const pictureShown = picture !== null && (picture.stands || !htmlPainted);
+  const backed = twinShown || pictureShown;
   useEffect(() => {
     if (
       !mounted ||
       paused ||
-      !twinShown ||
+      !backed ||
       !revealed ||
       frameLoaded ||
       loadFallback
@@ -4058,22 +4575,41 @@ function CanvasPage({
   }, [
     mounted,
     paused,
-    twinShown,
+    backed,
     revealed,
     frameLoaded,
     loadFallback,
     fallbackMs,
   ]);
-  const loadReady = !twinShown || frameLoaded || loadFallback;
+  const loadReady = !backed || frameLoaded || loadFallback;
   const showing =
     revealed && loadReady && !awaitRestore && awaitTap === null && !baking;
   const shownRef = useRef(showing);
   shownRef.current = showing;
+  // A twin that is the page as its picture shows it.
+  const twinSeen = twinShown && picture?.waitsBake !== true;
+  const htmlDrawn = picture !== null && ((showing && mounted) || twinSeen);
+  if (!htmlDrawn && htmlPainted) setHtmlPainted(false);
+  useEffect(() => {
+    if (!htmlDrawn) return;
+    if (typeof requestAnimationFrame !== "function") {
+      setHtmlPainted(true);
+      return;
+    }
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setHtmlPainted(true));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [htmlDrawn]);
   // #30586: a page in the engine with neither twin nor frame draws its
   // title, "Drawing…" and skeleton rows on a paper a step off the canvas's
   // background, never a bare box. Its twin, once it mounts, fades in over
   // that placeholder (`fading`), which goes once the fade is done.
-  const pending = engine && !mounted && !twinShown && !tapToLoad && !boxed;
+  const pending = engine && !mounted && !backed && !tapToLoad && !boxed;
   const [wasPending, setWasPending] = useState(pending);
   const [fading, setFading] = useState(false);
   if (pending !== wasPending) {
@@ -4153,7 +4689,8 @@ function CanvasPage({
   const htmlRef = useRef(page.html);
   // The canvas width at which a frame of this page's HTML last said its
   // size (null: none has); a new HTML starts over.
-  const frameSizedAt = useRef<number | null>(null);
+  const [heldFrameSize] = useState(() => frameSizeHeld(memory, page.html));
+  const frameSizedAt = useRef<number | null>(heldFrameSize);
   if (htmlRef.current !== page.html) {
     frameSizedAt.current = null;
     interactedRef.current = false;
@@ -4167,7 +4704,7 @@ function CanvasPage({
   // over the frame's field until it ends.
   const [textProxyWanted] = useState(planTextProxyWanted);
   const proxy = useTwinTextProxy({
-    enabled: engine && twinShown && textProxyWanted && !baking,
+    enabled: engine && backed && textProxyWanted && !baking,
     frameRef,
     showing: showing && mounted,
     mounted,
@@ -4311,7 +4848,7 @@ function CanvasPage({
   // canvas mounted again after a tab switch) holds its place until it says
   // its new one.
   // Only under the viewport it was drawn at.
-  const [started] = useState({ size: known, key: sizeKey });
+  const [started] = useState({ size: memory.known, key: sizeKey });
   const start = started.key === sizeKey ? started.size : null;
 
   // #23116: the canvas starts one frame at a time below 50%; this one is
@@ -4430,6 +4967,7 @@ function CanvasPage({
             snapshot,
             useHtml,
             snapshot.settled || usedRef.current,
+            !bakingRef.current && interactedRef.current,
           );
           // #33476: the size an unfinished page's box is held at may be one
           // said while it was loading, by a frame let go since. Once a frame
@@ -4485,6 +5023,7 @@ function CanvasPage({
           return;
         setRevealed(true);
         frameSizedAt.current = baseWidthRef.current;
+        memory.sizedBy = "frame";
         startBridge();
         ownHeight.current = message.height;
         if (floor.current !== null && message.height >= floor.current)
@@ -4592,6 +5131,7 @@ function CanvasPage({
     page.key,
     unusedFrame,
     startBridge,
+    memory,
   ]);
 
   // #30016: the Baker's frame gives up once its page has had `fallbackMs`
@@ -4634,27 +5174,13 @@ function CanvasPage({
     page.html,
   ]);
 
-  const width = viewport
-    ? viewport.width
-    : Math.max(
-        baseWidth,
-        state.kind === "sized"
-          ? (state.widened ?? 0)
-          : state.kind === "measuring" && start
-            ? start.width
-            : 0,
-      );
-  // Held to `maxHeight` before the page has said its size too (#23116):
-  // below 50% the budget costs the frame at its clip, and a frame still
-  // loading, or one that never says, is drawn at that cost, not past it.
-  const height = viewport?.height
-    ? Math.min(viewport.height, maxHeight ?? viewport.height)
-    : state.kind === "sized"
-      ? planFrameHeight(state.height, maxHeight !== undefined, maxHeight)
-      : Math.min(
-          state.kind === "measuring" && start ? start.height : fillHeight,
-          maxHeight ?? Infinity,
-        );
+  const { width, height } = drawnPageSize({
+    viewport,
+    baseWidth,
+    fillHeight,
+    maxHeight,
+    memory: { state, known: start },
+  });
   useLayoutEffect(() => {
     onSize(sizeKey, { width, height });
   }, [onSize, sizeKey, width, height]);
@@ -4718,39 +5244,65 @@ function CanvasPage({
 
   // #30016: the twin's own measure stands for the page's until its frame is
   // shown, as a frame's first size does.
-  const onTwinSize = useCallback((size: { width: number; height: number }) => {
+  const takeSize = useCallback((size: { width: number; height: number }) => {
     // A frame of this HTML has said the page's size: that stays its size
     // when the twin stands in again (the twin's own measure may differ, and
     // the box must not move at the swap).
     // Measured again at a new canvas width, the twin's height is the one
     // to take (the frame's was for the old width).
     const sizedAt = frameSizedAt.current;
-    if (
-      shownRef.current ||
-      (sizedAt !== null && Math.abs(sizedAt - baseWidthRef.current) <= 1)
-    )
-      return;
+    if (shownRef.current || sizedByFrame(sizedAt, baseWidthRef.current))
+      return false;
     // Taken at a new width: the twin's measure is the page's from now on,
     // back at the old width too, until a frame says its own.
     frameSizedAt.current = null;
-    setState((current) => {
-      const widened =
-        current.kind === "sized" && current.widened !== null
-          ? current.widened
-          : !declaredRef.current && size.width > baseWidthRef.current + 1
-            ? size.width
-            : null;
-      return current.kind === "sized" &&
-        current.height === size.height &&
-        current.widened === widened
-        ? current
-        : { kind: "sized", height: size.height, widened };
-    });
+    setState((current) =>
+      stateOfSize(current, size, declaredRef.current, baseWidthRef.current),
+    );
+    return true;
   }, []);
+  const onTwinSize = useCallback(
+    (size: { width: number; height: number }) => {
+      if (takeSize(size)) memory.sizedBy = "preview";
+    },
+    [takeSize, memory],
+  );
+  // #33478: and so does its picture's, from its listing, with no twin
+  // (`takesListing`). Coming back into the document is no reason to take it
+  // again: a frame may have said another since, of HTML the host let go.
+  const pictureWidth = listedSize?.width ?? 0;
+  const pictureHeight = listedSize?.height ?? 0;
+  const listing = listingOf(page, {
+    width: pictureWidth,
+    height: pictureHeight,
+  });
+  const drawable = picture !== null && !picture.failed;
+  useLayoutEffect(() => {
+    if (pictureHeight === 0 || twinShown) return;
+    if (!takesListing(memory, listing, drawable)) return;
+    memory.pictured = listing;
+    if (takeSize({ width: pictureWidth, height: pictureHeight }))
+      memory.sizedBy = "listing";
+  }, [
+    listing,
+    pictureWidth,
+    pictureHeight,
+    drawable,
+    twinShown,
+    takeSize,
+    memory,
+  ]);
+  const pictureHostRef = useRef<HTMLDivElement | null>(null);
+  const pictureFieldsRef = useRef<HTMLDivElement | null>(null);
+  // With the picture they are of: a new version's are elsewhere.
+  const pictureFields = useRef<{
+    of: Pick<CanvasPicture, "picture" | "size">;
+    fields: readonly PagePictureField[];
+  } | null>(null);
   // The height its `vh` lengths are read at: its declared viewport's, else
   // the height its box first had, so the twin never compiles again as the
   // page measures itself.
-  const [twinReference] = useState(() => start?.height ?? fillHeight);
+  const twinReference = memory.reference;
   // A tap on the twin (one finger, down and up in place, the box not moved
   // meanwhile): a `#cp-page:` link in it shows that page at once; anything
   // else promotes the page and is made again in its frame.
@@ -4818,19 +5370,45 @@ function CanvasPage({
         if (target) onFocusPage(target);
         return;
       }
+      // A picture's box may be laid out at its size on screen (#33478).
+      const onPicture = host === pictureHostRef.current;
+      const laidWidth = onPicture ? width : host.offsetWidth;
       const ratio =
-        box.width > 0 && host.offsetWidth > 0
-          ? box.width / host.offsetWidth
-          : scale || 1;
+        box.width > 0 && laidWidth > 0 ? box.width / laidWidth : scale || 1;
       // #30096: a text field takes the focus here, inside the tap, so the
       // keyboard opens; the page is promoted as for any tap.
       const control = proxyRef.current.isActive() ? null : twinTextControl(hit);
       if (control)
         proxyRef.current.start(control, event.clientX, pendingTapRef.current);
+      const point = {
+        x: (event.clientX - box.left) / ratio,
+        y: (event.clientY - box.top) / ratio,
+      };
+      const known = pictureFields.current;
+      const field =
+        onPicture && picture && known && samePicturedPage(known.of, picture)
+          ? pictureFieldAt(known.fields, point)
+          : null;
+      const layer = pictureFieldsRef.current;
+      if (field && layer && !proxyRef.current.isActive()) {
+        // Scaled only while a field is in it (`pictureFieldsScale`).
+        layer.style.transform = pictureFieldsScale ?? "";
+        if (
+          !proxyRef.current.startOnPicture({
+            layer,
+            field,
+            drawn: 1,
+            paper: page.paper?.backgroundColor,
+            clientX: event.clientX,
+            pendingTap: pendingTapRef.current,
+          })
+        )
+          layer.style.transform = "";
+      }
       setReachedFor(true);
       onTwinTapRef.current?.(pressId, {
-        x: (event.clientX - box.left) / ratio,
-        y: (event.clientY - box.top) / ratio + (twin?.scroll?.y ?? 0),
+        x: point.x,
+        y: point.y + (onPicture ? 0 : (twin?.scroll?.y ?? 0)),
       });
     },
     onPointerCancel: () => {
@@ -4838,6 +5416,42 @@ function CanvasPage({
       twinTap.current = null;
     },
   };
+  // #33478: on a touch screen a mouse or trackpad over a page makes it live
+  // too, drawn from a picture or a preview. The page is under it for a
+  // moment, still: one scrolled past is not.
+  const onTwinHoverRef = useRef(onTwinHover);
+  onTwinHoverRef.current = onTwinHover;
+  const hoverTimer = useRef<number | null>(null);
+  const endHover = useCallback(() => {
+    if (hoverTimer.current !== null) window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = null;
+  }, []);
+  useEffect(() => endHover, [endHover]);
+  const hoverHandlers = coarse
+    ? {
+        onPointerMove: (event: ReactPointerEvent<HTMLDivElement>) => {
+          if (event.pointerType !== "mouse" || event.buttons !== 0) {
+            endHover();
+            return;
+          }
+          if (hoverTimer.current !== null) return;
+          const host = event.currentTarget;
+          const wait = (top: number, left: number) => {
+            hoverTimer.current = window.setTimeout(() => {
+              hoverTimer.current = null;
+              if (!twinStandsInRef.current || !host.isConnected) return;
+              const box = host.getBoundingClientRect();
+              if (Math.abs(box.top - top) + Math.abs(box.left - left) > 1)
+                wait(box.top, box.left);
+              else onTwinHoverRef.current?.(pressIdRef.current);
+            }, PLAN_HOVER_PROMOTE_MS);
+          };
+          const box = host.getBoundingClientRect();
+          wait(box.top, box.left);
+        },
+        onPointerLeave: endHover,
+      }
+    : {};
   const frameHeight = frameClip ? frameClip.height : height;
   const clipShownTop = !frameClip
     ? 0
@@ -4848,12 +5462,12 @@ function CanvasPage({
   // keyboard), not the canvas for nearness: if its frame stalls, it says so
   // after `stillLoadingMs`, as a frame with no twin does.
   const [reachedFor, setReachedFor] = useState(false);
-  if (reachedFor && (showing || !mounted || !twinShown)) setReachedFor(false);
+  if (reachedFor && (showing || !mounted || !backed)) setReachedFor(false);
   // While its twin stands in for it (no frame shown over it), the twin is
   // the page for the keyboard and a screen reader: one stop in tab order,
   // named by its title. Focus, Enter or Space reach for it; once its frame
   // is shown, the focus moves into the frame.
-  const twinStandsIn = twinShown && !(showing && mounted);
+  const twinStandsIn = backed && !(showing && mounted);
   twinStandsInRef.current = twinStandsIn;
   // #33476: WebKit (not on iOS) gives a touch to a hidden frame over the twin
   // though it takes no pointer events, so the tap would miss the twin and
@@ -4866,14 +5480,17 @@ function CanvasPage({
   const twinHostRef = useRef<HTMLDivElement | null>(null);
   // #33476: the colour its twin last painted behind the page, for the box
   // that stands in for it (`boxed`).
-  const paperSeen = useRef<string | null>(null);
+  const paperSeen = useRef(memory.paper);
   const onTwinDrawn = useCallback(() => {
     const seen = twinHostRef.current?.style.backgroundColor;
     // (None of its own under a picture or a gradient.)
     paperSeen.current = seen && !TRANSPARENT.test(seen) ? seen : null;
   }, []);
-  const paper = paperSeen.current ?? page.paper?.backgroundColor;
-  const boxPaper = boxed && !paper?.startsWith("var(") ? paper : undefined;
+  // Of a page that may be dark the host knows no colour of its own, only the
+  // canvas's: until its twin has said one, a near-black hole on a dark theme
+  // (#30586). Its box, or its tiles still to come, then take the placeholder's.
+  const saidPaper = paperSeen.current ?? page.paper?.backgroundColor;
+  const paper = saidPaper?.startsWith("var(") ? undefined : saidPaper;
   const onTwinReachRef = useRef(onTwinReach);
   onTwinReachRef.current = onTwinReach;
   const reachTwin = () => {
@@ -4910,7 +5527,7 @@ function CanvasPage({
       : {};
   // Before the browser can drop the focus from the twin it has just hidden.
   useLayoutEffect(() => {
-    const host = twinHostRef.current;
+    const host = twinHostRef.current ?? pictureHostRef.current;
     if (!showing || !mounted || !host) return;
     // The proxy field keeps its focus (#30096).
     if (document.activeElement === host && !proxyRef.current.isActive())
@@ -4933,7 +5550,7 @@ function CanvasPage({
         reveal: {
           opacity: showing ? 1 : 0,
           // Over its twin the swap is the same pixels: no fade.
-          transition: twinShown ? "none" : "opacity 150ms ease-out",
+          transition: backed ? "none" : "opacity 150ms ease-out",
         },
         onLoad: onFrameLoad,
       })}
@@ -4978,6 +5595,33 @@ function CanvasPage({
   // which keeps it mounted however far the page is from the view.
   const [pageBox, setPageBox] = useState<HTMLDivElement | null>(null);
   const [toolbarHeld, setToolbarHeld] = useState(false);
+  useLayoutEffect(() => {
+    memory.toolbarHeld = toolbarHeld;
+  }, [memory, toolbarHeld]);
+  // #33478: what it comes back with, should the canvas leave it out.
+  useLayoutEffect(() => {
+    memory.mounted = true;
+    return () => {
+      memory.mounted = false;
+      memory.toolbarHeld = false;
+      memory.state = stateRef.current;
+      memory.frameSizedAt = frameSizedAt.current;
+      memory.sizedHtml =
+        frameSizedAt.current === null
+          ? undefined
+          : sizedHtmlKey(htmlRef.current);
+      memory.paper = paperSeen.current;
+    };
+  }, [memory]);
+  // #33478: drawn from its picture alone, its box is laid out at its size on
+  // screen, with no transform: a page scaled by one is backed at full device
+  // resolution. `laid`: its layout px for each of its own; `inBox`: the
+  // screen px for each px laid out in it.
+  const flat = picture?.stands === true && !twinShown && pageScale !== 1;
+  const laid = flat ? pageScale : 1;
+  const inBox = flat ? 1 : scale;
+  const at = lifted ?? position;
+  const pictureFieldsScale = flat ? `scale(${laid})` : undefined;
   return (
     <div
       ref={setPageBox}
@@ -4987,7 +5631,7 @@ function CanvasPage({
       data-mounted={mounted}
       data-revealed={showing}
       data-slow={
-        slow && framed && !showing && (!twinShown || reachedFor) && !baking
+        slow && framed && !showing && (!backed || reachedFor) && !baking
           ? true
           : undefined
       }
@@ -5054,15 +5698,22 @@ function CanvasPage({
       data-linked={linked || undefined}
       // `cpc-bg-background`: the box is drawn in the canvas's background
       // colour (`--cpc-background`), under its frame until that draws.
-      className={cx("cpc-page cpc-bg-background", lifted && "cpc-lifted")}
+      className={cx(
+        "cpc-page cpc-bg-background",
+        flat && "cpc-page--flat",
+        lifted && "cpc-lifted",
+      )}
       style={
         {
-          ...pagePosition(lifted ?? position, pageScale),
-          width,
-          height,
+          ...(flat
+            ? { left: at.x * laid, top: at.y * laid }
+            : pagePosition(at, pageScale)),
+          width: width * laid,
+          height: height * laid,
           // #30155: its keyboard focus ring, at 2 screen px whatever the zoom.
-          "--cpc-focus-width": `${2 / scale}px`,
-          "--cpc-focus-offset": `${3 / scale}px`,
+          ...(flat ? { "--cpc-laid": laid } : {}),
+          "--cpc-focus-width": `${2 / inBox}px`,
+          "--cpc-focus-offset": `${3 / inBox}px`,
         } as CSSProperties
       }
     >
@@ -5075,19 +5726,19 @@ function CanvasPage({
           aria-hidden="true"
           className="cpc-linked-ring"
           style={{
-            inset: -3 / scale,
-            borderWidth: 2 / scale,
-            boxShadow: `0 0 0 ${5 / scale}px var(--cpc-linked-glow)`,
+            inset: -3 / inBox,
+            borderWidth: 2 / inBox,
+            boxShadow: `0 0 0 ${5 / inBox}px var(--cpc-linked-glow)`,
           }}
         />
       ) : null}
       <PageLabel
         page={page}
-        width={width}
-        scale={scale}
+        width={width * laid}
+        scale={inBox}
         movable={movable}
         linked={linked}
-        room={labelRoom}
+        room={labelRoom * laid}
         lifted={lifted !== null}
         onPointerDown={
           movable && onGrab ? (event) => onGrab(index, event) : undefined
@@ -5105,6 +5756,7 @@ function CanvasPage({
           linked={linked}
           coarse={coarse}
           scale={scale}
+          homeScale={inBox}
           onSize={onToolbarSize}
           // #23116, #31247: on a touch screen the frames are drawn in a
           // layer over the content. The toolbar is drawn in its box, unless
@@ -5159,10 +5811,73 @@ function CanvasPage({
           onDrawn={onTwinDrawn}
           ref={twinHostRef}
           {...twinHandlers}
+          {...hoverHandlers}
           {...twinAccess}
           // Its proxy field has the focus, and is read out.
           {...(proxy.active ? { "aria-hidden": undefined } : {})}
         />
+      ) : null}
+      {picture && pictureShown ? (
+        // #33478: over its twin, it is only what the twin will look like: the
+        // twin under it takes the pointer and the focus. Not one its scripts
+        // have yet to fill in: that is another page than the one seen.
+        <PagePictureView
+          store={pictureStore}
+          viewport={pictureViewport}
+          picture={picture.picture}
+          size={picture.size}
+          box={{ x: at.x, y: at.y, width, height }}
+          drawn={laid}
+          covered={twinCovered}
+          className={!paper && !twinSeen ? "cpc-undrawn" : undefined}
+          paper={twinSeen ? undefined : paper}
+          overPage={twinShown}
+          onReady={(ready) => onPictureReady?.(pressId, ready)}
+          onFail={() => onPictureFail?.(pressId, picture.picture)}
+          onFields={(fields) => {
+            pictureFields.current = { of: picture, fields };
+          }}
+          waiting={
+            twinShown ? undefined : (
+              <PendingPage
+                page={page}
+                width={width * laid}
+                height={height * laid}
+                scale={scale / laid}
+                shown={
+                  shown && {
+                    x: shown.x * laid,
+                    y: shown.y * laid,
+                    width: shown.width * laid,
+                    height: shown.height * laid,
+                  }
+                }
+              />
+            )
+          }
+          ref={pictureHostRef}
+          {...(twinSeen
+            ? { style: { pointerEvents: "none" } }
+            : {
+                ...twinHandlers,
+                ...hoverHandlers,
+                ...(twinShown ? {} : twinAccess),
+              })}
+          {...(proxy.active ? { "aria-hidden": undefined } : {})}
+        />
+      ) : null}
+      {picture || (page.picture && proxy.active) ? (
+        <div
+          // Its field's own style is the page's: clipped to the page's box, as
+          // its frame clips the field it stands in for.
+          className="cpc-picture-fields"
+          data-testid="plan-canvas-picture-fields"
+        >
+          <div
+            ref={pictureFieldsRef}
+            style={proxy.active ? { transform: pictureFieldsScale } : undefined}
+          />
+        </div>
       ) : null}
       {mounted && layered ? (
         frameLayer ? (
@@ -5230,7 +5945,7 @@ function CanvasPage({
         ) : (
           frame
         )
-      ) : twin || pending ? null : tapToLoad ? (
+      ) : backed || pending ? null : tapToLoad ? (
         <TapToLoad
           page={page}
           waiting={waiting}
@@ -5247,11 +5962,15 @@ function CanvasPage({
           aria-hidden="true"
           // Paper in the canvas's own colour (a page that may be dark and
           // paints none) takes the pending page's step off it (#30586).
-          className={boxed && !boxPaper ? "cpc-pending" : undefined}
-          style={{ width, height, backgroundColor: boxPaper }}
+          className={boxed && !paper ? "cpc-pending" : undefined}
+          style={{
+            width,
+            height,
+            backgroundColor: boxed ? paper : undefined,
+          }}
         />
       )}
-      {mounted && framed && !showing && !twinShown && !baking ? (
+      {mounted && framed && !showing && !backed && !baking ? (
         <div
           data-testid="plan-canvas-loading"
           aria-hidden="true"
@@ -5264,7 +5983,7 @@ function CanvasPage({
       framed &&
       !showing &&
       slow &&
-      (!twinShown || reachedFor) &&
+      (!backed || reachedFor) &&
       !baking ? (
         // At the frame's top, drawn at the screen's size whatever the zoom
         // (as the label is) and no wider or taller than the frame's box, so
@@ -5275,7 +5994,7 @@ function CanvasPage({
           style={{
             width: width * scale,
             maxHeight: height * scale,
-            transform: `scale(${1 / scale})`,
+            transform: `scale(${1 / inBox})`,
             transformOrigin: "0 0",
           }}
         >
@@ -5758,6 +6477,7 @@ function PageToolbar({
   linked = false,
   coarse,
   scale,
+  homeScale = scale,
   onSize,
   layered = false,
   home = null,
@@ -5775,6 +6495,9 @@ function PageToolbar({
   linked?: boolean;
   coarse: boolean;
   scale: number;
+  /** #33478: the screen px for each px laid out in the page's box: 1 where
+   *  that box is laid out at its size on screen. */
+  homeScale?: number;
   /** Its unscaled layout height, in CSS px, whenever that changes. */
   onSize?: (id: string, height: number) => void;
   /** #31247: on a touch screen, it is drawn in a box of its own that is
@@ -5906,7 +6629,8 @@ function PageToolbar({
   // Linked pages draw a 3 px ring + 5 px outer glow (8 px total); add 2 px on
   // top of `PLAN_TOOLBAR_GAP` (6 px) so the glow clears the toolbar cleanly.
   const screenGap = PLAN_TOOLBAR_GAP + (linked ? 2 : 0);
-  const gap = screenGap / scale;
+  const unit = raised ? scale : homeScale;
+  const gap = screenGap / unit;
   const isRevealed = Boolean(revealed || lifted || open);
   const name = `${page.title} actions`;
   const bar = (
@@ -5930,7 +6654,7 @@ function PageToolbar({
           left: `calc(100% + ${gap}px)`,
           top: 0,
           transformOrigin: "0 0",
-          transform: `scale(${barScale / scale})`,
+          transform: `scale(${barScale / unit})`,
           "--cpc-toolbar-scale": String(barScale),
           "--cpc-toolbar-bridge": `${screenGap / barScale + 2}px`,
         } as CSSProperties

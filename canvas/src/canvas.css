@@ -303,6 +303,27 @@
     var(--cpc-shadow-lifted);
 }
 
+/* #33478: laid out at its size on screen, with no transform to scale its
+   shadow: drawn at the canvas's zoom here, so it is the same once live. */
+.cpc-page--flat {
+  box-shadow: none;
+}
+.cpc-page--flat::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  zoom: var(--cpc-laid, 1);
+  box-shadow:
+    0 0 0 1px var(--cpc-border),
+    var(--cpc-shadow-sm);
+}
+.cpc-page--flat.cpc-lifted::before {
+  box-shadow:
+    0 0 0 2px var(--cpc-primary),
+    var(--cpc-shadow-lifted);
+}
+
 /* The page a link pointed at; its inset, border width and glow follow the
    zoom. */
 .cpc-linked-ring {
@@ -849,6 +870,45 @@ button.cpc-label-title:focus-visible {
   content-visibility: auto;
 }
 
+/* #33478: a page drawn from its picture, where its twin would be. No layer
+   hints: a layer for each page costs more than its tiles. */
+.cpc-picture {
+  position: absolute;
+  left: 0;
+  top: 0;
+  /* Not `hidden`, which makes a box that can scroll. */
+  overflow: clip;
+}
+
+/* Where a tap on it puts its text field's stand-in, over the picture. */
+.cpc-picture-fields {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  /* Only the field in it takes a tap. */
+  pointer-events: none;
+}
+
+.cpc-picture-fields > div {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+
+.cpc-picture-fields > div > * {
+  pointer-events: auto;
+}
+
+.cpc-picture-tile {
+  position: absolute;
+  left: 0;
+  max-width: none;
+  pointer-events: none;
+}
+
 /* #30016: a frame of a page with a twin: positioned, so it is drawn over the
    twin, and taking the pointer only through the frame itself once shown. */
 .cpc-twin-frame {
@@ -985,6 +1045,12 @@ button.cpc-label-title:focus-visible {
   left: 0;
   top: 0;
   overflow: hidden;
+}
+
+/* So is a picture's paper (#33478) while its page may be dark and the canvas
+   has no colour of its own for it. */
+.cpc-pending,
+.cpc-undrawn {
   background-color: var(
     --cpc-pending-paper,
     color-mix(in oklab, var(--cpc-muted) 94%, var(--cpc-foreground))

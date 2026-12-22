@@ -131,6 +131,49 @@ export const PLAN_PROXY_LOOK = [
   "left",
 ] as const;
 
+/** How a field is drawn, for the canvas's own stand-in over a page's picture
+ *  (#33478), which has none of the page's CSS: the frame's bridge says these
+ *  names only, and the canvas takes no other. */
+export const PLAN_PROXY_DRAWN = [
+  "font-family",
+  "font-size",
+  "font-style",
+  "font-weight",
+  "font-stretch",
+  "letter-spacing",
+  "word-spacing",
+  "line-height",
+  "text-align",
+  "text-indent",
+  "text-transform",
+  "direction",
+  "white-space",
+  "color",
+  "-webkit-text-fill-color",
+  "caret-color",
+  "background-color",
+  "padding-top",
+  "padding-right",
+  "padding-bottom",
+  "padding-left",
+  "border-top-style",
+  "border-right-style",
+  "border-bottom-style",
+  "border-left-style",
+  "border-top-width",
+  "border-right-width",
+  "border-bottom-width",
+  "border-left-width",
+  "border-top-color",
+  "border-right-color",
+  "border-bottom-color",
+  "border-left-color",
+  "border-top-left-radius",
+  "border-top-right-radius",
+  "border-bottom-right-radius",
+  "border-bottom-left-radius",
+] as const;
+
 export const PLAN_BRIDGE_SCRIPT = `(function () {
   var parent = window.parent;
   if (!parent || parent === window) return;
@@ -1268,9 +1311,51 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     }
     proxy = null;
   }
+  // The field a picture of this page showed at a box (#33478), in document
+  // px: the control whose box is nearest it, of those with their middle in it.
+  function fieldAt(box) {
+    var best = null, bestGap = Infinity;
+    var look = function (root) {
+      var all = root.querySelectorAll("*");
+      for (var n = 0; n < all.length; n++) {
+        var el = all[n];
+        if (el.shadowRoot) look(el.shadowRoot);
+        if (!takesText(el) || el.disabled || el.readOnly) continue;
+        if (!editsValue(el) && el.parentElement &&
+          el.parentElement.isContentEditable) continue;
+        var r = el.getBoundingClientRect();
+        var left = r.left + (window.scrollX || 0) - Number(box.x),
+          top = r.top + (window.scrollY || 0) - Number(box.y);
+        var x = left + r.width / 2, y = top + r.height / 2;
+        if (!(r.width > 0 && r.height > 0 && x >= 0 && y >= 0 &&
+          x <= Number(box.width) && y <= Number(box.height))) continue;
+        var gap = Math.abs(left) + Math.abs(top) +
+          Math.abs(r.width - box.width) + Math.abs(r.height - box.height);
+        if (gap < bestGap) { best = el; bestGap = gap; }
+      }
+    };
+    look(document);
+    return best;
+  }
+  var PROXY_DRAWN = ${JSON.stringify(PLAN_PROXY_DRAWN)};
+  // How the field is drawn here, for a stand-in with none of this page's CSS:
+  // with what is behind a see-through one, and its placeholder.
+  function proxyDrawn(el) {
+    var style = getComputedStyle(el), out = {}, behind = "";
+    for (var n = 0; n < PROXY_DRAWN.length; n++)
+      out[PROXY_DRAWN[n]] = style.getPropertyValue(PROXY_DRAWN[n]);
+    for (var up = el.parentElement; up && !behind; up = up.parentElement) {
+      var color = getComputedStyle(up).backgroundColor;
+      if (/^rgb\\(/.test(color)) behind = color;
+    }
+    return { style: out, behind: behind,
+      placeholder: String(el.getAttribute("placeholder") || "").slice(0, 300),
+      placeholderColor: getComputedStyle(el, "::placeholder").color };
+  }
   function proxyBegin(data) {
     proxyStop();
-    var el = data.path && data.path.length !== undefined && data.path.length <= 64 ?
+    var el = data.box ? fieldAt(data.box) :
+      data.path && data.path.length !== undefined && data.path.length <= 64 ?
       atPath(data.path) : null;
     if (el && !editsValue(el) && !el.isContentEditable) el = null;
     if (!el || !takesText(el) || el.disabled || el.readOnly) {
@@ -1285,14 +1370,25 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     }
     proxy = { el: el, seq: Number(data.seq) || 0, said: null, timer: null,
       began: proxyValue(el), id: Number(data.id) || 0, looks: [] };
+    var drawn = null;
+    if (data.box) try { drawn = proxyDrawn(el); } catch (error) {}
     window.addEventListener("pointerdown", proxyUsed, true);
     if (!proxyApply(data)) return;
     post({ type: "cp-plan-proxy-ready", rect: proxyRect(el),
-      value: proxyValue(el), seq: proxy.seq, id: proxy.id });
+      value: proxyValue(el), seq: proxy.seq, id: proxy.id, drawn: drawn });
     proxyTick();
   }
   function proxyApply(data) {
     var el = proxy.el, value = typeof data.value === "string" ? data.value : null;
+    // Typed over a picture, which can't say what the field held (#33478): it
+    // goes after that, until the canvas has been told it.
+    if (data.append === true) {
+      var held = proxy.began.length;
+      if (value !== null) value = proxy.began + value;
+      data = { value: value, inputType: data.inputType, data: data.data,
+        selectionStart: Number(data.selectionStart) + held,
+        selectionEnd: Number(data.selectionEnd) + held };
+    }
     if (value !== null && value !== proxyValue(el)) {
       if (!proxyAllows(el, data.inputType, data.data)) {
         proxyMissing("editor");
@@ -1572,7 +1668,17 @@ export const PLAN_SCROLLBAR_STYLE =
   "@supports not selector(::-webkit-scrollbar){" +
   "html{scrollbar-width:none!important}}";
 
-const PLAN_SCROLLBAR_TAG = `<style data-codepress-plan-scrollbar>${PLAN_SCROLLBAR_STYLE}</style>`;
+/**
+ * iOS enlarges the text of a page wider than the screen in a frame, but not in
+ * the page's picture or Static Twin, so a wide page changed its lines and grew
+ * when it went live (#33478). A page's own `none` or `100%` draws the same;
+ * any other value would enlarge the live page alone, so this one wins.
+ */
+export const PLAN_TEXT_SIZE_STYLE =
+  "html,body{-webkit-text-size-adjust:100%!important}";
+
+const PLAN_FRAME_STYLE = PLAN_SCROLLBAR_STYLE + PLAN_TEXT_SIZE_STYLE;
+const PLAN_SCROLLBAR_TAG = `<style data-codepress-plan-scrollbar>${PLAN_FRAME_STYLE}</style>`;
 const PLAN_BRIDGE_TAG = `<script data-codepress-plan-bridge>${PLAN_BRIDGE_SCRIPT}</script>`;
 
 let cspSources: { script: string; style: string } | undefined;
@@ -1586,7 +1692,7 @@ let cspSources: { script: string; style: string } | undefined;
 export function planBridgeCspSources(): { script: string; style: string } {
   cspSources ??= {
     script: cspHashSource(PLAN_BRIDGE_SCRIPT),
-    style: cspHashSource(PLAN_SCROLLBAR_STYLE),
+    style: cspHashSource(PLAN_FRAME_STYLE),
   };
   return cspSources;
 }
@@ -1717,7 +1823,7 @@ export type PlanBridgeMessage =
   /** The page found the field a proxy stands in for (#30096,
    *  `planProxyBegin`): where it is in the frame and what it holds, as of
    *  the proxy's input `seq`. */
-  | ({ type: "proxy-ready" } & PlanProxyField)
+  | ({ type: "proxy-ready"; drawn?: PlanProxyDrawn } & PlanProxyField)
   /** The field's place or value changed (#30096), at most once a frame;
    *  `ended` answers `planProxyEnd`. */
   | ({ type: "proxy-sync"; ended: boolean } & PlanProxyField)
@@ -1741,6 +1847,16 @@ export interface PlanProxyField {
   id: number;
 }
 
+/** How a field is drawn in its frame (#33478), for a stand-in over the page's
+ *  picture: `PLAN_PROXY_DRAWN` values, the color behind it, and its
+ *  placeholder. */
+export interface PlanProxyDrawn {
+  style: Record<string, string>;
+  behind: string;
+  placeholder: string;
+  placeholderColor: string;
+}
+
 /** What the proxy says of its field (#30096): its value (an editable
  *  region's markup) and caret, the input's number, and the proxy's own
  *  `id`, which every answer carries back (an answer to an earlier proxy is
@@ -1751,6 +1867,9 @@ export interface PlanProxyState {
   selectionEnd: number;
   seq: number;
   id: number;
+  /** The value and caret go after what the field held when the proxy began
+   *  (#33478): a proxy over a picture does not know that until told. */
+  append?: true;
 }
 
 /**
@@ -1850,11 +1969,13 @@ export const PLAN_PROXY_MAX_CHARS = 200_000;
 /** A proxy's field for its frame to find (#30096): by its path of child
  *  indexes from the body (as a scroll path), with what the person has typed
  *  in it so far, or a null value when they have typed nothing yet (the
- *  frame's own value then stands, and the proxy takes it). An older bridge
- *  never answers. */
+ *  frame's own value then stands, and the proxy takes it). A field tapped in
+ *  the page's picture has no path: `box` is where the picture showed it, in
+ *  the page's CSS px (#33478). An older bridge never answers. */
 export function planProxyBegin(
   path: readonly number[],
   state: Omit<PlanProxyState, "value"> & { value: string | null },
+  box?: { x: number; y: number; width: number; height: number },
 ): {
   type: "cp-plan-proxy-begin";
   path: number[];
@@ -1863,8 +1984,17 @@ export function planProxyBegin(
   selectionEnd: number;
   seq: number;
   id: number;
+  append?: true;
+  box?: { x: number; y: number; width: number; height: number };
 } {
-  return { type: "cp-plan-proxy-begin", path: [...path], ...state };
+  const begin = {
+    type: "cp-plan-proxy-begin" as const,
+    path: [...path],
+    ...state,
+  };
+  if (!box) return begin;
+  const { x, y, width, height } = box;
+  return { ...begin, box: { x, y, width, height } };
 }
 
 /** The proxy's value and caret, for its frame's field to take as typing
@@ -1946,6 +2076,34 @@ function proxyField(message: Record<string, unknown>): PlanProxyField | null {
     value,
     seq: Math.floor(num(message.seq, 0, Number.MAX_SAFE_INTEGER) ?? 0),
     id: proxyId(message),
+  };
+}
+
+/** What a frame says of its field's look, kept to plain values: it is set on
+ *  the canvas's own element, and nothing in it may load anything. */
+function proxyDrawn(value: unknown): PlanProxyDrawn | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const raw = value as Record<string, unknown>;
+  const plain = (each: unknown) =>
+    typeof each === "string" &&
+    each.length <= 300 &&
+    !/url|image|[;{}]/i.test(each)
+      ? each
+      : "";
+  const said = (
+    typeof raw.style === "object" && raw.style !== null ? raw.style : {}
+  ) as Record<string, unknown>;
+  const style: Record<string, string> = {};
+  for (const name of PLAN_PROXY_DRAWN) {
+    const each = plain(said[name]);
+    if (each) style[name] = each;
+  }
+  return {
+    style,
+    behind: plain(raw.behind),
+    placeholder:
+      typeof raw.placeholder === "string" ? raw.placeholder.slice(0, 300) : "",
+    placeholderColor: plain(raw.placeholderColor),
   };
 }
 
@@ -2089,7 +2247,10 @@ export function parsePlanBridgeMessage(
   }
   if (message.type === "cp-plan-proxy-ready") {
     const field = proxyField(message);
-    return field ? { type: "proxy-ready", ...field } : null;
+    const drawn = proxyDrawn(message.drawn);
+    return field
+      ? { type: "proxy-ready", ...field, ...(drawn && { drawn }) }
+      : null;
   }
   if (message.type === "cp-plan-proxy-sync") {
     const field = proxyField(message);

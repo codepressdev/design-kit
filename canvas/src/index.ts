@@ -11,6 +11,9 @@ export * from "./shadowTwin.ts";
 export * from "./engine.ts";
 export * from "./fetchQueue.ts";
 export * from "./pagePicture.ts";
+export * from "./pictureModel.ts";
+export * from "./pictureStore.ts";
+export * from "./pictureFonts.ts";
 /** The pan and zoom arithmetic the canvas's is made from, for other content
  *  (an image viewer) under rules of its own (`bindPanZoom`). */
 export * as panZoom from "./panZoomModel.ts";

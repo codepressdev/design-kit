@@ -44,10 +44,12 @@ import {
   type PlanProxyField,
   planProxyLook,
   PLAN_PROXY_LOOK,
+  type PlanProxyDrawn,
   type PlanProxyEndKey,
   type PlanProxyLook,
   type PlanProxyState,
 } from "./planBridge.ts";
+import type { PagePictureField } from "./pagePicture.ts";
 import { pathOfElement } from "./shadowTwin.ts";
 
 /** How long the canvas waits for a frame to answer a proxy's begin or end
@@ -201,16 +203,11 @@ function setProxySelection(el: HTMLElement, start: number, end: number) {
     }
     count += length;
   }
-  const range = doc.createRange();
-  if (at) range.setStart(at.node, at.offset);
-  else {
-    range.selectNodeContents(el);
-    range.collapse(false);
-  }
-  range.collapse(true);
+  // Never by `addRange`: WebKit drops a range inside a shadow root, and with
+  // no selection what is typed goes nowhere.
   const selection = doc.getSelection();
-  selection?.removeAllRanges();
-  selection?.addRange(range);
+  if (at) selection?.collapse(at.node, at.offset);
+  else selection?.collapse(el, el.childNodes.length);
 }
 
 const significant = (char: string) => /[\p{L}\p{N}]/u.test(char);
@@ -350,6 +347,107 @@ export function holeClipPath(hole: {
   );
 }
 
+/** The text field a tap on a page's picture hit (#33478), in the page's CSS
+ *  px: the last drawn of those there, as the one on top. */
+export function pictureFieldAt(
+  fields: readonly PagePictureField[],
+  point: { x: number; y: number },
+): PagePictureField | null {
+  return (
+    fields.findLast(
+      (field) =>
+        point.x >= field.x &&
+        point.x <= field.x + field.width &&
+        point.y >= field.y &&
+        point.y <= field.y + field.height,
+    ) ?? null
+  );
+}
+
+/**
+ * A stand-in for a field a picture shows (#33478): a picture has no field to
+ * focus, and the keyboard opens only for a focus given in the tap. It is
+ * see-through until something is typed, then has `paper` behind it, and is
+ * drawn as the page draws the field once the frame says how. Appended to
+ * `layer`, whose top left is the page's; `drawn` is the layer's px for each of
+ * the page's.
+ */
+function pictureControl(
+  layer: HTMLElement,
+  field: PagePictureField,
+  drawn: number,
+  paper: string,
+): { host: HTMLElement; control: HTMLElement } {
+  const doc = layer.ownerDocument;
+  const host = doc.createElement("div");
+  host.dataset.testid = "plan-canvas-picture-field";
+  host.style.cssText =
+    "position:absolute;left:0;top:0;transform-origin:0 0;" +
+    `transform:scale(${drawn})`;
+  const root = host.attachShadow({ mode: "open" });
+  const style = doc.createElement("style");
+  style.textContent =
+    "::placeholder{color:var(--cp-placeholder);opacity:1}" +
+    "[data-field]{position:absolute;box-sizing:border-box;margin:0;" +
+    "appearance:none;-webkit-appearance:none;outline:none;resize:none;" +
+    "overflow:hidden;background:transparent;border:0 solid transparent;" +
+    "border-radius:0;padding:0 8px;font:16px sans-serif}";
+  const box = doc.createElement("div");
+  box.setAttribute("data-cp-twin-box", "");
+  const body = doc.createElement("cp-page-body");
+  const control =
+    field.kind === "textarea"
+      ? doc.createElement("textarea")
+      : doc.createElement(field.kind === "editable" ? "div" : "input");
+  if (control.localName === "input")
+    control.setAttribute(
+      "type",
+      NOT_TEXT.has(field.kind) ? "text" : field.kind,
+    );
+  if (control.localName === "div")
+    control.setAttribute("contenteditable", "true");
+  control.setAttribute("data-field", "");
+  control.style.left = `${field.x}px`;
+  control.style.top = `${field.y}px`;
+  control.style.width = `${field.width}px`;
+  control.style.height = `${field.height}px`;
+  control.addEventListener(
+    "input",
+    () => {
+      if (!control.style.backgroundColor)
+        control.style.backgroundColor = paper || "Canvas";
+    },
+    { once: true },
+  );
+  body.append(control);
+  box.append(body);
+  root.append(style, box);
+  layer.append(host);
+  return { host, control };
+}
+
+/** Draws a picture's stand-in as its frame draws the field. */
+function drawPictureControl(
+  live: { el: HTMLElement; host: HTMLElement },
+  drawn: PlanProxyDrawn,
+) {
+  for (const [name, value] of Object.entries(drawn.style))
+    live.el.style.setProperty(name, value);
+  // The hole shows what is under the frame, so nothing of the picture may
+  // come through a field with a see-through background of its own.
+  const own = drawn.style["background-color"];
+  if (drawn.behind) {
+    live.el.style.setProperty("background-color", drawn.behind);
+    if (own)
+      live.el.style.setProperty(
+        "background-image",
+        `linear-gradient(${own}, ${own})`,
+      );
+  }
+  if (drawn.placeholder) live.el.setAttribute("placeholder", drawn.placeholder);
+  live.host.style.setProperty("--cp-placeholder", drawn.placeholderColor);
+}
+
 /** The proxies started so far, each one's `id`. */
 let proxyCount = 0;
 
@@ -359,6 +457,11 @@ interface Live {
   host: HTMLElement;
   box: HTMLElement | null;
   path: number[];
+  /** Where a page's picture showed the field, for one started there. */
+  picture: PagePictureField | null;
+  /** What is typed goes after what the frame's field held, not known here
+   *  until the frame has said it (`PlanProxyState.append`). */
+  append: boolean;
   /** The field's value when the proxy started: typing nothing leaves the
    *  frame's own value standing. */
   startValue: string;
@@ -387,6 +490,7 @@ interface Live {
 
 interface Queued {
   path: number[];
+  picture: PagePictureField | null;
   state: PlanProxyState;
   typed: boolean;
   key?: PlanProxyEndKey;
@@ -409,6 +513,18 @@ export interface TwinTextProxy {
     pendingTap: unknown,
     viaKey?: boolean,
   ) => boolean;
+  /** As `start`, for a field a tap hit in the page's picture (#33478): a
+   *  stand-in for it is put in `layer`, and goes with the proxy. */
+  startOnPicture: (tap: {
+    layer: HTMLElement;
+    field: PagePictureField;
+    /** The layer's px for each of the page's. */
+    drawn: number;
+    /** What is behind the text typed before the frame is heard. */
+    paper?: string;
+    clientX: number;
+    pendingTap: unknown;
+  }) => boolean;
   /** Whether a proxy is in use now (for a replayed tap: focus nothing). */
   isActive: () => boolean;
   /** Whether an event came from the proxy itself (its own caret moves). */
@@ -482,6 +598,7 @@ export function useTwinTextProxy({
       selectionEnd: selection.end,
       seq: live.seq,
       id: live.id,
+      ...(live.append && { append: true as const }),
     };
   };
 
@@ -500,6 +617,7 @@ export function useTwinTextProxy({
     else live.el.setAttribute("style", live.style);
     if (live.boxInert) live.box?.setAttribute("inert", "");
     live.host.removeAttribute("data-text-proxy");
+    if (live.picture) live.host.remove();
     setHole(undefined);
     setActive(false);
   }, []);
@@ -522,7 +640,13 @@ export function useTwinTextProxy({
       if (live.phase === "local") {
         const typed = state.value !== live.startValue;
         if (commit && (typed || key))
-          queueRef.current.push({ path: live.path, state, typed, key });
+          queueRef.current.push({
+            path: live.path,
+            picture: live.picture,
+            state,
+            typed,
+            key,
+          });
         finish();
         return;
       }
@@ -562,6 +686,10 @@ export function useTwinTextProxy({
     if (!live || !frame || !live.field || !showingRef.current) return;
     const el = live.el;
     const { rect } = live.field;
+    if (live.picture) {
+      el.style.width = `${rect.width}px`;
+      el.style.height = `${rect.height}px`;
+    }
     el.style.removeProperty("transform");
     el.style.removeProperty("opacity");
     const view = { width: frame.clientWidth, height: frame.clientHeight };
@@ -627,6 +755,8 @@ export function useTwinTextProxy({
   // taken once the frame has every input the proxy sent.
   const mirror = (live: Live, field: PlanProxyField) => {
     if (live.composing || field.seq !== live.seq) return;
+    // It has all that was typed after its own value: whole from here on.
+    live.append = false;
     const value = proxyValueOf(live.el);
     if (field.value === value) return;
     const selection = proxySelectionOf(live.el);
@@ -670,6 +800,7 @@ export function useTwinTextProxy({
           selectionEnd: selection.end,
           seq: live.seq,
           id: live.id,
+          ...(live.append && { append: true as const }),
         },
         input,
       ),
@@ -682,20 +813,22 @@ export function useTwinTextProxy({
       clientX: number,
       pendingTap: unknown,
       viaKey = false,
+      picture: PagePictureField | null = null,
     ): boolean => {
       if (!enabled) return false;
       const root = control.getRootNode();
       if (!(root instanceof ShadowRoot)) return false;
       const host = root.host as HTMLElement;
       const body = root.querySelector("cp-page-body");
-      const path = body ? pathOfElement(body, control) : null;
+      // A stand-in's place says nothing of the page's: its box does.
+      const path = picture ? [] : body ? pathOfElement(body, control) : null;
       if (!path) return false;
       // One proxy at a time: a tap on another field ends the last.
       endRef.current(true);
       finish();
       // Its neighbours' look before the focus: what the focus changes shows
       // through the hole too.
-      const around = lookAround(control);
+      const around = picture ? [] : lookAround(control);
       const box = root.querySelector<HTMLElement>("[data-cp-twin-box]");
       const boxInert = box?.hasAttribute("inert") ?? false;
       box?.removeAttribute("inert");
@@ -756,6 +889,8 @@ export function useTwinTextProxy({
         host,
         box,
         path,
+        picture,
+        append: picture !== null,
         startValue: proxyValueOf(control),
         since: pendingTap,
         // Moved here by a Tab: no tap of its own to wait for.
@@ -791,6 +926,8 @@ export function useTwinTextProxy({
           inputType: "insertCompositionText",
           data: (event as CompositionEvent).data ?? null,
         });
+        // Said while it was composed, and nothing sent since.
+        if (live.append && live.field) mirror(live, live.field);
       };
       const onSelect = () => send(live);
       const onKeyDown = (event: KeyboardEvent) => {
@@ -874,15 +1011,31 @@ export function useTwinTextProxy({
   const startRef = useRef(start);
   startRef.current = start;
 
+  const startOnPicture = useCallback<TwinTextProxy["startOnPicture"]>(
+    ({ layer, field, drawn, paper = "", clientX, pendingTap }) => {
+      if (!enabled) return false;
+      const { host, control } = pictureControl(layer, field, drawn, paper);
+      if (startRef.current(control, clientX, pendingTap, false, field))
+        return true;
+      host.remove();
+      return false;
+    },
+    [enabled],
+  );
+
   const bridgeReady = useCallback(
     ({ pendingTap, replayed }: { pendingTap: unknown; replayed: boolean }) => {
       // What ended before the frame was heard goes in first.
       for (const queued of queueRef.current.splice(0)) {
         post(
-          planProxyBegin(queued.path, {
-            ...queued.state,
-            value: queued.typed ? queued.state.value : null,
-          }),
+          planProxyBegin(
+            queued.path,
+            {
+              ...queued.state,
+              value: queued.typed ? queued.state.value : null,
+            },
+            queued.picture ?? undefined,
+          ),
         );
         post(planProxyEnd(queued.state, true, queued.key));
       }
@@ -899,10 +1052,11 @@ export function useTwinTextProxy({
         end: state.selectionEnd,
       };
       post(
-        planProxyBegin(live.path, {
-          ...state,
-          value: typed ? state.value : null,
-        }),
+        planProxyBegin(
+          live.path,
+          { ...state, value: typed ? state.value : null },
+          live.picture ?? undefined,
+        ),
       );
       // An older bridge never answers: #30016's second tap.
       later(live, PLAN_PROXY_ANSWER_MS, finish);
@@ -942,6 +1096,8 @@ export function useTwinTextProxy({
         // is the typed value (perhaps reformatted) otherwise; once it has
         // every input sent since, as each sync is.
         live.field = message;
+        if (live.picture && message.drawn)
+          drawPictureControl(live, message.drawn);
         mirror(live, message);
         // Once more when a focus style that transitions has settled.
         live.lookTimer = setTimeout(() => {
@@ -998,6 +1154,7 @@ export function useTwinTextProxy({
     active,
     hole,
     start,
+    startOnPicture,
     isActive: useCallback(() => liveRef.current !== null, []),
     owns: useCallback((event: Event) => {
       const live = liveRef.current;

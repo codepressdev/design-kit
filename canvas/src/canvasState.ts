@@ -17,6 +17,9 @@ export interface PlanCanvasState {
   pages: number;
   /** The Static Twins mounted (HTML previews, not running). */
   previews: number;
+  /** The pages with their picture (#33478) on screen, over a preview
+   *  included. */
+  pictures: number;
   /** The page frames mounted (each runs its page's HTML). */
   liveFrames: number;
   /** Drawn as on a touch screen. */
@@ -68,6 +71,7 @@ const sameState = (a: PlanCanvasState | undefined, b: PlanCanvasState) =>
   a.zoom === b.zoom &&
   a.pages === b.pages &&
   a.previews === b.previews &&
+  a.pictures === b.pictures &&
   a.liveFrames === b.liveFrames &&
   a.touch === b.touch;
 
@@ -85,8 +89,8 @@ function report(canvas: object, state: PlanCanvasState | null): void {
 /**
  * Reports the canvas's state: at once when it comes on screen, then when it
  * changes and settles, never per frame; and that it is gone when `shown` is
- * null (its host hides it) or it unmounts. The previews and frames are
- * counted in the document when the state is reported, so the count is what
+ * null (its host hides it) or it unmounts. The previews, pictures and frames
+ * are counted in the document when the state is reported, so the count is what
  * is mounted, whatever decided it.
  */
 export function useReportPlanCanvasState(
@@ -115,6 +119,7 @@ export function useReportPlanCanvasState(
         zoom: Math.round(now.zoom * 100) / 100,
         pages: now.pages,
         previews: viewport.querySelectorAll(".cpc-twin").length,
+        pictures: viewport.querySelectorAll(".cpc-picture[data-scale]").length,
         liveFrames: viewport.querySelectorAll("iframe").length,
         touch: now.touch,
       });

@@ -932,6 +932,28 @@ export function keepWindow(
 }
 
 /**
+ * #33478: the pages within `screens` of the view, each as large as the screen
+ * is at the least zoom, whatever the zoom is. Such a page is in the document
+ * at two, and is put there again at one: a fling or a pinch out finds it
+ * there, and a new zoom mounts no more pages than a pan does.
+ */
+export function documentWindow(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+  scale: number,
+  screens: number,
+): boolean[] {
+  const reach = (screens * scale) / CANVAS_MIN_SCALE;
+  const near: CanvasRect = {
+    x: visible.x - visible.width * reach,
+    y: visible.y - visible.height * reach,
+    width: visible.width * (1 + 2 * reach),
+    height: visible.height * (1 + 2 * reach),
+  };
+  return boxes.map((box) => touches(box, near));
+}
+
+/**
  * How much live page a touch screen holds at once at 50% and above
  * (#22966), in device px of frame area. Measured on iOS 26.5 WebKit: a live
  * frame's layers are backed at full device resolution however far the
