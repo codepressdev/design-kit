@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.35.1
+
+### Patch Changes
+
+- bc3a319: On a touch screen, a view change queued while the scroll event of the previous view's own scroll was still on its way (a zoom or a move to a page made a frame after another) was put back by that event, and the canvas stayed where the first view had left it. The view that was asked for is now drawn.
+
 ## 0.35.0
 
 ### Minor Changes
