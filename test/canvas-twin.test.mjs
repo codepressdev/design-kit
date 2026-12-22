@@ -38,7 +38,14 @@ const {
   PLAN_HOVER_PROMOTE_MS,
   twinWindow,
   keepWindow,
+  capTwins,
+  pagesOnScreen,
+  PLAN_TOUCH_LOW_ZOOM_BUDGET,
+  PLAN_TOUCH_TWIN_CAP,
+  PLAN_TOUCH_VIEW_TWIN_CAP,
+  rasterCost,
   sliceTwinMounts,
+  twinFlatLayers,
   pagesNearPointer,
   selectLivePool,
   touchFrames,
@@ -647,6 +654,40 @@ const GRID = Array.from({ length: 20 }, (_, index) => ({
 }));
 const all = GRID.map(() => true);
 
+test("a flat twin (touch WebKit) scrolls nothing and keeps no 3D translate without depth (#33476)", () => {
+  for (const [css, flat] of [
+    [".a{overflow:auto}", ".a{overflow:hidden}"],
+    [
+      ".a{overflow-y: scroll !important;color:red}",
+      ".a{overflow-y: hidden !important;color:red}",
+    ],
+    ["overflow:hidden auto", "overflow:hidden hidden"],
+    ["transform:translateZ(0)", "transform:translate(0)"],
+    [
+      "transform:rotate(3deg) translate3d(calc(1px + 2px), var(--y), 0px)",
+      "transform:rotate(3deg) translate(calc(1px + 2px),var(--y))",
+    ],
+  ])
+    assert.equal(twinFlatLayers(css), flat);
+});
+
+test("negative: a flat twin leaves real depth, other properties, strings, comments and url()s as they are (#33476)", () => {
+  for (const css of [
+    "transform:translateZ(20px)",
+    "transform:translate3d(0,0,-1em)",
+    "transform:translate3d(0,0,var(--z))",
+    "transform:translate3d(0,0",
+    "transform:perspective(400px) rotateY(30deg)",
+    "transform-style:preserve-3d;backface-visibility:hidden;perspective:300px",
+    "overflow:hidden;overflow-anchor:auto;--overflow:auto;overflow-wrap:anywhere",
+    "overflow:var(--auto)",
+    '.a::after{content:"overflow:auto translateZ(0)"}',
+    "/* overflow:auto translateZ(0) */",
+    "background:url(overflow:auto)",
+  ])
+    assert.equal(twinFlatLayers(css), css);
+});
+
 test("the twin window is the view and one viewport around it, half a viewport below 50% (#30016)", () => {
   const view = { x: 0, y: 0, width: 900, height: 700 };
   const wide = twinWindow(GRID, view);
@@ -667,6 +708,142 @@ test("the twin window is the view and one viewport around it, half a viewport be
     })[0],
     false,
   );
+});
+
+/** `copies` sets of twelve pages (two of them tall), one set below another. */
+const twelve = (copies) =>
+  Array.from({ length: copies }, (_, copy) =>
+    [
+      [0, 0, 1232, 4711],
+      [1420, 0, 1280, 800],
+      [2850, 0, 1280, 800],
+      [1420, 1000, 390, 844],
+      [2000, 1000, 390, 844],
+      [2850, 1000, 1280, 828],
+      [1420, 2100, 1280, 4447],
+      [2850, 2100, 1280, 800],
+      [2850, 3100, 1280, 800],
+      [2850, 4100, 1280, 800],
+      [2850, 5100, 1280, 800],
+      [0, 5100, 1280, 800],
+    ].map(([x, y, width, height]) => ({
+      x,
+      y: y + copy * 7000,
+      width,
+      height,
+    })),
+  ).flat();
+
+const TWIN_ROOM = PLAN_TOUCH_TWIN_CAP - PLAN_TOUCH_LOW_ZOOM_BUDGET;
+const VIEW_ROOM = PLAN_TOUCH_VIEW_TWIN_CAP - PLAN_TOUCH_LOW_ZOOM_BUDGET;
+
+/** The twins a 3x touch screen of `width` × `height` holds at `scale`, with
+ *  its top left at `x`, `y` of the content, and the pages on it. */
+const heldAt = (
+  boxes,
+  { x, y, width, height, scale },
+  cap = TWIN_ROOM,
+  viewCap = cap === TWIN_ROOM ? VIEW_ROOM : cap,
+) => {
+  const view = { x, y, width: width / scale, height: height / scale };
+  const cost = (index) => rasterCost(boxes[index], 8000, 3);
+  const drawn = capTwins(
+    twinWindow(boxes, view, { lowZoom: true }),
+    boxes,
+    view,
+    { cap, viewCap, cost },
+  );
+  const area = drawn.reduce((sum, on, i) => sum + (on ? cost(i) : 0), 0);
+  return { onScreen: pagesOnScreen(boxes, view), drawn, area };
+};
+
+test("wherever a phone is panned over 12 or 120 pages, every page in view is drawn, and margin pages only within their cap (#33476)", () => {
+  for (const [boxes, tall] of [
+    [twelve(1), 6500],
+    // A set and the seams on both sides of it: the rest repeat it.
+    [twelve(10), 14_000],
+  ])
+    for (const [width, height] of [
+      [390, 844],
+      [844, 390],
+      [440, 956],
+      [956, 440],
+    ])
+      for (const scale of [0.25, 0.33, 0.49])
+        for (let x = 0; x <= 4000; x += 400)
+          for (let y = 0; y <= tall; y += 500) {
+            const { onScreen, drawn, area } = heldAt(boxes, {
+              x,
+              y,
+              width,
+              height,
+              scale,
+            });
+            onScreen.forEach((on, index) => assert.ok(!on || drawn[index]));
+            const margin = drawn.some((on, index) => on && !onScreen[index]);
+            assert.ok(area <= (margin ? TWIN_ROOM : VIEW_ROOM));
+          }
+});
+
+test("over the cap the pages on screen are drawn nearest the centre first, then those just outside it, never past the cap (#33476)", () => {
+  // Ten tall pages in a row, 200 px apart; the view holds five of them.
+  const row = Array.from({ length: 10 }, (_, index) => ({
+    x: index * 600,
+    y: 0,
+    width: 400,
+    height: 4000,
+  }));
+  const each = rasterCost(row[0], 8000, 3);
+  const at = { x: 1200, y: 0, width: 700, height: 900, scale: 0.25 };
+  const held = (cap) => {
+    const { drawn, area } = heldAt(row, at, cap);
+    assert.ok(area <= cap);
+    return row.map((_, index) => index).filter((index) => drawn[index]);
+  };
+  assert.deepEqual(
+    heldAt(row, at)
+      .onScreen.map((on, i) => (on ? i : -1))
+      .filter((i) => i >= 0),
+    [2, 3, 4, 5, 6],
+  );
+  // 2 is the first of the equally large pages in view, 4 is in the centre.
+  assert.deepEqual(held(each * 2.5), [2, 4]);
+  assert.deepEqual(held(each * 5), [2, 3, 4, 5, 6]);
+  // 1 and 7 are as far from the centre: the earlier page goes first.
+  assert.deepEqual(held(each * 6), [1, 2, 3, 4, 5, 6]);
+  // Pages in view have a cap of their own, and take the margin's first.
+  const { drawn } = heldAt(row, at, each * 3, each * 5);
+  assert.deepEqual(
+    drawn.map((on, i) => (on ? i : -1)).filter((i) => i >= 0),
+    [2, 3, 4, 5, 6],
+  );
+});
+
+test("over the cap the page nearest the centre and a page in use are drawn all the same (#33476)", () => {
+  const boxes = [
+    { x: 0, y: 0, width: 1000, height: 2000 },
+    { x: 1100, y: 900, width: 200, height: 200 },
+    { x: 1500, y: 0, width: 200, height: 200 },
+    { x: 1500, y: 1800, width: 200, height: 200 },
+  ];
+  const drawn = capTwins(
+    boxes.map(() => true),
+    boxes,
+    { x: 0, y: 0, width: 2400, height: 2000 },
+    { cap: 1, viewCap: 1, cost: () => 10, live: [false, false, true, false] },
+  );
+  assert.deepEqual(drawn, [true, true, true, false]);
+});
+
+test("negative: one page larger than the whole cap is still drawn when it is the one in view, and alone (#33476)", () => {
+  const boxes = [
+    { x: 0, y: 0, width: 1200, height: 8000 },
+    { x: 1300, y: 0, width: 200, height: 200 },
+  ];
+  const at = { x: 0, y: 0, width: 390, height: 844, scale: 0.25 };
+  const { onScreen, drawn } = heldAt(boxes, at, 1_000_000);
+  assert.deepEqual(onScreen, [true, true]);
+  assert.deepEqual(drawn, [true, false]);
 });
 
 test("twins mount at most four per step, nearest the centre first; one no longer wanted goes at once (#30016)", () => {

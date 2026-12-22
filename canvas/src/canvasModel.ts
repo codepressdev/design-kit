@@ -1281,6 +1281,25 @@ export const PLAN_TWINS_PER_FRAME = 4;
  *  bounds 40+ page local folders while never evicting `keepWindow`. */
 export const PLAN_DESKTOP_TWIN_CAP = 16;
 
+/**
+ * How much Static Twin and hidden render (a bake) a touch screen holds at
+ * once below 50% before it stops drawing pages outside the view (#33476), in
+ * device px of page box. The most one frame may cost
+ * (`PLAN_TOUCH_LOW_ZOOM_BUDGET`) is set aside of it for the bake, so 168M is
+ * left for the twins. This, not how many pages a canvas has, bounds them.
+ */
+export const PLAN_TOUCH_TWIN_CAP = 192_000_000;
+
+/**
+ * The same for the pages in the view (#33476), which must never show a box:
+ * 240M for their twins. On the probe's twelve real pages, and on 120 (the
+ * twelve in ten sets, `packages/ui/e2e/qa/plan-canvas-touch-memory/`), a 3x
+ * phone at 25% has at most 180M of page in view at 390 × 844, 217M at
+ * 440 × 956 and 147M sideways, wherever it is panned to. Only a canvas of
+ * many more very tall pages side by side reaches it.
+ */
+export const PLAN_TOUCH_VIEW_TWIN_CAP = 264_000_000;
+
 /** How near the pointer (screen px from a card's edge) starts a page's
  *  frame before the pointer reaches it (#30016). */
 export const PLAN_HOVER_HALO_PX = 140;
@@ -1306,7 +1325,8 @@ export const PLAN_TAP_REPLAY_MS = 1_500;
  * Which pages mount their Static Twin (#30016): those whose box meets the
  * visible content grown by half a viewport on every side below 50%
  * (`lowZoom`, where the view already covers four times as much), else by a
- * whole one. The others draw an empty box at their size.
+ * whole one. The others draw an empty box at their size. Below 50% on a
+ * touch screen `capTwins` then holds them to a cap (#33476).
  */
 export function twinWindow(
   boxes: readonly CanvasRect[],
@@ -1321,6 +1341,70 @@ export function twinWindow(
     height: visible.height * (1 + 2 * grow),
   };
   return boxes.map((box) => touches(box, near));
+}
+
+/** Which pages have any of their box in the view (#33476). */
+export function pagesOnScreen(
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+): boolean[] {
+  return boxes.map((box) => overlap(box, visible) > 0);
+}
+
+/**
+ * The twins of `wanted` (`twinWindow`) a touch screen may draw below 50%
+ * (#33476). First, whatever they cost, the page in view, the one on screen
+ * nearest the view's centre and those in use (`live`), so a page larger than
+ * the whole cap is still drawn; then the others on screen, nearest the centre
+ * first, while the summed `cost` stays within `viewCap`; then those just
+ * outside it, while it stays within `cap`. One too large for the room left is
+ * passed over for a farther one that fits.
+ */
+export function capTwins(
+  wanted: readonly boolean[],
+  boxes: readonly CanvasRect[],
+  visible: CanvasRect,
+  {
+    cap,
+    viewCap,
+    cost,
+    live = [],
+  }: {
+    cap: number;
+    viewCap: number;
+    /** What a page's twin costs, in device px (`rasterCost`). */
+    cost: (index: number) => number;
+    live?: readonly boolean[];
+  },
+): boolean[] {
+  const inView = pageInView(boxes, visible);
+  const onScreen = pagesOnScreen(boxes, visible);
+  const centre = {
+    x: visible.x + visible.width / 2,
+    y: visible.y + visible.height / 2,
+  };
+  const order = wanted
+    .map((on, index) => (on ? index : -1))
+    .filter((index) => index >= 0)
+    .map((index) => ({ index, distance: distanceTo(boxes[index]!, centre) }))
+    .sort(
+      (a, b) =>
+        Number(onScreen[b.index]) - Number(onScreen[a.index]) ||
+        a.distance - b.distance ||
+        a.index - b.index,
+    )
+    .map(({ index }) => index);
+  const always = (index: number) =>
+    index === inView || index === order[0] || live[index] === true;
+  const next = wanted.map((on, index) => on && always(index));
+  let spent = next.reduce((sum, on, index) => sum + (on ? cost(index) : 0), 0);
+  for (const index of order) {
+    const room = onScreen[index] ? viewCap : cap;
+    if (next[index] || spent + cost(index) > room) continue;
+    next[index] = true;
+    spent += cost(index);
+  }
+  return next;
 }
 
 /**

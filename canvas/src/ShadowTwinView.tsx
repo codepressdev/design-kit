@@ -12,6 +12,7 @@ import {
   elementAtPath,
   releaseTwinSheets,
   renderTwin,
+  setTwinFlat,
   twinHash,
   type CompiledTwin,
 } from "./shadowTwin.ts";
@@ -105,7 +106,7 @@ export function compiledTwinCacheForTest(): {
   };
 }
 
-const TRANSPARENT =
+export const TRANSPARENT =
   /^(?:transparent|rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\))$/i;
 
 /**
@@ -218,6 +219,9 @@ export interface ShadowTwinProps extends Omit<
   /** Its live frame is shown over it: nothing of it is painted, and a new
    *  `html` waits until it shows again. */
   covered?: boolean;
+  /** #33476: drawn with no layers of its own (`setTwinFlat`), on touch WebKit
+   *  below 50%. */
+  flat?: boolean;
   /** #30096: a field in it is the canvas's proxy field, in use: what it
    *  drew stays (a new `html` or scroll waits), so the field keeps its
    *  focus and what is typed in it. */
@@ -249,6 +253,7 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       height,
       referenceHeight,
       covered = false,
+      flat = false,
       hold = false,
       scroll = null,
       paper,
@@ -261,7 +266,13 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
     forwarded,
   ) {
     const hostRef = useRef<HTMLDivElement | null>(null);
-    const drawnRef = useRef<{ html: string; key: string } | null>(null);
+    const drawnRef = useRef<{
+      html: string;
+      key: string;
+      flat: boolean;
+    } | null>(null);
+    const flatRef = useRef(flat);
+    flatRef.current = flat;
     const appliedScrollRef = useRef<{
       html: string;
       key: string;
@@ -309,13 +320,29 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       // snapshots come often, and nobody sees the twin until it shows.
       if (drawn && (covered || hold)) return;
       const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
-      renderTwin(root, compileCached(html, boxWidth, boxHeight));
-      drawnRef.current = { html, key };
+      renderTwin(root, compileCached(html, boxWidth, boxHeight), {
+        flat: flatRef.current,
+      });
+      drawnRef.current = { html, key, flat: flatRef.current };
       appliedScrollRef.current = null;
       paintRootBackground(host, root, paperRef.current);
       onDrawnRef.current?.(html);
       measure();
     }, [html, boxWidth, boxHeight, covered, hold, measure]);
+    // #33476: made flat, or as its page wrote it again, in place. What it
+    // drew can be an older `html` (one waits while it is covered or held).
+    useLayoutEffect(() => {
+      const root = hostRef.current?.shadowRoot;
+      const drawn = drawnRef.current;
+      if (!root || !drawn || drawn.flat === flat) return;
+      const [drawnWidth, drawnHeight] = drawn.key.split("x").map(Number);
+      setTwinFlat(
+        root,
+        compileCached(drawn.html, drawnWidth!, drawnHeight!),
+        flat,
+      );
+      drawn.flat = flat;
+    }, [flat]);
     // Its snapshot's scroll: the page's own (its box moved up, as the frame
     // scrolls its document) and its areas'.
     const scrollY = scroll?.y ?? 0;

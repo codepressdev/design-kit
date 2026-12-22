@@ -86,6 +86,10 @@ import {
   type ToolbarPlacement,
   rasterCost,
   selectLivePool,
+  capTwins,
+  pagesOnScreen,
+  PLAN_TOUCH_TWIN_CAP,
+  PLAN_TOUCH_VIEW_TWIN_CAP,
   sliceTwinMounts,
   twinWindow,
   PLAN_TOUCH_LOAD_SETTLE_MS,
@@ -141,7 +145,11 @@ import {
   twinElementAt,
   type PlanPagePaper,
 } from "./shadowTwin.ts";
-import { ShadowTwin, retainTwinCaches } from "./ShadowTwinView.tsx";
+import {
+  ShadowTwin,
+  retainTwinCaches,
+  TRANSPARENT,
+} from "./ShadowTwinView.tsx";
 import {
   planTextProxyWanted,
   twinTextControl,
@@ -1901,13 +1909,26 @@ export function PlanCanvas({
     [visibility],
   );
   const [bakeFailed, setBakeFailed] = useState<Record<string, string>>({});
+  // #33476: the HTML of the pages whose bake began on a touch screen, at any
+  // zoom, and has not finished. Written as the hidden frame starts, before it
+  // says anything, and kept apart from the snapshots, which a live frame let
+  // go early or a chosen state replace: only a settled DOM or a person's use
+  // of the page ends it. Read below 50% (`needsBake`).
+  const [bakeBegun, setBakeBegun] = useState<Record<string, string>>({});
   const onSnapshot = useCallback(
     (
       key: string,
       source: string | null | undefined,
       snapshot: PlanDomSnapshot,
       useHtml: boolean,
-    ) =>
+      bakeDone: boolean,
+    ) => {
+      if (bakeDone)
+        setBakeBegun((current) => {
+          if (current[key] === undefined) return current;
+          const { [key]: _done, ...rest } = current;
+          return rest;
+        });
       setSnapshots((current) => {
         const prev = current[key];
         const keepHtml =
@@ -1926,7 +1947,8 @@ export function PlanCanvas({
           ...current,
           [key]: { ...snapshot, source, useHtml: keepHtml },
         };
-      }),
+      });
+    },
     [],
   );
   const snapshotOf = (page: PlanCanvasPage): TwinSnapshot | null => {
@@ -1961,6 +1983,7 @@ export function PlanCanvas({
     }
     setSnapshots((current) => prune(current, (snapshot) => snapshot.source));
     setBakeFailed((current) => prune(current, (html) => html));
+    setBakeBegun((current) => prune(current, (html) => html));
   }, [finalPages, scratchpadPages, scratchpadOpen]);
   // #30658: a state chosen in a page's strip is drawn on its twin at once
   // (its frame, when it has one, is switched as well, and says its DOM
@@ -2197,13 +2220,28 @@ export function PlanCanvas({
   // nearest first. On desktop (`!touch`), already-mounted twins inside
   // `keepWindow` PLUS the most-recently-visible already-mounted twins up to
   // `PLAN_DESKTOP_TWIN_CAP` (16) stay mounted across zooms and pans; touch
-  // keeps `twinWindow` unmount unchanged (#30019).
+  // unmounts at `twinWindow` (#30019).
   const twinLowZoom = touchLowZoom(drawn.scale);
-  const twinWanted = laidOut
+  const twinNear = laidOut
     ? twinWindow(boxes, visible, { lowZoom: twinLowZoom }).map(
         (on, index) => on && twinBacked[index] === true,
       )
     : boxes.map((_, index) => measured && twinBacked[index] === true);
+  // #33476: below 50% on a touch screen the twins share a cap by area, the
+  // pages in view first. The room one hidden render (a bake) may take, a
+  // frame's most, is set aside of it.
+  const [poolIds, setPoolIds] = useState<string[]>([]);
+  const twinCost = (index: number) =>
+    rasterCost(boxes[index]!, touchMaxHeight, pixelRatio);
+  const cappedTwins = (near: readonly boolean[], rect: CanvasRect) =>
+    capTwins(near, boxes, rect, {
+      cap: PLAN_TOUCH_TWIN_CAP - touchLowZoomBudget,
+      viewCap: PLAN_TOUCH_VIEW_TWIN_CAP - touchLowZoomBudget,
+      cost: twinCost,
+      live: pages.map((page) => poolIds.includes(idOf(page))),
+    });
+  const twinWanted =
+    laidOut && lowZoom ? cappedTwins(twinNear, visible) : twinNear;
   const [twinsMounted, setTwinsMounted] = useState<Record<string, true>>({});
   const twinLruRef = useRef<string[]>([]);
   const twinHeld =
@@ -2345,7 +2383,6 @@ export function PlanCanvas({
           entry.id === idOf(page) && now - entry.at < PLAN_RECENT_USE_MS,
       ),
   );
-  const [poolIds, setPoolIds] = useState<string[]>([]);
   const explicitKey = [
     pages.map((page) => (page.pinnedLive ? idOf(page) : "")).join(","),
     pointerPages.hovered,
@@ -2434,6 +2471,9 @@ export function PlanCanvas({
   // a settled one. Keyed by the HTML that failed, so a new publish is baked.
   const [bakingKey, setBakingKey] = useState<string | null>(null);
   const bakingIndex = pages.findIndex((page) => page.key === bakingKey);
+  // #33476: its bake has begun and nothing has finished the page since.
+  const unfinished = (page: PlanCanvasPage) =>
+    page.html != null && bakeBegun[page.key] === page.html;
   // Do not inspect any snapshots while the pool and baker are frozen.
   const needsBake = (page: PlanCanvasPage, index: number) => {
     if (
@@ -2445,7 +2485,12 @@ export function PlanCanvas({
     )
       return false;
     const snapshot = snapshotOf(page);
-    if (!snapshot || (index === bakingIndex && !snapshot.settled)) return true;
+    if (
+      !snapshot ||
+      (lowZoom && unfinished(page)) ||
+      (index === bakingIndex && !snapshot.settled)
+    )
+      return true;
     return !snapshotDraws(snapshot);
   };
   if (
@@ -2473,6 +2518,23 @@ export function PlanCanvas({
     const nextKey = next ? pages[next.index]!.key : null;
     if (nextKey !== bakingKey) setBakingKey(nextKey);
   }
+  // #33476: below 50% on a touch screen the hidden frame is let go while the
+  // canvas moves (or its page is no longer drawn), and starts again once it
+  // is still.
+  const bakeRuns =
+    lowZoom && (frozen || !twinWanted[bakingIndex]) ? -1 : bakingIndex;
+  const bakeStarts = touch ? pages[bakeRuns] : undefined;
+  const bakeStartsKey = bakeStarts?.key;
+  const bakeStartsHtml = bakeStarts?.html;
+  useLayoutEffect(() => {
+    if (bakeStartsKey === undefined || typeof bakeStartsHtml !== "string")
+      return;
+    setBakeBegun((current) =>
+      current[bakeStartsKey] === bakeStartsHtml
+        ? current
+        : { ...current, [bakeStartsKey]: bakeStartsHtml },
+    );
+  }, [bakeStartsKey, bakeStartsHtml]);
   // Keyed by the HTML that failed: a new publish is baked again.
   const onBakeFailed = useCallback((key: string, html: string) => {
     setSnapshots((current) => {
@@ -2587,11 +2649,21 @@ export function PlanCanvas({
     setTouchLive(near);
   const inViewIndex = laidOut ? pageInView(boxes, visible) : -1;
   // What a scroll position decides: the window (its live frames and its
-  // "Tap to load" placeholders), and the page in view.
+  // "Tap to load" placeholders), the page in view and, below 50% on a touch
+  // screen, which pages on it are drawn (#33476): one the cap kept a box is
+  // drawn as soon as there is room for it.
   const bits = (list: boolean[]) => list.map((on) => (on ? 1 : 0)).join("");
   const windowKey = (rect: ReturnType<typeof visibleContent>) => {
     const at = framesAt(rect);
-    return `${bits(at.live)}|${bits(at.tapToLoad)}|${pageInView(boxes, rect)}`;
+    const twins = lowZoom
+      ? cappedTwins(
+          pagesOnScreen(boxes, rect).map(
+            (on, index) => on && twinBacked[index] === true,
+          ),
+          rect,
+        )
+      : [];
+    return `${bits(at.live)}|${bits(at.tapToLoad)}|${pageInView(boxes, rect)}|${bits(twins)}`;
   };
   const currentKey = laidOut ? windowKey(visible) : "";
   const windowAt = useRef<(scroll: { left: number; top: number }) => string>(
@@ -3204,7 +3276,7 @@ export function PlanCanvas({
             mounted={
               (active || page.pinnedLive === true) &&
               (twinBacked[index]
-                ? livePool[index] === true || bakingIndex === index
+                ? livePool[index] === true || bakeRuns === index
                 : page.loading === true
                   ? false
                   : (pageDrag?.index === index && !lowZoom) ||
@@ -3262,7 +3334,7 @@ export function PlanCanvas({
             fadeTwin={!reducedMotion && !touch}
             twin={
               twinBacked[index] &&
-              (twinSlice[index] || livePool[index] || bakingIndex === index)
+              (twinSlice[index] || livePool[index] || bakeRuns === index)
                 ? {
                     html: twinHtml[index]!,
                     scroll: snapshotOf(page)?.useHtml
@@ -3277,7 +3349,12 @@ export function PlanCanvas({
             })()}
             kitGroups={kitGroupsOf(twinHtml[index] ?? null, keyOfHtml)}
             onKitState={onKitState}
-            baking={twinBacked[index] === true && bakingIndex === index}
+            flatTwin={separatePages && lowZoom}
+            // #33476: below 50% on a touch screen, a read page with no twin
+            // is a box of its paper.
+            boxed={lowZoom && twinBacked[index] === true}
+            baking={twinBacked[index] === true && bakeRuns === index}
+            unfinished={unfinished(page)}
             // While frozen even a completed bake stays mounted. Let the
             // baker inspect its snapshot before restarting the deadline.
             onBakeFailed={frozen ? undefined : onBakeFailed}
@@ -3661,7 +3738,10 @@ function CanvasPage({
   restore = null,
   kitGroups = null,
   onKitState,
+  flatTwin = false,
+  boxed = false,
   baking = false,
+  unfinished = false,
   onBakeFailed,
   onSnapshot,
   unusedFrame,
@@ -3700,6 +3780,15 @@ function CanvasPage({
   /** #30016: its frame is the Baker's: drawn hidden until the page says its
    *  DOM, never shown. */
   baking?: boolean;
+  /** #33476: on a touch screen, no frame of it has settled, nor been used,
+   *  since its bake began. */
+  unfinished?: boolean;
+  /** #33476: its twin asks touch WebKit for no layers (`setTwinFlat`). */
+  flatTwin?: boolean;
+  /** #33476: with neither twin nor frame, it draws a box in its paper's
+   *  colour, not "Drawing…": its HTML is read, it is only out of
+   *  view, or past the cap. */
+  boxed?: boolean;
   onBakeFailed?: (key: string, html: string) => void;
   unusedFrame?: MutableRefObject<string | null>;
   onSnapshot?: (
@@ -3707,6 +3796,7 @@ function CanvasPage({
     source: string | null | undefined,
     snapshot: PlanDomSnapshot,
     useHtml: boolean,
+    bakeDone: boolean,
   ) => void;
   /** #30016: a tap on its twin for its frame to make again. */
   pendingTap?: PendingTap | null;
@@ -3906,6 +3996,18 @@ function CanvasPage({
   // `floor` is that height; `ownHeight` the page's own last size.
   const floor = useRef<number | null>(null);
   const ownHeight = useRef<number | null>(null);
+  /** The frame is the page now, at its own size. */
+  const releaseFloor = useCallback(() => {
+    if (floor.current === null) return;
+    floor.current = null;
+    const own = ownHeight.current;
+    if (own !== null)
+      setState((current) =>
+        current.kind === "sized" && current.height !== own
+          ? { ...current, height: own }
+          : current,
+      );
+  }, []);
   // #11454: the frame shows once its page has said its size or loaded;
   // until then the box shows the loading placeholder. Never on a timer
   // (#19694): a frame shown before its page loaded is a white box. A frame
@@ -3971,7 +4073,7 @@ function CanvasPage({
   // title, "Drawing…" and skeleton rows on a paper a step off the canvas's
   // background, never a bare box. Its twin, once it mounts, fades in over
   // that placeholder (`fading`), which goes once the fade is done.
-  const pending = engine && !mounted && !twinShown && !tapToLoad;
+  const pending = engine && !mounted && !twinShown && !tapToLoad && !boxed;
   const [wasPending, setWasPending] = useState(pending);
   const [fading, setFading] = useState(false);
   if (pending !== wasPending) {
@@ -3990,6 +4092,10 @@ function CanvasPage({
   // first snapshot): un-interacted non-script-only pages keep `page.html` on
   // `ShadowTwin` so live→twin eviction avoids a cache miss and DOM teardown.
   const interactedRef = useRef(false);
+  /** #33476: a person pressed, typed in or tapped this frame. Unlike
+   *  `interactedRef`, never set by what a snapshot says, nor by a click or a
+   *  focus a script makes in a frame not shown. */
+  const usedRef = useRef(false);
   const firstSnapshotRef = useRef<{ kitStates: string; html: string } | null>(
     null,
   );
@@ -4035,6 +4141,8 @@ function CanvasPage({
   onPointerAtRef.current = onPointerAt;
   const bakingRef = useRef(baking);
   bakingRef.current = baking;
+  const unfinishedRef = useRef(unfinished);
+  unfinishedRef.current = unfinished;
   // Invalidate a due deadline in the message handler itself, before React
   // gets a chance to render the snapshot and retire the baker.
   const bakeRevision = useRef(0);
@@ -4049,6 +4157,7 @@ function CanvasPage({
   if (htmlRef.current !== page.html) {
     frameSizedAt.current = null;
     interactedRef.current = false;
+    usedRef.current = false;
     firstSnapshotRef.current = null;
   }
   const twinStandsInRef = useRef(false);
@@ -4095,6 +4204,7 @@ function CanvasPage({
       "*",
     );
     interactedRef.current = true;
+    usedRef.current = true;
     setAwaitTap(tap.step);
   }, []);
   // Once its bridge is heard (its first size, or its load), the frame is
@@ -4266,15 +4376,9 @@ function CanvasPage({
         // Used, in a frame the person sees: the frame is the page now, at
         // its own size. (A replayed tap's press comes before its frame is
         // shown: the floor stays until the frame's own size reaches it.)
-        if (floor.current !== null && shownRef.current) {
-          floor.current = null;
-          const own = ownHeight.current;
-          if (own !== null)
-            setState((current) =>
-              current.kind === "sized" && current.height !== own
-                ? { ...current, height: own }
-                : current,
-            );
+        if (shownRef.current) {
+          usedRef.current = true;
+          releaseFloor();
         }
         return;
       }
@@ -4320,7 +4424,17 @@ function CanvasPage({
                 ? pageSizeKey(page.key, pageRef.current.viewport)
                 : null;
           }
-          onSnapshotRef.current?.(page.key, sourceHtml, snapshot, useHtml);
+          onSnapshotRef.current?.(
+            page.key,
+            sourceHtml,
+            snapshot,
+            useHtml,
+            snapshot.settled || usedRef.current,
+          );
+          // #33476: the size an unfinished page's box is held at may be one
+          // said while it was loading, by a frame let go since. Once a frame
+          // of it settles, hidden or live, the page takes that one's.
+          if (snapshot.settled && unfinishedRef.current) releaseFloor();
         }
         // A page being baked that is still settling has its full time again
         // from what it last said (it settles at most SETTLE_MAX after load).
@@ -4347,6 +4461,7 @@ function CanvasPage({
       if (message.type === "focus") {
         if (message.focused) {
           interactedRef.current = true;
+          if (shownRef.current) usedRef.current = true;
           proxyRef.current.frameUsed();
           onFrameFocusRef.current?.(pressId, true);
         }
@@ -4354,6 +4469,7 @@ function CanvasPage({
       }
       if (message.type === "replayed") {
         interactedRef.current = true;
+        usedRef.current = true;
         setAwaitTap((current) => (current === message.step ? null : current));
         onTapDoneRef.current?.(message.step);
         return;
@@ -4561,6 +4677,7 @@ function CanvasPage({
         restoresOut.current = 0;
         ownHeight.current = null;
         interactedRef.current = false;
+        usedRef.current = false;
         firstSnapshotRef.current = null;
         const current = stateRef.current;
         floor.current =
@@ -4738,7 +4855,25 @@ function CanvasPage({
   // is shown, the focus moves into the frame.
   const twinStandsIn = twinShown && !(showing && mounted);
   twinStandsInRef.current = twinStandsIn;
+  // #33476: WebKit (not on iOS) gives a touch to a hidden frame over the twin
+  // though it takes no pointer events, so the tap would miss the twin and
+  // never make its page live. It gives none to what is clipped away.
+  // Only in WebKit: elsewhere a clipped page may count as out of view, and
+  // one that draws once it is seen would never draw. Not while it is carried:
+  // its label is drawn in there too.
+  const hiddenClip =
+    textProxyWanted && twinStandsIn && !lifted ? "inset(50%)" : undefined;
   const twinHostRef = useRef<HTMLDivElement | null>(null);
+  // #33476: the colour its twin last painted behind the page, for the box
+  // that stands in for it (`boxed`).
+  const paperSeen = useRef<string | null>(null);
+  const onTwinDrawn = useCallback(() => {
+    const seen = twinHostRef.current?.style.backgroundColor;
+    // (None of its own under a picture or a gradient.)
+    paperSeen.current = seen && !TRANSPARENT.test(seen) ? seen : null;
+  }, []);
+  const paper = paperSeen.current ?? page.paper?.backgroundColor;
+  const boxPaper = boxed && !paper?.startsWith("var(") ? paper : undefined;
   const onTwinReachRef = useRef(onTwinReach);
   onTwinReachRef.current = onTwinReach;
   const reachTwin = () => {
@@ -4950,7 +5085,6 @@ function CanvasPage({
         page={page}
         width={width}
         scale={scale}
-        separateLayer={pageScale !== 1 && twin !== null}
         movable={movable}
         linked={linked}
         room={labelRoom}
@@ -5018,9 +5152,11 @@ function CanvasPage({
           // Hidden only where its shown frame covers all of it: not while
           // its proxy field shows through the frame's hole (#30096).
           covered={twinCovered}
+          flat={flatTwin}
           hold={proxy.active}
           scroll={twin.scroll}
           onSize={onTwinSize}
+          onDrawn={onTwinDrawn}
           ref={twinHostRef}
           {...twinHandlers}
           {...twinAccess}
@@ -5051,8 +5187,9 @@ function CanvasPage({
                 height: frameHeight,
                 pointerEvents: showing ? "auto" : "none",
                 // #30096: the hole its proxy field shows through.
-                clipPath: proxy.hole,
-                WebkitClipPath: proxy.hole,
+                // #33476: and none of it while its twin stands in for it.
+                clipPath: proxy.hole ?? hiddenClip,
+                WebkitClipPath: proxy.hole ?? hiddenClip,
               }}
             >
               {lifted ? (
@@ -5106,9 +5243,12 @@ function CanvasPage({
       ) : (
         <div
           data-testid="plan-canvas-placeholder"
-          data-kind="empty"
+          data-kind={boxed ? "paper" : "empty"}
           aria-hidden="true"
-          style={{ width, height }}
+          // Paper in the canvas's own colour (a page that may be dark and
+          // paints none) takes the pending page's step off it (#30586).
+          className={boxed && !boxPaper ? "cpc-pending" : undefined}
+          style={{ width, height, backgroundColor: boxPaper }}
         />
       )}
       {mounted && framed && !showing && !twinShown && !baking ? (
@@ -5247,7 +5387,6 @@ function PageLabel({
   page,
   width,
   scale,
-  separateLayer = false,
   movable,
   lifted,
   onPointerDown,
@@ -5262,7 +5401,6 @@ function PageLabel({
   page: PlanCanvasPage;
   width: number;
   scale: number;
-  separateLayer?: boolean;
   movable: boolean;
   lifted: boolean;
   /** #25494: a Linked chip after the title. */
@@ -5323,9 +5461,9 @@ function PageLabel({
         bottom: `calc(100% + ${PLAN_LABEL_RING_OUT / scale}px)`,
         transform: `scale(${1 / scale})`,
         transformOrigin: "0 100%",
-        // #32973: WebKit can back the whole preview again to paint its
-        // counter-scaled label. Isolate just the labels of mounted twins.
-        willChange: separateLayer ? "transform" : undefined,
+        // #33476: no layer hint here. In WebKit a label with a layer of its
+        // own puts the pages painted after it on layers too, each backed at
+        // full device resolution (about 220 MB more at the peak).
         ...(fit.maxHeight !== null ? { maxHeight: fit.maxHeight } : {}),
       }}
     >

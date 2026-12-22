@@ -2552,7 +2552,7 @@ const twinFocus = (page) =>
 async function proxyScene(
   engine,
   name,
-  { html, scale, touch = true, first = false },
+  { html, scale, touch = true, first = false, held },
 ) {
   const browser = await engine.launch();
   const context = await browser.newContext({
@@ -2561,6 +2561,7 @@ async function proxyScene(
     isMobile: touch && name === "Chromium",
   });
   const page = await context.newPage();
+  if (held) await page.route(held, () => {});
   const keys = first
     ? ["b", "a", "c", "d", "e", "f"]
     : ["a", "c", "d", "e", "f", "b"];
@@ -2586,13 +2587,29 @@ async function proxyScene(
     '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
   );
   await page.waitForFunction(
-    (touching) =>
+    ([touching, drawing]) =>
       (!touching ||
         document.querySelectorAll('[data-revealed="true"]').length > 0) &&
-      !document.querySelector('iframe[title="b"]'),
-    touch,
+      (drawing || !document.querySelector('iframe[title="b"]')),
+    [touch, !!held],
     { timeout: 15_000 },
   );
+  // Below 50% on a touch screen a page is drawn by a hidden frame again once
+  // the canvas is still (#33476), so its frame goes, comes back and goes. A
+  // tap while it is there starts no proxy, on purpose (as before #33476): on
+  // iOS what is typed in one was lost. So wait until that drawing is over, not
+  // only between; or, for a page held loading, until it is well under way.
+  if (touch && scale < 0.5)
+    await page.waitForFunction(
+      (drawing) => {
+        if (!!document.querySelector('[data-baking="true"]') !== drawing)
+          window.__since = undefined;
+        else window.__since ??= performance.now();
+        return performance.now() - window.__since > 500;
+      },
+      !!held,
+      { timeout: 15_000 },
+    );
   const box = await page
     .locator('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
     .boundingBox();
@@ -3051,6 +3068,59 @@ test("WebKit touch at 40%: a wrapper's :focus-within ring and label are drawn by
     assert.ok(
       counter.top >= bottom,
       `the counter (top ${counter.top}) is under the hole (bottom ${bottom})`,
+    );
+  } finally {
+    await scene.browser.close();
+  }
+});
+
+/** A button that counts, in a page still loading, so its hidden frame stays. */
+const LOADING = `<!doctype html><html><head><style>body{margin:0} button{display:block;width:200px;height:60px;margin:20px}</style></head><body><button id="button">0</button><img alt="" src="http://held.test/held.png"><script>var b=document.getElementById("button");b.onclick=function(){b.textContent=Number(b.textContent)+1}</script></body></html>`;
+
+test("WebKit touch at 40%: a tap on a page whose hidden frame is still drawing it lands on its twin, not in that frame, and presses once (#33476)", async () => {
+  const scene = await proxyScene(webkit, "WebKit", {
+    html: LOADING,
+    scale: 0.4,
+    held: "http://held.test/**", // Never answered.
+  });
+  const { page } = scene;
+  try {
+    await page.evaluate(() =>
+      window.addEventListener(
+        "pointerup",
+        (event) =>
+          (window.__tapped = {
+            page: event.target.closest("[data-page-key]")?.dataset.pageKey,
+            baking: !!document.querySelector('[data-baking="true"]'),
+          }),
+        { capture: true, once: true },
+      ),
+    );
+    await scene.tap(120, 50);
+    assert.deepEqual(await page.evaluate(() => window.__tapped), {
+      page: "b",
+      baking: true,
+    });
+    const frame = await scene.frame();
+    await frame.waitForFunction(
+      () => document.getElementById("button").textContent !== "0",
+    );
+    assert.equal(await frame.textContent("#button"), "1");
+  } finally {
+    await scene.browser.close();
+  }
+});
+
+/** A page that draws once it is seen, a frame later. */
+const SEEN = `<!doctype html><html><body><div id="s" style="height:40px">Not seen</div><script>var s=document.getElementById("s");new IntersectionObserver(function(e,o){if(!e[0].isIntersecting)return;o.disconnect();requestAnimationFrame(function(){s.textContent="Seen"})}).observe(s)</script></body></html>`;
+
+test("WebKit touch at 40%: a page that draws only once it is seen is drawn by its hidden frame, clipped as it is (#33476)", async () => {
+  const scene = await proxyScene(webkit, "WebKit", { html: SEEN, scale: 0.4 });
+  try {
+    await scene.page.waitForFunction(() =>
+      document
+        .querySelector('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
+        .shadowRoot.textContent.includes("Seen"),
     );
   } finally {
     await scene.browser.close();

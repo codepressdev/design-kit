@@ -24,7 +24,9 @@
  *   orientation `@media` queries are decided against it;
  * - `position: fixed` becomes `absolute`, so a fixed bar stays in its card
  *   and promotes no viewport layer, and animations, transitions and
- *   `will-change` are off while the page is a twin (WebKit's compositor);
+ *   `will-change` are off while the page is a twin (WebKit's compositor).
+ *   A flat twin (touch WebKit below 50%) scrolls nothing and has no 3D
+ *   transform without depth, for the same reason (`setTwinFlat`, #33476);
  * - scripts, frames, plugins, `<meta>`, `<base>`, handlers and
  *   `javascript:` URLs are dropped, as text and again in the parsed tree;
  * - a kit figure (`kit figure --page`, #30585), a declarative shadow root
@@ -694,6 +696,99 @@ export function twinFixedToAbsolute(css: string): string {
     i += 1;
   }
   return out;
+}
+
+/** A z offset of nothing: `0`, `0px`, `0.0rem`. */
+const NO_DEPTH = /^[+-]?(?:0+(?:\.0*)?|\.0+)[a-z]*$/i;
+/** An `overflow` value of plain keywords, one of which scrolls. */
+const SCROLLS =
+  /^(?=.*\b(?:auto|scroll|overlay)\b)(?:(?:auto|scroll|overlay|hidden|visible|clip)\b\s*){1,2}(?:!\s*important\s*)?$/i;
+
+/**
+ * CSS that gives a scroll area or a flat 3D transform no layer of its own
+ * (#33476). iOS WebKit puts a scroll area, a `translateZ(0)` and whatever is
+ * painted over them each on a layer it backs at full device resolution,
+ * however small the page is drawn: twelve designs at 25% held 592 MB of them,
+ * and 232 MB without. Nothing scrolls in an inert twin and a touch screen's
+ * scrollbars take no room, so `auto` and `scroll` become `hidden` (a saved
+ * scroll position still applies), and a 3D translate with no depth its 2D
+ * equal, which looks the same. A transform with depth is left alone, and so
+ * are strings, comments and url()s.
+ */
+export function twinFlatLayers(css: string): string {
+  if (!/overflow|translate(?:3d|z)/i.test(css)) return css;
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const skip = cssSkip(css, i);
+    if (skip >= 0) {
+      out += css.slice(i, skip);
+      i = skip;
+      continue;
+    }
+    const ch = css[i]!;
+    if (/[ot]/i.test(ch) && !(i > 0 && CSS_IDENT_CHAR.test(css[i - 1]!))) {
+      const overflow =
+        /^(overflow(?:-(?:x|y|inline|block))?\s*:\s*)([^;{}]*)/i.exec(
+          css.slice(i, i + 96),
+        );
+      if (overflow && SCROLLS.test(overflow[2]!)) {
+        out +=
+          overflow[1]! +
+          overflow[2]!.replace(/\b(?:auto|scroll|overlay)\b/gi, "hidden");
+        i += overflow[0].length;
+        continue;
+      }
+      const translate = /^translate(3d|z)\(/i.exec(css.slice(i, i + 12));
+      if (translate) {
+        const open = i + translate[0].length;
+        const { parts, end } = cssArguments(css, open);
+        const depth = parts.at(-1)?.trim() ?? "";
+        const wanted = translate[1]!.toLowerCase() === "z" ? 1 : 3;
+        if (end > 0 && parts.length === wanted && NO_DEPTH.test(depth)) {
+          out +=
+            wanted === 1
+              ? "translate(0)"
+              : `translate(${parts[0]!.trim()},${parts[1]!.trim()})`;
+          i = end;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/** A CSS function's arguments from `i` (past its open parenthesis), and the
+ *  index past its close, or -1 when it never closes. */
+function cssArguments(
+  css: string,
+  i: number,
+): { parts: string[]; end: number } {
+  const parts: string[] = [];
+  let from = i;
+  let nested = 0;
+  while (i < css.length) {
+    const skip = cssSkip(css, i);
+    if (skip >= 0) {
+      i = skip;
+      continue;
+    }
+    const ch = css[i];
+    if (ch === "(") nested += 1;
+    else if (ch === ")" && nested > 0) nested -= 1;
+    else if (ch === ")") {
+      parts.push(css.slice(from, i));
+      return { parts, end: i + 1 };
+    } else if (ch === "," && nested === 0) {
+      parts.push(css.slice(from, i));
+      from = i + 1;
+    } else if (ch === ";" || ch === "{" || ch === "}") break;
+    i += 1;
+  }
+  return { parts, end: -1 };
 }
 
 /** CSS that fetches or runs nothing a twin should not: `@import` goes (a
@@ -1871,12 +1966,17 @@ export function attachTwinFigures(root: ParentNode): void {
  * `compiled` drawn into `root` (a shadow root): its sheet adopted (or a
  * `<style>` where sheets cannot be shared), its fonts in the document, and
  * its markup parsed inert in a `<template>`, swept, then put in place, its
- * kit figures attached as nested shadow roots (#30585).
+ * kit figures attached as nested shadow roots (#30585). `flat`: with no
+ * layers of its own (`twinFlatLayers`).
  */
-export function renderTwin(root: ShadowRoot, compiled: CompiledTwin): void {
+export function renderTwin(
+  root: ShadowRoot,
+  compiled: CompiledTwin,
+  { flat = false }: { flat?: boolean } = {},
+): void {
   const doc = root.ownerDocument;
   hoistTwinFonts(compiled.fonts, doc, root);
-  const sheet = twinSheet(compiled.css, compiled.cssKey);
+  const { key, sheet } = pageSheet(compiled, flat);
   const host = hostSheet();
   const template = doc.createElement("template");
   // The box is a static, inert picture of the page (nothing in it is pressed,
@@ -1887,7 +1987,7 @@ export function renderTwin(root: ShadowRoot, compiled: CompiledTwin): void {
   const nodes: Node[] = [];
   if (sheet && host) {
     root.adoptedStyleSheets = [host, sheet];
-    noteSheetRoot(compiled.cssKey, root);
+    noteSheetRoot(key, root);
   } else {
     if ("adoptedStyleSheets" in root) root.adoptedStyleSheets = [];
     const style = doc.createElement("style");
@@ -1898,6 +1998,69 @@ export function renderTwin(root: ShadowRoot, compiled: CompiledTwin): void {
   nodes.push(content);
   root.replaceChildren(...nodes);
   attachTwinFigures(root);
+  if (flat) flattenInline(root, true);
+}
+
+/** The shared sheet of `compiled`'s page, flat (`twinFlatLayers`) or not. */
+function pageSheet(compiled: CompiledTwin, flat: boolean) {
+  const key = flat ? `${compiled.cssKey}:flat` : compiled.cssKey;
+  const css = flat && !sheets.has(key) ? twinFlatLayers(compiled.css) : null;
+  return { key, sheet: twinSheet(css ?? compiled.css, key) };
+}
+
+/** What a flat twin's inline styles and `<style>`s were (`flattenInline`). */
+const unflattened = new WeakMap<Element, { was: string; flat: string }>();
+
+/** `twinFlatLayers` over the inline styles and `<style>`s under `scope`, its
+ *  kit figures' too, or each put back as it was. */
+function flattenInline(scope: ParentNode, flat: boolean): void {
+  const swap = (
+    element: Element,
+    read: string,
+    write: (css: string) => void,
+  ) => {
+    if (flat) {
+      const next = twinFlatLayers(read);
+      if (next === read) return;
+      unflattened.set(element, { was: read, flat: next });
+      write(next);
+      return;
+    }
+    const known = unflattened.get(element);
+    unflattened.delete(element);
+    if (known && known.flat === read) write(known.was);
+  };
+  for (const element of Array.from(scope.querySelectorAll("*"))) {
+    const style = element.getAttribute("style");
+    if (style)
+      swap(element, style, (css) => element.setAttribute("style", css));
+    if (element.localName === "style")
+      swap(element, element.textContent ?? "", (css) => {
+        element.textContent = css;
+      });
+    if (element.shadowRoot) flattenInline(element.shadowRoot, flat);
+  }
+}
+
+/**
+ * A twin `renderTwin` drew made flat, or as its page wrote it again (#33476):
+ * its sheet is swapped and the inline styles that ask for a layer are
+ * rewritten in place, so a zoom across 50% draws no page anew and moves no
+ * scroll position.
+ */
+export function setTwinFlat(
+  root: ShadowRoot,
+  compiled: CompiledTwin,
+  flat: boolean,
+): void {
+  flattenInline(root, flat);
+  const host = hostSheet();
+  // Where sheets cannot be shared, the page's is a `<style>`, done above.
+  if (!host || !root.adoptedStyleSheets?.length) return;
+  const { key, sheet } = pageSheet(compiled, flat);
+  if (!sheet) return;
+  root.adoptedStyleSheets = [host, sheet];
+  noteSheetRoot(key, root);
 }
 
 /** A twin host's `content-visibility` put back after two frames (#30019). */
