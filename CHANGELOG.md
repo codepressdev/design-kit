@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.37.1
+
+### Patch Changes
+
+- 360305d: A first tap on a rich text region of a page that is not live leaves the region to its frame again: the keyboard does not type into it until a second tap or a Tab, as before. The caret goes to the end of a rich text region only when its frame already has the focus.
+
 ## 0.37.0
 
 ### Minor Changes
