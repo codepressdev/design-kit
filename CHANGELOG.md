@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.37.0
+
+### Minor Changes
+
+- 2e2c82a: A canvas page keeps what a person typed or chose in it. When the page is used again after another one, its text fields, selects, checkboxes, radio buttons and rich text hold what they held, and the page's scripts hear the same events as from typing. A new publish or a Reset starts the page fresh. On a touch layout with a mouse, resting the mouse on another page makes that one live unless someone is typing in a text field.
+
 ## 0.36.1
 
 ### Patch Changes
