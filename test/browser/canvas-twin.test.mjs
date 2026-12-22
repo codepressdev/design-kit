@@ -1856,11 +1856,15 @@ test("WebKit touch: a twin just panned into view from where it was not drawn (co
     const from = (await boxOf("b")).y;
     // Panned into view and tapped at once: as soon as the canvas has laid
     // b out there (polled by message, so before its next frame is drawn),
-    // on its field, 100 × 36 page px into its box.
+    // on its field, 100 × 36 page px into its box. The wait is a span of
+    // time, not a count of turns: a message turn is only microseconds, so a
+    // count ran out in a few milliseconds when a loaded runner was slow to
+    // commit the view, and "b moved into view" failed with no move to blame.
     await view(inView);
     const tapAt = await page.evaluate(
       async ([from, scale]) => {
-        for (let n = 0; n < 500; n += 1) {
+        const until = performance.now() + 10_000;
+        while (performance.now() < until) {
           const box = document
             .querySelector('[data-page-key="b"]')
             .getBoundingClientRect();
