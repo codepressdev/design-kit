@@ -1420,10 +1420,17 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       var focus = el.closest && data.focus !== false ? el.closest(FOCUSABLE) : null;
       if (focus && focus.focus && takesText(focus)) {
         try { focus.focus({ preventScroll: true }); } catch (error) {}
-        // Typing goes on after a rich text's own, as it does in a field.
+        // Typing goes on after a rich text's own, as it does in a field. Only
+        // once this frame has the focus: a selection a script places in a
+        // frame that has not takes it in WebKit, which then types into a
+        // region a first tap meant to leave to its frame (#30096).
         if (!editsValue(focus) && window.getSelection)
-          try { window.getSelection().selectAllChildren(focus);
-            window.getSelection().collapseToEnd(); } catch (error) {}
+          try {
+            if (document.hasFocus()) {
+              window.getSelection().selectAllChildren(focus);
+              window.getSelection().collapseToEnd();
+            }
+          } catch (error) {}
         replayedFocus = focus;
         replayedAt = Date.now();
       }
