@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.36.1
+
+### Patch Changes
+
+- 91bfba2: Still copies on the canvas read elements through the browser's own methods. A design with a form whose fields are named like an element's properties (`children`, `remove`) is now drawn at rest like any other design. In WebKit, rich text (an editable region) in a design at rest takes a second tap to type in.
+
 ## 0.36.0
 
 ### Minor Changes
