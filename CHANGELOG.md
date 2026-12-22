@@ -1,5 +1,15 @@
 # @codepress/design-kit
 
+## 0.36.0
+
+### Minor Changes
+
+- 4e6a1c2: On a phone, a canvas can draw its zoomed-out pages from pictures, so memory follows the size of the screen and not the number of pages. Give a page a `picture` with its sizes and a loader. Below 50% the page is drawn from the picture tiles near the view, and tapping, pressing, typing in it or resting a mouse on it makes it live. A page keeps its HTML preview when it has no picture, when its picture does not match its content, width, color scheme or fonts, or when the picture fails to load. On a canvas with pictures, pages far from the view are left out of the document, so the browser's Find on Page does not find their text.
+
+### Patch Changes
+
+- 4e6a1c2: On an iPhone, text in a live canvas page is now drawn at its designed size and no longer grows when the page goes live. This applies to every canvas page and overrides a `-webkit-text-size-adjust` that the page sets on its own `html` or `body`. Typing in a rich text box on a page that is not live yet now works in Safari. On a touch layout, resting a mouse or trackpad pointer on a page makes it live.
+
 ## 0.35.1
 
 ### Patch Changes
