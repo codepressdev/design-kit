@@ -982,27 +982,21 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     if (capture.timer !== null) clearTimeout(capture.timer);
     snapshot();
   }
-  // Runs act with el (and the root and body) scrolling at once, then puts
-  // back their own scroll-behavior.
-  function instantly(el, act, value) {
-    var els = [el, document.documentElement, document.body], kept = [];
-    for (var n = 0; n < els.length; n++) {
-      var one = els[n];
-      if (!one || !one.style || kept.some(function (k) { return k[0] === one; }))
-        continue;
-      kept.push([one, one.style.getPropertyValue("scroll-behavior"),
-        one.style.getPropertyPriority("scroll-behavior"), one.hasAttribute("style")]);
-      one.style.setProperty("scroll-behavior", "auto", "important");
-    }
-    try { act(el, value); } finally {
-      for (var m = 0; m < kept.length; m++) {
-        var item = kept[m];
-        item[0].style.setProperty("scroll-behavior", item[1], item[2]);
-        // WebKit leaves style="" behind. Only undo our own empty attribute:
-        // otherwise scroll restoration looks like a page edit in the snapshot.
-        if (!item[3] && item[0].getAttribute("style") === "")
-          item[0].removeAttribute("style");
-      }
+  // Ask for an instant scroll without touching the page's inline styles.
+  // Even a temporary CSSOM write can reformat a snapshot or run page code.
+  function instantly(target, left, top) {
+    var x = Number(left) || 0, y = Number(top) || 0;
+    var root = document.documentElement;
+    // Pick the legacy path up front. A page can wrap scrollTo and throw
+    // after scrolling, so retrying the call could run its hook twice.
+    if (typeof target.scrollTo === "function" && root && root.style &&
+        "scrollBehavior" in root.style) {
+      target.scrollTo({ left: x, top: y, behavior: "instant" });
+    } else if (target === window) {
+      window.scrollTo(x, y);
+    } else {
+      target.scrollTop = y;
+      target.scrollLeft = x;
     }
   }
   function restore(data) {
@@ -1026,19 +1020,17 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       for (var i = 0; i < inner.length && i < 16; i++) {
         var target = inner[i] && inner[i].path ? atPath(inner[i].path) : null;
         if (!target) continue;
-        instantly(target, function (el, at) {
-          el.scrollTop = Number(at.top) || 0;
-          el.scrollLeft = Number(at.left) || 0;
-        }, inner[i]);
+        // A page hook can throw after scrolling. Continue with the other
+        // targets and acknowledge the window position without retrying it.
+        try { instantly(target, inner[i].left, inner[i].top); }
+        catch (error) {}
       }
       // At once, whatever the page's scroll-behavior: where it stands is
       // read just after, and a clipped frame is drawn there.
-      if (window.scrollTo)
-        instantly(document.scrollingElement || document.documentElement,
-          function () {
-            try { window.scrollTo(Number(scroll.x) || 0, Number(scroll.y) || 0); }
-            catch (error) {}
-          }, null);
+      if (window.scrollTo) {
+        try { instantly(window, scroll.x, scroll.y); }
+        catch (error) {}
+      }
     }
     // Where the page is scrolled now: a page shorter than the scroll asked
     // for stops short, and a clipped frame is drawn where it stopped.

@@ -1285,7 +1285,17 @@ function runTwinBridge(options = {}) {
   const runTimers = () => {
     for (let n = 0; n < 50 && timers.length > 0; n += 1) timers.shift()();
   };
-  return { posted, hear, kitEls, scrolled, clicked, document, fire, runTimers };
+  return {
+    posted,
+    hear,
+    kitEls,
+    scrolled,
+    clicked,
+    document,
+    window,
+    fire,
+    runTimers,
+  };
 }
 
 test("the bridge says its DOM settled once the page has loaded and gone quiet, even when loading changed nothing it draws (#30016)", () => {
@@ -1330,38 +1340,154 @@ test("a static return requires the settled frame to confirm there are no applied
 test("restoring scroll leaves absent and authored style attributes distinct (#32973)", () => {
   const bridge = runTwinBridge();
   const { documentElement, body } = bridge.document;
-  // WebKit leaves style="" when the last inline property is removed.
+  const restore = (y, inner = []) =>
+    bridge.hear({ type: "cp-plan-restore", scroll: { x: 12, y, inner } });
+  // Model the CSSOM reformatting unrelated declarations on property writes.
+  let writes = 0;
   function withStyle(element, initial) {
     let attribute = initial;
+    const write = (value) => {
+      writes++;
+      attribute = value;
+    };
     Object.assign(element, {
-      hasAttribute: (name) => name === "style" && attribute !== null,
-      getAttribute: (name) => (name === "style" ? attribute : null),
-      removeAttribute: (name) => {
-        if (name === "style") attribute = null;
-      },
+      hasAttribute: () => attribute !== null,
+      getAttribute: () => attribute,
+      setAttribute: (_, value) => write(value),
+      removeAttribute: () => write(null),
       style: {
-        getPropertyValue: () => (initial ? "smooth" : ""),
-        getPropertyPriority: () => (initial ? "important" : ""),
-        setProperty: (name, value, priority) => {
-          attribute = value ? `${name}: ${value} !${priority};` : "";
+        scrollBehavior: "",
+        getPropertyValue: () =>
+          attribute?.match(/scroll-behavior:\s*(\w+)/)?.[1] ?? "",
+        getPropertyPriority: () =>
+          attribute?.includes("!important") ? "important" : "",
+        setProperty(name, value, priority) {
+          const rest = (attribute ?? "")
+            .replace(/scroll-behavior:\s*\w+\s*(!important)?;?/, "")
+            .replace("margin:0", "margin: 0px;");
+          write(
+            rest +
+              (value
+                ? `${name}: ${value}${priority ? " !" + priority : ""};`
+                : ""),
+          );
         },
       },
     });
   }
-  const restore = () =>
-    bridge.hear({ type: "cp-plan-restore", scroll: { x: 0, y: 64 } });
+
+  const compact = "margin:0";
+  const duplicate = "color:red;color:blue;scroll-behavior:smooth!important";
+  const automatic = "scroll-behavior: auto !important;";
+  const inner = { localName: "sample-scroller" };
+  body.firstElementChild = inner;
   withStyle(documentElement, null);
-  withStyle(body, null);
-  restore();
-  assert.deepEqual(bridge.scrolled.at(-1), [0, 64]);
-  assert.equal(documentElement.getAttribute("style"), null);
-  assert.equal(body.getAttribute("style"), null);
-  const authored = "scroll-behavior: smooth !important;";
-  withStyle(documentElement, authored);
+  withStyle(body, compact);
+  withStyle(inner, duplicate);
+  const calls = [];
+  inner.scrollTo = ({ left, top, behavior }) => {
+    calls.push(["inner", left, top, behavior]);
+  };
+  bridge.window.scrollTo = ({ left, top, behavior }) => {
+    calls.push(["window", left, top, behavior]);
+    bridge.window.scrollY = Math.min(top, 60);
+  };
+  for (const y of [64, 0]) {
+    restore(y, [{ path: [1] }, { path: [0], top: y, left: 7 }]);
+    assert.equal(body.getAttribute("style"), compact);
+    assert.equal(documentElement.getAttribute("style"), null);
+    assert.equal(inner.getAttribute("style"), duplicate);
+    assert.deepEqual(calls.splice(0), [
+      ["inner", 7, y, "instant"],
+      ["window", 12, y, "instant"],
+    ]);
+    bridge.document.scrollingElement = body;
+  }
+  assert.deepEqual(
+    bridge.posted
+      .filter((m) => m.type === "cp-plan-restored")
+      .map((m) => m.scrollY),
+    [60, 0],
+  );
   withStyle(body, "");
-  restore();
-  assert.equal(documentElement.getAttribute("style"), authored);
+  withStyle(inner, automatic);
+  restore(0, [{ path: [0] }]);
   assert.equal(body.getAttribute("style"), "");
+  assert.equal(inner.getAttribute("style"), automatic);
+  assert.equal(writes, 0, "a custom scroller must not see temporary styles");
+
+  calls.length = 0;
+  restore(
+    0,
+    Array.from({ length: 17 }, (_, top) => ({ path: [0], top })),
+  );
+  assert.equal(calls.length, 17);
+  assert.deepEqual(calls.at(-2), ["inner", 0, 15, "instant"]);
+  assert.deepEqual(calls.at(-1), ["window", 12, 0, "instant"]);
+
+  // Page hooks own even a replacement identical to the old bridge's override.
+  withStyle(inner, "scroll-behavior:smooth!important");
+  calls.length = 0;
+  inner.scrollTo = ({ top }) => {
+    calls.push(["inner", top]);
+    inner.scrollTop = top;
+    inner.removeAttribute("style");
+    inner.setAttribute("style", automatic);
+    documentElement.setAttribute("style", "");
+    body.removeAttribute("style");
+    throw new Error("inner scroll interrupted");
+  };
+  inner.nextElementSibling = {
+    localName: "div",
+    scrollTo: ({ top }) => calls.push(["next", top]),
+  };
+  const before = bridge.posted.length;
+  const acknowledgments = () =>
+    bridge.posted
+      .slice(before)
+      .filter((m) => m.type === "cp-plan-restored")
+      .map((m) => m.scrollY);
+  restore(80, [
+    { path: [0], top: 9 },
+    { path: [1], top: 27 },
+  ]);
+  assert.equal(inner.scrollTop, 9);
+  assert.deepEqual(calls.splice(0), [
+    ["inner", 9],
+    ["next", 27],
+    ["window", 12, 80, "instant"],
+  ]);
+  assert.deepEqual(acknowledgments(), [60]);
+  assert.equal(inner.getAttribute("style"), automatic);
+  assert.equal(documentElement.getAttribute("style"), "");
+  assert.equal(body.getAttribute("style"), null);
+
+  bridge.window.scrollTo = () => {
+    calls.push("window");
+    body.setAttribute(
+      "style",
+      "color:red;color:blue;scroll-behavior:auto!important",
+    );
+    throw new Error("scroll interrupted");
+  };
+  restore(80);
+  assert.deepEqual(calls, ["window"]);
+  assert.deepEqual(acknowledgments(), [60, 60]);
+  assert.equal(
+    body.getAttribute("style"),
+    "color:red;color:blue;scroll-behavior:auto!important",
+  );
+
+  // A numeric-only window and an inner target without scrollTo.
+  const legacy = runTwinBridge();
+  const target = { localName: "div" };
+  legacy.document.body.firstElementChild = target;
+  legacy.hear({
+    type: "cp-plan-restore",
+    scroll: { x: 3, y: 14, inner: [{ path: [0], top: 27, left: 5 }] },
+  });
+  assert.deepEqual(legacy.scrolled, [[3, 14]]);
+  assert.deepEqual([target.scrollLeft, target.scrollTop], [5, 27]);
 });
 
 test("the bridge says its DOM only once the canvas asks, then restores state and replays a tap, saying each (#30016)", () => {
