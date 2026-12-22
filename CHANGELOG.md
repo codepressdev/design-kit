@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.35.0
+
+### Minor Changes
+
+- b4e2eb3: The canvas exports the page picture format: `encodePagePicture`, `parsePagePicture` and `pagePictureForScheme`, with their types. One file holds a page at one size and color scheme, cut into WebP tiles, so a reader can decode only the tiles near the view. The header also has measurements of each font the page uses but does not embed, so a device with other fonts can tell that the live page would look different.
+
 ## 0.34.2
 
 ### Patch Changes
