@@ -1047,6 +1047,8 @@ export function useNativeScrollPan<M extends PanZoomMetrics>({
   const metricsRef = useRef(metrics);
   metricsRef.current = metrics;
   const settledScrollRef = useRef<PanZoomScroll | null>(null);
+  // Where the viewport stood once the committed view had set its scroll.
+  const appliedScrollRef = useRef<PanZoomScroll | null>(null);
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onTouchScroll = (viewport: HTMLElement) => {
     const at = { left: viewport.scrollLeft, top: viewport.scrollTop };
@@ -1082,9 +1084,19 @@ export function useNativeScrollPan<M extends PanZoomMetrics>({
       // Off a touch screen the canvas never scrolls; its view holds the pan.
       viewport.scrollTop = 0;
       viewport.scrollLeft = 0;
+      appliedScrollRef.current = null;
       return;
     }
     const m = metricsRef.current;
+    // The scroll event of this effect's own `scrollTo` comes a frame after
+    // it, and a view queued before it came but committed after it arrives
+    // here with that event pending. It says where the last view put the
+    // scroll, not where the canvas is to go: taken as a scroll still to be
+    // taken in, it would put the new view back (and the settle timer after
+    // it), and the new view would never be drawn.
+    const applied = appliedScrollRef.current;
+    if (applied && near(pendingScroll.current, applied))
+      pendingScroll.current = null;
     // A scroll the view has not taken in yet still stands.
     const current = pendingScroll.current
       ? ops.viewAtScroll(view, m, pendingScroll.current)
@@ -1093,8 +1105,17 @@ export function useNativeScrollPan<M extends PanZoomMetrics>({
     const settledAt = settledScrollRef.current;
     settledScrollRef.current = null;
     const now = { left: viewport.scrollLeft, top: viewport.scrollTop };
-    if (near(settledAt, want) || near(now, want)) return;
-    viewport.scrollTo({ left: want.left, top: want.top, behavior: "instant" });
+    if (!(near(settledAt, want) || near(now, want)))
+      viewport.scrollTo({
+        left: want.left,
+        top: want.top,
+        behavior: "instant",
+      });
+    // Read back, not `want`: a scroll is held at the content's end.
+    appliedScrollRef.current = {
+      left: viewport.scrollLeft,
+      top: viewport.scrollTop,
+    };
   }, [viewportRef, ops, view, scale, touch, pendingScroll]);
 
   return (viewport) => {

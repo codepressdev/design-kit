@@ -1856,15 +1856,11 @@ test("WebKit touch: a twin just panned into view from where it was not drawn (co
     const from = (await boxOf("b")).y;
     // Panned into view and tapped at once: as soon as the canvas has laid
     // b out there (polled by message, so before its next frame is drawn),
-    // on its field, 100 × 36 page px into its box. The wait is a span of
-    // time, not a count of turns: a message turn is only microseconds, so a
-    // count ran out in a few milliseconds when a loaded runner was slow to
-    // commit the view, and "b moved into view" failed with no move to blame.
+    // on its field, 100 × 36 page px into its box.
     await view(inView);
     const tapAt = await page.evaluate(
       async ([from, scale]) => {
-        const until = performance.now() + 10_000;
-        while (performance.now() < until) {
+        for (let n = 0; n < 500; n += 1) {
           const box = document
             .querySelector('[data-page-key="b"]')
             .getBoundingClientRect();
@@ -1897,6 +1893,93 @@ test("WebKit touch: a twin just panned into view from where it was not drawn (co
       null,
       { timeout: 5_000 },
     );
+  } finally {
+    await browser.close();
+  }
+});
+
+// On a touch screen the canvas pans by its scroll, and a view sets that scroll
+// with `scrollTo`, whose scroll event comes a frame later. A view queued before
+// that event came, but committed after it, was put back by it: the page stayed
+// where the first view had left it. Chromium shows it as well as WebKit; here
+// the second view is queued from the event's own capture, before the canvas
+// hears it, so it is the one order the race takes, not a matter of timing.
+test("Chromium touch: a view queued before the scroll event of the previous view's own scroll is drawn, and that event does not put it back", async () => {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+    });
+    const page = await context.newPage();
+    const scale = 0.4;
+    await mount(page, {
+      touch: true,
+      pages: [
+        {
+          key: "a",
+          title: "A",
+          html: TOGGLE,
+          viewport: { width: 300, height: 300 },
+          placement: { x: 0, y: 0 },
+        },
+        {
+          key: "b",
+          title: "B",
+          html: COUNTER,
+          viewport: { width: 300, height: 300 },
+          placement: { x: 0, y: 3700 },
+        },
+      ],
+    });
+    const view = (y) =>
+      page.evaluate(
+        ([s, y]) =>
+          window.__view.update(() => ({ fit: false, scale: s, x: 10, y })),
+        [scale, y],
+      );
+    await view(10);
+    await page.waitForSelector(
+      `[data-testid="plan-canvas"][data-scale="${scale}"]`,
+    );
+    const top = () =>
+      page.evaluate(
+        () =>
+          document.querySelector('[data-page-key="b"]').getBoundingClientRect()
+            .y,
+      );
+    const offscreen = await top();
+    assert.ok(offscreen > 844, "b starts below the screen");
+    // The first scroll that moves the canvas queues the view that shows b.
+    await page.evaluate(
+      ([scale, inView]) => {
+        const canvas = document.querySelector('[data-testid="plan-canvas"]');
+        const from = canvas.scrollTop;
+        const queue = () => {
+          if (canvas.scrollTop === from) return;
+          canvas.removeEventListener("scroll", queue, true);
+          window.__view.update(() => ({ fit: false, scale, x: 10, y: inView }));
+        };
+        canvas.addEventListener("scroll", queue, true);
+      },
+      [scale, -980],
+    );
+    await view(-280);
+    const onScreen = () =>
+      page.waitForFunction(
+        () =>
+          document.querySelector('[data-page-key="b"]').getBoundingClientRect()
+            .y < window.innerHeight,
+        null,
+        { timeout: 5_000 },
+      );
+    await onScreen();
+    // And it stays: the scroll's own settling, 150 ms on, does not take the
+    // canvas back to the first view.
+    await page.waitForSelector(
+      '[data-testid="plan-canvas"][data-settled="true"]',
+    );
+    await onScreen();
   } finally {
     await browser.close();
   }
