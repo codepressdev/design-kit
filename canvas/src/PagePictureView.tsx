@@ -11,6 +11,7 @@ import {
 } from "react";
 import type { CanvasRect } from "./canvasModel.ts";
 import type { PagePicture, PagePictureField } from "./pagePicture.ts";
+import { cx } from "./parts.tsx";
 import {
   pictureBand,
   pictureDistance,
@@ -298,6 +299,9 @@ export interface PagePictureViewProps extends Omit<
   covered?: boolean;
   /** The paper under a page that paints no background of its own. */
   paper?: string;
+  /** Its page may be dark and the canvas knows no paper for it: it stands on
+   *  the placeholder's. */
+  undrawn?: boolean;
   /** The page is drawn under it another way, and shows until its tiles do. */
   overPage?: boolean;
   /** What a page near the view shows while its first tiles are long in
@@ -328,6 +332,7 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
       drawn,
       covered = false,
       paper,
+      undrawn = false,
       overPage = false,
       waiting,
       onReady,
@@ -362,6 +367,8 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
     const calls = useRef({ onReady, onFail });
     calls.current = { onReady, onFail };
     const drawnNow = shown !== null;
+    // Nothing of its own hides the page under it before its tiles do.
+    const bare = overPage && !drawnNow;
     useEffect(() => {
       calls.current.onReady?.(drawnNow);
     }, [drawnNow]);
@@ -375,12 +382,16 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
         // Far from the view it is no stop for the keyboard.
         tabIndex={near ? rest.tabIndex : undefined}
         ref={ref}
-        className={className ? `cpc-picture ${className}` : "cpc-picture"}
+        className={cx(
+          "cpc-picture",
+          undrawn && !bare && "cpc-undrawn",
+          className,
+        )}
         style={{
           ...style,
           width: box.width * drawn,
           height: box.height * drawn,
-          backgroundColor: overPage && !shown ? undefined : paper,
+          backgroundColor: bare ? undefined : paper,
           visibility: covered ? "hidden" : undefined,
         }}
       >

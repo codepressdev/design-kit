@@ -869,6 +869,11 @@ button.cpc-label-title:focus-visible {
 .cpc-canvas--touch .cpc-twin {
   content-visibility: auto;
 }
+/* Not while its field is typed in: WebKit loses the caret in it when its
+   content may be skipped again, and what is typed goes before the rest. */
+.cpc-canvas--touch .cpc-twin[data-text-proxy] {
+  content-visibility: visible;
+}
 
 /* #33478: a page drawn from its picture, where its twin would be. No layer
    hints: a layer for each page costs more than its tiles. */

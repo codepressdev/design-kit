@@ -127,6 +127,7 @@ import {
   planReplayTap,
   planRestore,
   type PlanDomSnapshot,
+  type PlanField,
   type PlanKitStates,
   type PlanScrollState,
 } from "./planBridge.ts";
@@ -1182,12 +1183,27 @@ export function PlanCanvas({
   // goes. A page's window losing the focus is not that: the person may have
   // gone to another app with their input still open in it.
   const [frameFocus, setFrameFocus] = useState<string | null>(null);
-  const onFrameFocus = useCallback((id: string, focused: boolean) => {
-    if (focused) unusedFrame.current = null;
-    setFrameFocus((current) =>
-      focused ? id : current === id ? null : current,
-    );
-  }, []);
+  // #33634: whether that focus is in a field that takes text, as the page
+  // said (undefined: its bridge does not say).
+  const frameTyping = useRef<{ id: string; typing?: boolean } | null>(null);
+  const onFrameFocus = useCallback(
+    (id: string, focused: boolean | null, typing?: boolean) => {
+      if (focused === null) {
+        // Still the last page used: only what it says of its fields is news.
+        if (frameTyping.current?.id === id)
+          frameTyping.current = { id, typing };
+        return;
+      }
+      if (focused) {
+        unusedFrame.current = null;
+        frameTyping.current = { id, typing };
+      } else if (frameTyping.current?.id === id) frameTyping.current = null;
+      setFrameFocus((current) =>
+        focused ? id : current === id ? null : current,
+      );
+    },
+    [],
+  );
   useEffect(() => {
     // Focus moving between frames: the document's focusin on the frame.
     const onFocusIn = (event: FocusEvent) => {
@@ -2133,6 +2149,12 @@ export function PlanCanvas({
     (page: PlanCanvasPage, change: PlanKitStateChange) => {
       unusedFrame.current = null;
       setDeferredPage(null);
+      const memory = pageMemory.get(pageSizeKey(page.key, page.viewport));
+      if (memory && change.group === null && change.state === null) {
+        memory.fields = null;
+        // A page with no HTML here keeps its snapshot, with the fields in it.
+        memory.fieldsLost = true;
+      }
       setSnapshots((current) => {
         const known = current[page.key];
         // Reset of the whole page: its twin is its HTML as written again,
@@ -2177,7 +2199,7 @@ export function PlanCanvas({
         };
       });
     },
-    [],
+    [pageMemory],
   );
   const twinHtml = pages.map((page) => {
     if (page.html === undefined) return null;
@@ -2548,15 +2570,29 @@ export function PlanCanvas({
     halo: string[];
   }>({ hovered: null, halo: [] });
   // #33478: a mouse resting on a page of a touch layout reaches for it, but
-  // not while the focus is in another page's frame, or in the field that
-  // stands in for one: someone may be typing there, and one page is live.
+  // not while someone may be typing in another: one page is live. That is the
+  // focus in the field that stands in for a page's own, or in a frame, unless
+  // its page says that no field there has it (#33634).
   const onTwinHover = useCallback(
     (id: string) => {
       const active = document.activeElement;
-      const typing =
-        active instanceof HTMLIFrameElement ||
-        active?.closest("[data-text-proxy]");
-      if (typing && viewportRef.current?.contains(active)) return;
+      if (active && viewportRef.current?.contains(active)) {
+        if (active.closest("[data-text-proxy]")) return;
+        if (active instanceof HTMLIFrameElement) {
+          const holder = active.closest<HTMLElement>(
+            "[data-page-key], [data-frame-key]",
+          )?.dataset;
+          const key = holder?.pageKey ?? holder?.frameKey;
+          const page = pagesRef.current.find((each) => each.key === key);
+          const said = frameTyping.current;
+          if (
+            !page ||
+            said?.id !== (page.id ?? page.key) ||
+            said.typing !== false
+          )
+            return;
+        }
+      }
       noteUse(id);
     },
     [noteUse],
@@ -4045,6 +4081,13 @@ interface PageMemory {
   kitState: string | null;
   /** Its toolbar has the focus or an open menu. */
   toolbarHeld: boolean;
+  /** The fields the person changed in it (#33634), and the key of the HTML
+   *  they were changed in: given back to no other. Kept here too, as the
+   *  canvas drops a page's DOM when its host lets the HTML go. */
+  fields: { of: string; list: PlanField[] } | null;
+  /** None are given back until the page says them again: it was reset, or
+   *  can't say them. */
+  fieldsLost: boolean;
 }
 
 const newPageMemory = (
@@ -4062,6 +4105,8 @@ const newPageMemory = (
   paper: null,
   kitState: null,
   toolbarHeld: false,
+  fields: null,
+  fieldsLost: false,
 });
 
 /** Whether a page may be out of the document: one whose HTML the canvas has,
@@ -4137,6 +4182,15 @@ const frameSizeHeld = (
 ): number | null =>
   frameSizedAt !== null && sizedHtml === sizedHtmlKey(html)
     ? frameSizedAt
+    : null;
+
+/** The fields the person changed in this very HTML (#33634). */
+const fieldsHeld = (
+  { fields }: PageMemory,
+  html: PlanCanvasPage["html"],
+): PlanField[] | null =>
+  fields && typeof html === "string" && fields.of === planHtmlKey(html)
+    ? fields.list
     : null;
 
 /** A listing: the same height listed for new content is a new one. */
@@ -4267,9 +4321,9 @@ function CanvasPage({
   /** #30016: its Static Twin, drawn under its frame (and in its place when
    *  it has none): the HTML or snapshot, and the snapshot's scroll. */
   twin?: { html: string; scroll: PlanScrollState | null } | null;
-  /** #30016: what a new frame of this page is given back: the kit's parts
-   *  and the scroll its last frame had. */
-  restore?: { kitStates: PlanKitStates; scroll: PlanScrollState } | null;
+  /** #30016: what a new frame of this page is given back: the kit's parts,
+   *  the scroll and the changed fields (#33634) its last frame had. */
+  restore?: Pick<PlanDomSnapshot, "kitStates" | "scroll" | "fields"> | null;
   /** #30658: its state groups as its twin's HTML shows them: its strip's,
    *  until its frame says its own. */
   kitGroups?: PlanKitGroup[] | null;
@@ -4317,9 +4371,14 @@ function CanvasPage({
   onTwinReach?: (id: string) => void;
   onTwinHover?: (id: string) => void;
   /** #30016: its frame's page said its window gained the focus (`true`), or
-   *  its frame went (`false`). A page's window losing the focus is not
-   *  passed on: that may be to another app. */
-  onFrameFocus?: (id: string, focused: boolean) => void;
+   *  its frame went (`false`). Null: that window lost it, maybe to another
+   *  app, so the page keeps its place. `typing`: a field that takes text has
+   *  the focus in the page (#33634). */
+  onFrameFocus?: (
+    id: string,
+    focused: boolean | null,
+    typing?: boolean,
+  ) => void;
   /** #30016: where the pointer is (client px of the canvas's window), from a
    *  wheel or gesture its frame's page forwarded: the canvas hears no
    *  pointermove of its own while the pointer is over a frame. */
@@ -4700,6 +4759,11 @@ function CanvasPage({
   }
   const twinStandsInRef = useRef(false);
   htmlRef.current = page.html;
+  // The HTML its frame's bridge was started with. A `srcdoc` frame takes new
+  // HTML in place, so what it says of its fields is of that one only
+  // (#33634). A frame with an address is a new one for a new page, whose
+  // text the host may hear of later.
+  const bridgedHtml = useRef(page.html);
   // #30096: in WebKit, a first tap on a text field in its twin focuses the
   // twin's own field (the proxy) inside the tap, and the person types there
   // over the frame's field until it ends.
@@ -4711,6 +4775,7 @@ function CanvasPage({
     mounted,
     gestures,
     loadMs: stillLoadingMs,
+    held: () => fieldsHeld(memory, htmlRef.current),
     onFocus: () => onFrameFocusRef.current?.(pressIdRef.current, true),
     // A Tab moved it to another field: said to the frame as after a tap.
     onRestart: () => readyProxy(),
@@ -4751,10 +4816,15 @@ function CanvasPage({
     const target = frameRef.current?.contentWindow;
     if (!engineRef.current || bridgeSent.current || !target) return;
     bridgeSent.current = true;
-    target.postMessage(planCapture(!!unusedFrame && !bakingRef.current), "*");
+    bridgedHtml.current = htmlRef.current;
     const saved = restoreRef.current;
     const clip = clipRef.current;
-    if (saved || clip) {
+    const fields = memory.fieldsLost
+      ? null
+      : (saved?.fields ?? fieldsHeld(memory, htmlRef.current));
+    // Before it is asked for its DOM: the first one it says would otherwise be
+    // that of a page nobody used, and replace all this (#33634).
+    if (saved || clip || fields) {
       const scroll = saved?.scroll ?? { x: 0, y: 0, inner: [] };
       if (clip) clipOwnsScroll.current = true;
       restoresOut.current += 1;
@@ -4762,14 +4832,16 @@ function CanvasPage({
         planRestore({
           kitStates: saved?.kitStates ?? EMPTY_KIT_STATES,
           scroll: clip ? { ...scroll, y: clip.top } : scroll,
+          fields,
         }),
         "*",
       );
       setAwaitRestore(true);
     }
+    target.postMessage(planCapture(!!unusedFrame && !bakingRef.current), "*");
     sendTap();
     readyProxy();
-  }, [sendTap, readyProxy, unusedFrame]);
+  }, [sendTap, readyProxy, unusedFrame, memory]);
   // A clipped frame moved to the part of the page tapped scrolls there; a
   // frame no longer clipped (zoomed past the clip, or a larger budget) has
   // its page scrolled back, at once, to where it was before it went live.
@@ -4920,6 +4992,11 @@ function CanvasPage({
         }
         return;
       }
+      if (message.type === "fields-lost") {
+        memory.fields = null;
+        memory.fieldsLost = true;
+        return;
+      }
       if (message.type === "dom-snapshot") {
         // Said while the clip owns the frame's scroll (above): the twin
         // around it, and the frame once let go, keep the page's own scroll.
@@ -4927,9 +5004,15 @@ function CanvasPage({
           const effectiveScroll = clipOwnsScroll.current
             ? { ...message.scroll, y: ownScroll().y }
             : message.scroll;
-          const snapshot = clipOwnsScroll.current
-            ? { ...message, scroll: effectiveScroll }
-            : message;
+          const fieldsOf = frameRef.current?.hasAttribute("srcdoc")
+            ? bridgedHtml.current
+            : htmlRef.current;
+          const { fields, ...said } = message;
+          const snapshot = {
+            ...said,
+            scroll: effectiveScroll,
+            ...(fields && fieldsOf === htmlRef.current && { fields }),
+          };
           const kitKey = JSON.stringify(message.kitStates);
           const first = firstSnapshotRef.current;
           const kitChanged = first !== null && first.kitStates !== kitKey;
@@ -4943,8 +5026,14 @@ function CanvasPage({
             effectiveScroll.x !== 0 ||
             effectiveScroll.y !== 0 ||
             effectiveScroll.inner.length > 0;
-          if (kitChanged || hasScroll) interactedRef.current = true;
+          if (kitChanged || hasScroll || snapshot.fields)
+            interactedRef.current = true;
           const sourceHtml = htmlRef.current;
+          memory.fieldsLost = false;
+          memory.fields =
+            fields && typeof fieldsOf === "string"
+              ? { of: planHtmlKey(fieldsOf), list: fields }
+              : null;
           const scriptOnly =
             typeof sourceHtml === "string" && scriptOnlyOf(sourceHtml);
           const useHtml =
@@ -5002,8 +5091,8 @@ function CanvasPage({
           interactedRef.current = true;
           if (shownRef.current) usedRef.current = true;
           proxyRef.current.frameUsed();
-          onFrameFocusRef.current?.(pressId, true);
-        }
+          onFrameFocusRef.current?.(pressId, true, message.typing);
+        } else onFrameFocusRef.current?.(pressId, null, message.typing);
         return;
       }
       if (message.type === "replayed") {
@@ -5831,7 +5920,7 @@ function CanvasPage({
           box={{ x: at.x, y: at.y, width, height }}
           drawn={laid}
           covered={twinCovered}
-          className={!paper && !twinSeen ? "cpc-undrawn" : undefined}
+          undrawn={!paper && !twinSeen}
           paper={twinSeen ? undefined : paper}
           overPage={twinShown}
           onReady={(ready) => onPictureReady?.(pressId, ready)}

@@ -46,6 +46,7 @@ import {
   PLAN_PROXY_LOOK,
   type PlanProxyDrawn,
   type PlanProxyEndKey,
+  type PlanField,
   type PlanProxyLook,
   type PlanProxyState,
 } from "./planBridge.ts";
@@ -541,6 +542,35 @@ export interface TwinTextProxy {
   frameUsed: () => void;
 }
 
+/** The text the person left in the field at that path, if it is that kind of
+ *  field (the bridge's `fieldKind`) in a page with as many (its `FIELDS`). */
+function heldValue(
+  fields: readonly PlanField[] | null,
+  body: Element,
+  path: readonly number[],
+  control: HTMLInputElement | HTMLTextAreaElement,
+): string | undefined {
+  const at = path.join();
+  const tag = control.localName.toUpperCase();
+  const type = tag === "INPUT" ? control.type : "";
+  const names = ["name", "id", "placeholder"]
+    .map((name) => control.getAttribute(name) ?? "")
+    .join("|");
+  const kind = `${tag}:${type}:${names}`;
+  const of = callOwn(
+    body,
+    "querySelectorAll",
+    "input, textarea, select, [contenteditable]",
+  ).length;
+  const value = fields?.find(
+    (field) =>
+      field.kind === kind.slice(0, 200) &&
+      field.of === of &&
+      field.path.join() === at,
+  )?.value;
+  return typeof value === "string" ? value : undefined;
+}
+
 /**
  * The proxy field of one page (`CanvasPage`): `enabled` where the canvas
  * needs one (WebKit, a page in the twin engine).
@@ -552,6 +582,7 @@ export function useTwinTextProxy({
   mounted,
   gestures,
   loadMs,
+  held = () => null,
   onFocus,
   onRestart = () => {},
 }: {
@@ -562,6 +593,9 @@ export function useTwinTextProxy({
   gestures: PlanGestureBus | null;
   /** How long the frame may take to be heard before the proxy gives up. */
   loadMs: number;
+  /** The fields the person changed in the page, which its frame is given back
+   *  (#33634): its twin may be a copy from before. */
+  held?: () => readonly PlanField[] | null;
   /** The proxy took the focus: its page holds it, as a focused frame does. */
   onFocus: () => void;
   /** A Tab moved the proxy to another field: say it to the frame, as
@@ -574,6 +608,8 @@ export function useTwinTextProxy({
   const [hole, setHole] = useState<string | undefined>(undefined);
   const showingRef = useRef(showing);
   showingRef.current = showing;
+  const heldRef = useRef(held);
+  heldRef.current = held;
   const onFocusRef = useRef(onFocus);
   onFocusRef.current = onFocus;
   const onRestartRef = useRef(onRestart);
@@ -826,6 +862,12 @@ export function useTwinTextProxy({
       // One proxy at a time: a tap on another field ends the last.
       endRef.current(true);
       finish();
+      // A copy with none of the person's text yet (#33634).
+      if (!picture && body && editsValue(control)) {
+        const typed = heldValue(heldRef.current(), body, path, control);
+        if (typed !== undefined && control.value === control.defaultValue)
+          setProxyValue(control, typed);
+      }
       // Its neighbours' look before the focus: what the focus changes shows
       // through the hole too.
       const around = picture ? [] : lookAround(control);

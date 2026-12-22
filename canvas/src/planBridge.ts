@@ -511,7 +511,9 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   function onClick(event) {
     // Any click in the page is a press on it (#25494): the host ends a
     // linked page's mark when another page is clicked.
-    // A click intercepted by the wheel latch already pressed its page box.
+    // A click intercepted by the wheel latch already pressed its page box, and
+    // a checkbox given back (\`giveField\`) is no press.
+    if (givingBack) return;
     if (!replayingLiveClick) post({ type: "cp-plan-press" });
     var target = event.target;
     if (target && target.nodeType === 3) target = target.parentElement;
@@ -594,6 +596,11 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   // listeners run first (this one is on the window, bubbling).
   function onSubmit(event) {
     if (!event.defaultPrevented) event.preventDefault();
+  }
+  // Nor does a page submit because its fields were given back (\`giveBack\`).
+  function holdSubmit(event) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
   }
   // E toggles Edit in the host (#22274): a plain E the page left alone, not
   // typed into a field.
@@ -719,6 +726,8 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
         if (Object.prototype.hasOwnProperty.call(kitBoot, name) &&
           (!group || group === name)) kitShow(name, kitBoot[name]);
     }
+    // The kit's own reset puts every field back too.
+    if (done && !group) { byHand = []; owed = []; }
     kitSay();
     used();
   }
@@ -743,16 +752,21 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   var SETTLE_QUIET = 800, SETTLE_MAX = 1800;
   var SKIP = { script: 1, style: 1, link: 1, meta: 1, noscript: 1, template: 1,
     iframe: 1, frame: 1, object: 1, embed: 1, applet: 1, base: 1, title: 1 };
+  // \`node[name]\` as the browser has it: a form answers for its fields by
+  // their names first (\`<input name="parentElement">\`).
+  function own(node, name) {
+    return Reflect.get(Object.getPrototypeOf(node), name, node);
+  }
   function kidsOf(el) {
     var out = [];
-    for (var c = el.firstElementChild; c; c = c.nextElementSibling)
-      if (!SKIP[String(c.localName).toLowerCase()]) out.push(c);
+    for (var c = own(el, "firstElementChild"); c; c = own(c, "nextElementSibling"))
+      if (!SKIP[String(own(c, "localName")).toLowerCase()]) out.push(c);
     return out;
   }
   function pathOf(el) {
     var body = document.body, path = [];
     while (el && el !== body) {
-      var up = el.parentElement;
+      var up = own(el, "parentElement");
       if (!up) return null;
       var at = kidsOf(up).indexOf(el);
       if (at < 0) return null;
@@ -795,6 +809,258 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       }
     }
     return { x: window.scrollX || 0, y: window.scrollY || 0, inner: inner };
+  }
+  // ---- The fields the person changed (#33634) ---------------------------
+  // Said with each snapshot, in document order, and given back to a new frame
+  // of the page by \`restore\`: what a person typed or chose here or in the
+  // canvas's proxy, with the value the field has now. What a script filled is
+  // the script's to fill again. \`byHand\`: each such field, its place now, for
+  // a page that draws it anew, and where it was when the person first changed
+  // it (\`first\`), which is where it is given back. \`owed\`: those given to
+  // this frame, until the page settles.
+  var FIELDS = "input, textarea, select, [contenteditable]", MAX_FIELDS = 500;
+  var byHand = [], owed = [], givingBack = false, personActs = false,
+    fieldsActed = false;
+  // Fields seen as a password: shown as text, one still is one.
+  var secrets = window.WeakSet ? new window.WeakSet() : null;
+  function noteSecrets() {
+    var list = secrets ? document.querySelectorAll("input[type=password]") : [];
+    for (var n = 0; n < list.length; n++) secrets.add(list[n]);
+  }
+  function checks(el) {
+    return el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio");
+  }
+  // What a field is, so that its value is never put in another: null for one
+  // that is not kept (a password, a file, a slider), and for a form, which
+  // answers for its fields in place of its own text.
+  function fieldKind(el) {
+    var tag = own(el, "tagName");
+    if (tag === "FORM") return null;
+    if (secrets && secrets.has(el)) return null;
+    if (tag === "INPUT" ? el.type === "password" || !(checks(el) || takesText(el)) :
+      tag !== "SELECT" && !takesText(el)) return null;
+    return (tag + ":" + (tag === "INPUT" ? el.type : "") + ":" +
+      ["name", "id", "placeholder"].map(function (name) {
+        return own(el, "getAttribute").call(el, name) || "";
+      }).join("|")).slice(0, 200);
+  }
+  function fieldValue(el) {
+    if (checks(el)) return el.checked;
+    if (own(el, "tagName") !== "SELECT") return proxyValue(el);
+    var chosen = [];
+    for (var n = 0; n < el.options.length; n++)
+      if (el.options[n].selected) chosen.push(el.options[n].value);
+    return chosen;
+  }
+  function fieldCount() { return document.querySelectorAll(FIELDS).length; }
+  function samePlace(a, b) {
+    return a.kind === b.kind && sameValue(a.path, b.path);
+  }
+  function heldByHand(el) {
+    return byHand.filter(function (held) { return held.el === el; })[0];
+  }
+  // A field now at the place of one the page took out stands for it.
+  function holdByHand(el, place, value, first) {
+    var held = heldByHand(el);
+    byHand = byHand.filter(function (held) {
+      return held.el !== el && (pathOf(held.el) || !samePlace(held.place, place));
+    });
+    byHand.push({ el: el, place: place, value: value, there: true,
+      first: first || (held ? held.first : place) });
+  }
+  // A page may draw its fields anew when one changes: the field there right
+  // after, with the same value, is that field. Any other, or one there later,
+  // may be its neighbor. \`noteHeld\` before the page hears of the change,
+  // \`followHeld\` once it has.
+  function noteHeld() {
+    byHand.forEach(function (held) {
+      held.there = own(held.el, "isConnected");
+      if (held.there) held.value = fieldValue(held.el);
+    });
+  }
+  function followHeld() {
+    byHand.forEach(function (held) {
+      if (!held.there || own(held.el, "isConnected")) return;
+      var anew = fieldFor(held.place);
+      if (!anew || heldByHand(anew) || !sameValue(fieldValue(anew), held.value))
+        return;
+      owed.forEach(function (field) {
+        if (field.el === held.el) field.el = anew;
+      });
+      held.el = anew;
+    });
+  }
+  // What the person does now stands: nothing older goes in that field.
+  function changedByHand(el) {
+    var place = { path: pathOf(el), kind: fieldKind(el), nth: Array.prototype
+      .indexOf.call(document.querySelectorAll(FIELDS), el), of: fieldCount() };
+    holdByHand(el, place, fieldValue(el));
+    noteHeld();
+    owed = owed.filter(function (field) {
+      return field.el !== el && !samePlace(field, place);
+    });
+  }
+  // A click a script makes changes a checkbox as a person's does, trusted
+  // events and all: only one made while the person's own act is handled counts.
+  function onPersonAct(event) {
+    if (!event.isTrusted) return;
+    noteSecrets();
+    personActs = true;
+    noteHeld();
+    var stand = letStand();
+    setTimeout(function () {
+      personActs = false;
+      followHeld();
+      stand();
+      giveBack();
+    }, 0);
+  }
+  function onPersonInput(event) {
+    var el = event.target;
+    if (givingBack || !event.isTrusted || !el || el.nodeType !== 1) return;
+    if (checks(el) && !personActs) return;
+    if (!fieldKind(el)) return;
+    if (own(el, "tagName") !== "SELECT" && !editsValue(el))
+      for (var up = own(el, "parentElement"); up && own(up, "isContentEditable");
+        up = own(up, "parentElement")) el = up;
+    changedByHand(el);
+    var done = event.type === "change";
+    // Once the page's own listeners have run; a change is its last word on
+    // that field.
+    setTimeout(function () {
+      followHeld();
+      if (done) snapshotWaiting();
+    }, 0);
+  }
+  // What waits for the debounce is said at once: the person has left the
+  // field, or the page, and may use another right after.
+  function snapshotWaiting() {
+    if (capture.armed && capture.timer !== null) snapshotNow();
+  }
+  function changedFields() {
+    var all = Array.prototype.slice.call(document.querySelectorAll(FIELDS));
+    var out = [];
+    all.forEach(function (el, nth) {
+      var held = heldByHand(el), path = held && pathOf(el), kind = fieldKind(el);
+      if (!path || !path.length || !kind) return;
+      held.place = { path: path, kind: kind, nth: nth, of: all.length };
+      held.said = fieldValue(el);
+      var first = held.first;
+      out.push({ path: first.path, kind: first.kind, nth: first.nth,
+        of: first.of, value: held.said });
+    });
+    owed.forEach(function (field) {
+      if (!field.el || !own(field.el, "isConnected"))
+        out.push({ path: field.path, kind: field.kind,
+        nth: field.nth, of: field.of, value: field.value });
+    });
+    return out.slice(0, MAX_FIELDS);
+  }
+  // The field at that path, and only if it is the same kind of field, with as
+  // many fields before it and in the page as it had.
+  function fieldFor(field) {
+    var el = field.path && field.path.length ? atPath(field.path) : null;
+    return el && fieldKind(el) === field.kind && fieldCount() === field.of &&
+      document.querySelectorAll(FIELDS)[field.nth] === el ? el : null;
+  }
+  function sameValue(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+  // Puts a value in a field as typing or choosing does, with the events those
+  // make. False: the field can't take it yet. \`again\`: it was given before,
+  // so a choice that holds it already is not made twice; a text is only said
+  // once more, as each key typed says it.
+  function giveField(el, value, again) {
+    var select = own(el, "tagName") === "SELECT", changed = true;
+    if (el.disabled === true || el.readOnly === true) return false;
+    if (again && sameValue(fieldValue(el), value)) {
+      if (!select && !checks(el)) proxyInputEvent(el, "insertText", String(value));
+      return true;
+    }
+    if (select) {
+      var options = Array.prototype.slice.call(el.options);
+      var left = Array.isArray(value) ? value.slice() : [];
+      var picks = options.filter(function (option) {
+        var at = left.indexOf(option.value);
+        if (at >= 0) left.splice(at, 1);
+        return at >= 0;
+      });
+      if (left.length) return false;
+      if (!picks.length) el.selectedIndex = -1;
+      options.forEach(function (option) {
+        option.selected = picks.indexOf(option) >= 0;
+      });
+    } else if (checks(el)) {
+      // The click itself makes the events, and is what frameworks listen to.
+      // One that holds the value (a radio button another took the choice
+      // from) gets none: the browser says nothing there either.
+      if (el.checked !== value && (value || el.type === "checkbox")) el.click();
+      return true;
+    } else if (editsValue(el)) setProxyValue(el, String(value));
+    else {
+      // An editor that writes its own DOM is left as it loaded.
+      if (!proxyAllows(el, "insertText", "")) return true;
+      if (proxyValue(el) !== value) setProxyValue(el, String(value));
+      changed = false;
+    }
+    proxyInputEvent(el, "insertText", select ? null : String(value));
+    if (changed) el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+  // What the person's act changes stands: it is not given again. Taken
+  // before the act, called after it. A radio button is let go before its
+  // group's click is heard. An act that adds or takes out fields ends it all:
+  // whose a value is can't be told from then on.
+  function letStand() {
+    fieldsActed = true;
+    var list = owed, count = fieldCount(), was = owed.map(function (field) {
+      return field.el && fieldValue(field.el);
+    });
+    return function () {
+      if (fieldCount() !== count) owed = [];
+      owed = owed.filter(function (field) {
+        var at = list.indexOf(field), el = field.el;
+        if (!el || at < 0) return true;
+        var now = own(el, "isConnected") ? fieldValue(el) : null;
+        return now !== null && sameValue(now, was[at]) &&
+          (el.type !== "radio" || now === field.value);
+      });
+    };
+  }
+  // Each is given as soon as the page is as it was when the person typed, and
+  // stays with the field it went to. Owed until the page settles: one a script
+  // draws anew is given again, unless the person acted here (\`fieldsActed\`: it may
+  // be another field, drawn for that act), and one given before the page loaded
+  // is looked at again after (\`again\`), as the page's load listeners may have
+  // filled it, or only then listen to it. In document order, so what one brings
+  // into the page is there for the next.
+  var MAX_GIVEN = 4;
+  function giveBack(again) {
+    if (givingBack || personActs || !owed.length) return;
+    givingBack = true;
+    window.addEventListener("submit", holdSubmit, true);
+    owed = owed.filter(function (field) {
+      var was = field.el, here = was && own(was, "isConnected");
+      if (here && (!again || field.loaded)) return true;
+      if (here ? fieldKind(was) !== field.kind : was && fieldsActed) return false;
+      try {
+        var el = here ? was : fieldFor(field);
+        if (!el) return true;
+        // The person was there first.
+        if (el !== was && heldByHand(el)) return false;
+        noteHeld();
+        // One drawn anew with its value hears nothing of it.
+        if (!(was && !here && sameValue(fieldValue(el), field.value)) &&
+          !giveField(el, field.value, here)) return true;
+        field.el = el;
+        field.loaded = again;
+        field.given = (field.given || 0) + 1;
+        holdByHand(el, field, field.value, field);
+        followHeld();
+      } catch (error) { return false; }
+      return field.given < MAX_GIVEN;
+    });
+    window.removeEventListener("submit", holdSubmit, true);
+    givingBack = false;
+    setTimeout(followHeld, 0);
   }
   function reflect(live, copy, swaps) {
     var name = String(live.localName).toLowerCase();
@@ -932,10 +1198,17 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     capture.first = 0;
     if (nested || !capture.armed) return;
     var html;
-    try { html = serialize(); } catch (error) { return; }
-    if (!html || html.length > SNAPSHOT_MAX) return;
-    var states = kitStates(), scroll = scrolls();
-    var key = html + JSON.stringify(states) + JSON.stringify(scroll) +
+    try { html = serialize(); } catch (error) {}
+    // What it said last is older than what the fields hold now (#33634).
+    if (!html || html.length > SNAPSHOT_MAX) {
+      if (capture.last !== "lost") post({ type: "cp-plan-fields-lost" });
+      capture.last = "lost";
+      return;
+    }
+    var states = kitStates(), scroll = scrolls(), fields = "[]";
+    try { fields = JSON.stringify(changedFields()); } catch (error) {}
+    var hasFields = fields !== "[]" && html.length + fields.length <= SNAPSHOT_MAX;
+    var key = html + JSON.stringify(states) + JSON.stringify(scroll) + fields +
       (capture.settled ? "|settled" : "");
     if (key === capture.last) return;
     capture.last = key;
@@ -945,6 +1218,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       width: Math.ceil(doc.scrollWidth), height: lastHeight,
       settled: capture.settled
     };
+    if (hasFields) message.fields = JSON.parse(fields);
     // A filled effect (such as a finished fade-in) still changes what the
     // person sees. The static twin disables both playing and filled effects.
     if (capture.checkAnimations && capture.settled) {
@@ -974,6 +1248,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     snapshotSoon();
   }
   function changed() {
+    giveBack();
     armSettle();
     if (capture.armed && Date.now() < capture.until) snapshotSoon();
   }
@@ -987,6 +1262,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     capture.settleTimer = null;
     if (capture.settled) return;
     capture.settled = true;
+    owed = [];
     if (!capture.armed) return;
     if (capture.timer !== null) clearTimeout(capture.timer);
     snapshot();
@@ -1011,6 +1287,8 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   // said again; it is said settled once quiet (#30016).
   function onLoaded() {
     markLoaded();
+    // After the page's own load listeners, which come after this one.
+    setTimeout(function () { giveBack(true); }, 0);
     if (capture.armed) snapshotSoon();
   }
   function startCapture(checkAnimations) {
@@ -1022,6 +1300,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     // Asked after the page loaded: its quiet window starts now.
     if (document.readyState === "complete") markLoaded();
     observeChanges();
+    giveBack();
     if (capture.timer !== null) clearTimeout(capture.timer);
     snapshot();
   }
@@ -1056,6 +1335,15 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
           else el.setAttribute("aria-selected", on ? "true" : "false");
         }
       }
+    }
+    // Before the scroll: what a field brings into the page moves it.
+    if (Array.isArray(data.fields)) {
+      owed = data.fields.slice(0, MAX_FIELDS).map(function (field) {
+        return { path: field.path, kind: field.kind, nth: field.nth,
+          of: field.of, value: field.value, el: null };
+      });
+      giveBack();
+      if (capture.settled) owed = [];
     }
     var scroll = data.scroll;
     if (scroll && typeof scroll === "object") {
@@ -1132,6 +1420,10 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       var focus = el.closest && data.focus !== false ? el.closest(FOCUSABLE) : null;
       if (focus && focus.focus && takesText(focus)) {
         try { focus.focus({ preventScroll: true }); } catch (error) {}
+        // Typing goes on after a rich text's own, as it does in a field.
+        if (!editsValue(focus) && window.getSelection)
+          try { window.getSelection().selectAllChildren(focus);
+            window.getSelection().collapseToEnd(); } catch (error) {}
         replayedFocus = focus;
         replayedAt = Date.now();
       }
@@ -1150,12 +1442,17 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       fire(window.PointerEvent, "pointerup", pointer);
       fire(window.MouseEvent, "mouseup", { buttons: 0 });
       replayingLiveClick = live;
+      noteHeld();
+      var stand = letStand();
+      personActs = true;
       try {
         if (el.click) el.click();
         else if (live) fire(window.MouseEvent, "click", { buttons: 0 });
       } finally {
-        replayingLiveClick = false;
+        replayingLiveClick = personActs = false;
       }
+      followHeld();
+      stand();
       snapshotNow();
     }
     post({ type: "cp-plan-replayed", step: data.step, hit: !!el });
@@ -1396,8 +1693,10 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
         return false;
       }
       setProxyValue(el, value);
+      if (fieldKind(el)) changedByHand(el);
       proxySelect(el, data);
       proxyInputEvent(el, data.inputType, data.data);
+      followHeld();
     } else proxySelect(el, data);
     return true;
   }
@@ -1460,10 +1759,13 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     var el = proxy.el;
     proxy.seq = Number(data.seq) || proxy.seq;
     if (data.commit !== false && el.isConnected) {
+      fieldsActed = true;
       if (proxyApply(data) && proxy) {
         if (proxyValue(el) !== proxy.began) {
+          noteHeld();
           try { el.dispatchEvent(new Event("change", { bubbles: true })); }
           catch (error) {}
+          followHeld();
         }
         if (data.key === "Enter") {
           var go = proxyKey(el, "keydown");
@@ -1492,17 +1794,32 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   // (blur, focusout), the last before the focus settles winning, so moving
   // from one input to the next in the page stays focused. Said only when it
   // changes.
-  var saidFocus = null, focusTimer = null, focusNow = false;
+  // Said with whether that focus is in a field that takes text (#33634): only
+  // someone who may be typing holds the live place against a mouse at rest.
+  // A field keeps it while the person is in another app or window.
+  var saidFocus = null, saidTyping = false, focusTimer = null, focusNow = false;
+  function typingNow() {
+    var el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement)
+      el = el.shadowRoot.activeElement;
+    if (!el) return false;
+    // What has the focus inside a frame of the page's own is not known here.
+    return el.tagName === "IFRAME" ||
+      (takesText(el) && el.disabled !== true && el.readOnly !== true);
+  }
   function sayFocus() {
     focusTimer = null;
-    if (focusNow === saidFocus) return;
+    var typing = typingNow();
+    if (focusNow === saidFocus && typing === saidTyping) return;
     saidFocus = focusNow;
-    post({ type: "cp-plan-focus", focused: focusNow });
+    saidTyping = typing;
+    post({ type: "cp-plan-focus", focused: focusNow, typing: typing });
   }
   function onFocusEvent(event) {
     if (event.type === "focus" && event.target === window) refocusReplayed();
     if (event.type === "focusout") repaintFocusRing();
     focusNow = event.type === "focus" || event.type === "focusin";
+    if (event.type === "blur" && event.target === window) snapshotWaiting();
     if (focusTimer === null) focusTimer = setTimeout(sayFocus, 0);
   }
   // #30019: iOS WebKit leaves its own focus ring's last stroke on screen
@@ -1558,6 +1875,14 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     window.addEventListener("click", used);
     window.addEventListener("input", used, true);
     window.addEventListener("change", used, true);
+    ["click", "keydown"].forEach(function (name) {
+      window.addEventListener(name, onPersonAct, true);
+    });
+    window.addEventListener("pointerdown", function (event) {
+      if (event.isTrusted) fieldsActed = true;
+    }, true);
+    window.addEventListener("input", onPersonInput, true);
+    window.addEventListener("change", onPersonInput, true);
     window.addEventListener("focus", onFocusEvent);
     window.addEventListener("blur", onFocusEvent);
     window.addEventListener("focusin", onFocusEvent);
@@ -1612,6 +1937,20 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     }
     watch();
     observeChanges();
+    noteSecrets();
+    // A script emptied a field, which no event tells (a message sent), or drew
+    // another in its place. The page is read for that once, though it may be
+    // too large to say it.
+    if (capture.armed && byHand.filter(function (held) {
+      if (held.said === undefined || (own(held.el, "isConnected") &&
+        sameValue(fieldValue(held.el), held.said))) return false;
+      held.said = undefined;
+      return true;
+    }).length) snapshotSoon();
+    // A field that left the page with the focus in it says nothing of it, nor
+    // does one that takes text only from now on.
+    if (saidFocus !== null && saidTyping !== typingNow() && focusTimer === null)
+      sayFocus();
   }
   window.__cpPlanBridge = { check: check };
   arm();
@@ -1817,8 +2156,9 @@ export type PlanBridgeMessage =
   /** The page's window gained or lost the focus (#30016): an input or a
    *  selection in it is in use. The canvas holds the last page that gained
    *  it until the focus lands elsewhere it can see; a loss alone (to
-   *  another app) lets nothing go. */
-  | { type: "focus"; focused: boolean }
+   *  another app) lets nothing go. `typing`: it is in a field that takes text
+   *  (#33634); absent from an older bridge. */
+  | { type: "focus"; focused: boolean; typing?: boolean }
   /** The page made a replayed tap (#30016): `hit` when something was there. */
   | { type: "replayed"; step: number; hit: boolean }
   /** The page found the field a proxy stands in for (#30096,
@@ -1834,6 +2174,9 @@ export type PlanBridgeMessage =
   /** The page was pressed while a proxy was in use (#30096): a tap
    *  elsewhere on the design, which ends the proxy. */
   | { type: "proxy-used" }
+  /** The page has grown past what a snapshot may say: the fields it said last
+   *  are not to be given back (#33634). */
+  | { type: "fields-lost" }
   /** The page's `data-kit-state` groups (#30658): at load, and after each
    *  change. */
   | { type: "kit-states"; groups: PlanKitGroup[] };
@@ -1894,6 +2237,21 @@ export interface PlanScrollState {
   inner: { path: number[]; top: number; left: number }[];
 }
 
+/** A field the person changed (#33634), for the same page to be given back:
+ *  where it is (a path as `PlanScrollState`'s), what it is, how many fields
+ *  come before it and are in the page (`of`), when the person first changed
+ *  it, and its value now: a text, a rich text region's markup, a
+ *  select's chosen values, or whether it is checked. The canvas only keeps it
+ *  and hands it to a frame of the same page; the markup is never parsed in the
+ *  canvas's own document. */
+export interface PlanField {
+  path: number[];
+  kind: string;
+  nth: number;
+  of: number;
+  value: string | string[] | boolean;
+}
+
 /** A page's DOM snapshot (#30016, `cp-plan-dom-snapshot`). */
 export interface PlanDomSnapshot {
   /** The document, scripts gone, live values written in. */
@@ -1909,6 +2267,9 @@ export interface PlanDomSnapshot {
   settled?: boolean;
   /** Positive confirmation from the live document, including filled effects. */
   animationFree?: boolean;
+  /** The fields the person changed (#33634); absent when there are none, or
+   *  past `PLAN_SNAPSHOT_MAX_CHARS` with the document. */
+  fields?: PlanField[];
 }
 
 /** The longest snapshot a page may say (#30016), in characters: a hostile
@@ -1927,19 +2288,23 @@ export function planCapture(checkAnimations = false): {
 }
 
 /** What the canvas gives a new frame of a page it had let go (#30016): the
- *  kit's parts and the scroll as the page last had them. */
+ *  kit's parts, the scroll and the fields the person changed (#33634), as the
+ *  page last had them. */
 export function planRestore(snapshot: {
   kitStates: PlanKitStates;
   scroll: PlanScrollState;
+  fields?: PlanField[] | null;
 }): {
   type: "cp-plan-restore";
   kitStates: PlanKitStates;
   scroll: PlanScrollState;
+  fields?: PlanField[];
 } {
   return {
     type: "cp-plan-restore",
     kitStates: snapshot.kitStates,
     scroll: snapshot.scroll,
+    ...(snapshot.fields?.length ? { fields: snapshot.fields } : {}),
   };
 }
 
@@ -2080,31 +2445,69 @@ function proxyField(message: Record<string, unknown>): PlanProxyField | null {
   };
 }
 
+/** The functions a field's own look is written with. None of them loads. */
+const PLAIN_FUNCTIONS = new Set([
+  "rgb",
+  "rgba",
+  "hsl",
+  "hsla",
+  "hwb",
+  "lab",
+  "lch",
+  "oklab",
+  "oklch",
+  "color",
+  "color-mix",
+  "calc",
+]);
+
+/** Whether a style value is written so that it can load nothing: no escape
+ *  (which spells a function another way), and no function but a plain one. */
+function loadsNothing(value: string): boolean {
+  const bare = value.replace(/"[^"\\\n]*"|'[^'\\\n]*'/g, "");
+  return (
+    value.length <= 300 &&
+    /^[\w\s#%.,+/()\-\u0080-\uffff]*$/.test(bare) &&
+    [...bare.matchAll(/([^\s,()]*)\s*\(/g)].every(([, name]) =>
+      PLAIN_FUNCTIONS.has(name!.toLowerCase()),
+    )
+  );
+}
+
+/** A value the browser takes for the property, that can load nothing; else
+ *  "". A color is one color, not a word that stands for another value. */
+function plainStyle(name: string, value: unknown): string {
+  return typeof value === "string" &&
+    loadsNothing(value) &&
+    !(
+      name.endsWith("color") &&
+      /^\s*(inherit|initial|unset|revert(-layer)?)\s*$/i.test(value)
+    ) &&
+    typeof CSS !== "undefined" &&
+    CSS.supports(name, value)
+    ? value
+    : "";
+}
+
 /** What a frame says of its field's look, kept to plain values: it is set on
  *  the canvas's own element, and nothing in it may load anything. */
 function proxyDrawn(value: unknown): PlanProxyDrawn | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const raw = value as Record<string, unknown>;
-  const plain = (each: unknown) =>
-    typeof each === "string" &&
-    each.length <= 300 &&
-    !/url|image|[;{}]/i.test(each)
-      ? each
-      : "";
   const said = (
     typeof raw.style === "object" && raw.style !== null ? raw.style : {}
   ) as Record<string, unknown>;
   const style: Record<string, string> = {};
   for (const name of PLAN_PROXY_DRAWN) {
-    const each = plain(said[name]);
+    const each = plainStyle(name, said[name]);
     if (each) style[name] = each;
   }
   return {
     style,
-    behind: plain(raw.behind),
+    behind: plainStyle("background-color", raw.behind),
     placeholder:
       typeof raw.placeholder === "string" ? raw.placeholder.slice(0, 300) : "",
-    placeholderColor: plain(raw.placeholderColor),
+    placeholderColor: plainStyle("color", raw.placeholderColor),
   };
 }
 
@@ -2145,6 +2548,48 @@ function scrollState(value: unknown): PlanScrollState {
       ];
     }),
   };
+}
+
+const MAX_FIELDS = 500;
+
+/** The changed fields a page says (#33634), or undefined when there are none
+ *  or their text, with the document's, is past the snapshot's limit. */
+function changedFields(value: unknown, room: number): PlanField[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const fields: PlanField[] = [];
+  let left = room;
+  for (const entry of value.slice(0, MAX_FIELDS)) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const {
+      path,
+      kind,
+      value: held,
+      ...place
+    } = entry as Record<string, unknown>;
+    const nth = num(place["nth"], 0, 100_000);
+    const of = num(place["of"], 0, 100_000);
+    if (!Array.isArray(path) || path.length === 0 || path.length > 64) continue;
+    const steps = path.map((step) => num(step, 0, 100_000));
+    if (steps.some((step) => step === null) || nth === null || of === null)
+      continue;
+    if (typeof kind !== "string" || kind.length > 200) continue;
+    const texts = Array.isArray(held) ? held : [held];
+    if (
+      typeof held !== "boolean" &&
+      !texts.every((text): text is string => typeof text === "string")
+    )
+      continue;
+    left -= typeof held === "boolean" ? 0 : texts.join("").length;
+    if (left < 0) return undefined;
+    fields.push({
+      path: steps.map((step) => Math.floor(step!)),
+      kind,
+      nth: Math.floor(nth),
+      of: Math.floor(of),
+      value: held as PlanField["value"],
+    });
+  }
+  return fields.length > 0 ? fields : undefined;
 }
 
 const clamp = (value: number, min: number, max: number) =>
@@ -2240,7 +2685,13 @@ export function parsePlanBridgeMessage(
       : { type: "restored", scrollY };
   }
   if (message.type === "cp-plan-focus")
-    return { type: "focus", focused: message.focused === true };
+    return {
+      type: "focus",
+      focused: message.focused === true,
+      ...(typeof message.typing === "boolean"
+        ? { typing: message.typing }
+        : {}),
+    };
   if (message.type === "cp-plan-replayed") {
     const step = num(message.step, 0, Number.MAX_SAFE_INTEGER);
     if (step === null) return null;
@@ -2268,6 +2719,7 @@ export function parsePlanBridgeMessage(
       id: proxyId(message),
     };
   }
+  if (message.type === "cp-plan-fields-lost") return { type: "fields-lost" };
   if (message.type === "cp-plan-dom-snapshot") {
     const html = message.html;
     if (typeof html !== "string" || html.length > PLAN_SNAPSHOT_MAX_CHARS)
@@ -2279,6 +2731,10 @@ export function parsePlanBridgeMessage(
     ) as Record<string, unknown>;
     const width = num(message.width, 1, PLAN_PAGE_MAX_WIDTH);
     const height = num(message.height, 1, PLAN_PAGE_MAX_HEIGHT);
+    const fields = changedFields(
+      message.fields,
+      PLAN_SNAPSHOT_MAX_CHARS - html.length,
+    );
     return {
       type: "dom-snapshot",
       html,
@@ -2293,6 +2749,7 @@ export function parsePlanBridgeMessage(
       height: height === null ? null : Math.ceil(height),
       settled: message.settled === true,
       ...(message.animationFree === true ? { animationFree: true } : {}),
+      ...(fields ? { fields } : {}),
     };
   }
   if (message.type === "cp-plan-kit-states") {

@@ -1379,8 +1379,9 @@ test("restoring scroll leaves absent and authored style attributes distinct (#32
   const compact = "margin:0";
   const duplicate = "color:red;color:blue;scroll-behavior:smooth!important";
   const automatic = "scroll-behavior: auto !important;";
-  const inner = { localName: "sample-scroller" };
-  body.firstElementChild = inner;
+  // On the prototype, where the browser has them.
+  const inner = Object.create({ localName: "sample-scroller" });
+  Object.setPrototypeOf(body, { firstElementChild: inner });
   withStyle(documentElement, null);
   withStyle(body, compact);
   withStyle(inner, duplicate);
@@ -1437,10 +1438,9 @@ test("restoring scroll leaves absent and authored style attributes distinct (#32
     body.removeAttribute("style");
     throw new Error("inner scroll interrupted");
   };
-  inner.nextElementSibling = {
-    localName: "div",
-    scrollTo: ({ top }) => calls.push(["next", top]),
-  };
+  const next = Object.create({ localName: "div" });
+  next.scrollTo = ({ top }) => calls.push(["next", top]);
+  Object.getPrototypeOf(inner).nextElementSibling = next;
   const before = bridge.posted.length;
   const acknowledgments = () =>
     bridge.posted
@@ -1480,8 +1480,8 @@ test("restoring scroll leaves absent and authored style attributes distinct (#32
 
   // A numeric-only window and an inner target without scrollTo.
   const legacy = runTwinBridge();
-  const target = { localName: "div" };
-  legacy.document.body.firstElementChild = target;
+  const target = Object.create({ localName: "div" });
+  Object.setPrototypeOf(legacy.document.body, { firstElementChild: target });
   legacy.hear({
     type: "cp-plan-restore",
     scroll: { x: 3, y: 14, inner: [{ path: [0], top: 27, left: 5 }] },
