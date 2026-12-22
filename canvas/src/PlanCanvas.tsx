@@ -30,6 +30,7 @@ import {
   type PanZoomPinch,
 } from "./usePanZoom.ts";
 import { useReducedMotion } from "./useCoarsePointer.ts";
+import { useReportPlanCanvasState } from "./canvasState.ts";
 import {
   CANVAS_LABEL,
   CANVAS_PAD,
@@ -2630,6 +2631,14 @@ export function PlanCanvas({
         pagesInViewKey ? pagesInViewKey.split("\n") : [],
       );
   }, [pagesInViewKey]);
+
+  // #33475: what is on screen, for a host that listens (`canvasState.ts`).
+  useReportPlanCanvasState(
+    viewportRef,
+    active && laidOut && !viewHidden
+      ? { zoom: drawn.scale, pages: pages.length, touch }
+      : null,
+  );
 
   // #11401: the view that shows a page, as the canvas is laid out now. A
   // held controller asks for it; one made by hand is focused here.
