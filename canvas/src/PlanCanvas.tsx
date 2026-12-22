@@ -114,6 +114,7 @@ import {
   readerViewAtScroll,
   type ReaderLayout,
 } from "./readerPosition.ts";
+import { closestOwn } from "./domRead.ts";
 import { isChromium, isWebKit } from "./engine.ts";
 import { cx, LinkIcon, PlanSkeleton } from "./parts.tsx";
 import {
@@ -5359,7 +5360,8 @@ function CanvasPage({
       )
         return;
       const hit = twinElementAt(host, event.clientX, event.clientY);
-      const href = hit?.closest("a[href]")?.getAttribute("href") ?? "";
+      const link = hit && closestOwn(hit, "a[href]");
+      const href = link?.getAttribute("href") ?? "";
       if (href.startsWith("#cp-page:")) {
         let target = href.slice("#cp-page:".length);
         try {

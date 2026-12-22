@@ -39,6 +39,7 @@
  *   shadow root does not load, go once into the document's head.
  */
 
+import { callOwn, closestOwn, readElement, readOwn } from "./domRead.ts";
 import { scanHtmlTags, type HtmlTag } from "./planBridgeHtml.ts";
 
 /** The box a page is drawn in, in CSS px: its viewport. */
@@ -227,7 +228,7 @@ const NAMED_ENTITIES: Record<string, string> = {
  *  decoded. One this cannot read is kept, so `isRiskyUrl` refuses it. */
 function decodeEntities(value: string): string {
   return value.replace(
-    /&(?:#[xX]([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([A-Za-z][A-Za-z0-9]*));?/g,
+    /&(?:#[xX]([0-9a-fA-F]+)|#([0-9]+)|([A-Za-z][A-Za-z0-9]*));?/g,
     (whole, hex?: string, dec?: string, named?: string) => {
       if (named !== undefined)
         return NAMED_ENTITIES[named.toLowerCase()] ?? whole;
@@ -1249,6 +1250,24 @@ function isFigureTemplateTag(html: string, tags: HtmlTag[], n: number) {
   );
 }
 
+const CDATA = "<![CDATA[";
+
+/** Text between two tags, for the twin's markup. The browser ends a CDATA
+ *  section at `]]>` in SVG and MathML and at the next `>` elsewhere, as the
+ *  tag scanner does: one that may hold a tag for either is written as plain
+ *  text, so both read the same tags after it. Any other is kept. */
+function plainCdata(text: string): string {
+  let end = 0;
+  return text.replace(/<!\[CDATA\[[^>]*>?/g, (section, at: number) => {
+    const from = at + CDATA.length;
+    if (end >= 0 && end < from) end = text.indexOf("]]>", from);
+    const kept =
+      section.endsWith("]]>") ||
+      (end >= 0 && !TAG_LIKE.test(text.slice(from, end)));
+    return kept ? section : section.replace(/</g, "&lt;");
+  });
+}
+
 /**
  * A page's body markup for its twin (#30016): scripts, frames, plugins,
  * `<meta>`, `<base>`, `<link>`, `<style>` (its CSS is the twin's sheet),
@@ -1291,7 +1310,7 @@ function sanitizeMarkup(
       }
       continue;
     }
-    out += html.slice(at, tag.start);
+    out += plainCdata(html.slice(at, tag.start));
     at = tag.end;
     if (tag.closing) {
       if (!DROPPED_TAG.has(tag.name) && !DROPPED_WITH_CONTENT.has(tag.name)) {
@@ -1342,7 +1361,7 @@ function sanitizeMarkup(
     out += writeTag(tag.name, keptAttributes(tag, box), tag.selfClosing);
     depth.read(tag);
   }
-  if (!skipUntil) out += html.slice(at);
+  if (!skipUntil) out += plainCdata(html.slice(at));
   // Text after an unclosed tag the scanner stopped inside is no markup.
   return out.replace(/<[a-z][^>]*$/i, "");
 }
@@ -1865,12 +1884,12 @@ export function hoistedTwinFontUserCount(): number {
 /** Whether a parsed `<template>` is a kit figure's shadow root (#30585),
  *  as `isFigureTemplateTag` reads one in text. */
 function isFigureTemplate(element: Element): boolean {
-  const host = element.parentElement;
+  const host = readOwn(element, "parentElement");
   return (
-    isShadowRootMode(element.getAttribute("shadowrootmode")) &&
+    isShadowRootMode(callOwn(element, "getAttribute", "shadowrootmode")) &&
     host !== null &&
-    host.firstElementChild === element &&
-    canHostShadow(host.localName.toLowerCase())
+    readOwn(host, "firstElementChild") === element &&
+    canHostShadow(readOwn(host, "localName").toLowerCase())
   );
 }
 
@@ -1879,28 +1898,40 @@ function isFigureTemplate(element: Element): boolean {
  * keeps out, again, after the browser's own parse (SVG and MathML read some
  * text as markup that the scanner reads as text). A kit figure's template
  * (#30585) stays, its content swept the same way, its `<style>` kept and
- * quieted; any other `<template>` goes.
+ * quieted; any other `<template>` goes. Every read is the browser's own
+ * (`domRead.ts`); an element that can't be read, or keeps an attribute it
+ * must lose, goes whole.
  */
 export function sanitizeTwinTree(root: ParentNode, figure = false): void {
   for (const element of Array.from(root.querySelectorAll("*"))) {
-    const name = element.localName.toLowerCase();
-    if (name === "template" && isFigureTemplate(element)) {
-      for (const attribute of Array.from(element.attributes))
-        element.removeAttribute(attribute.name);
-      element.setAttribute("shadowrootmode", "open");
-      sanitizeTwinTree((element as HTMLTemplateElement).content, true);
+    const read = readElement(element);
+    if (!read) {
+      callOwn(element, "remove");
+      continue;
+    }
+    const { name } = read;
+    // (A `<template>` inside SVG or MathML has no content of its own.)
+    const content =
+      name === "template" && isFigureTemplate(element)
+        ? readOwn(element as HTMLTemplateElement, "content")
+        : null;
+    if (content) {
+      for (const attribute of read.attributes)
+        callOwn(element, "removeAttribute", attribute.name);
+      callOwn(element, "setAttribute", "shadowrootmode", "open");
+      sanitizeTwinTree(content, true);
       continue;
     }
     if (
       figure &&
       name === "style" &&
-      element.children.length === 0 &&
-      element.closest("svg, math") === null &&
+      readOwn(element, "children").length === 0 &&
+      closestOwn(element, "svg, math") === null &&
       !/<\/style/i.test(element.textContent ?? "")
     ) {
-      for (const attribute of Array.from(element.attributes))
+      for (const attribute of read.attributes)
         if (attribute.name.toLowerCase() !== "media")
-          element.removeAttribute(attribute.name);
+          callOwn(element, "removeAttribute", attribute.name);
       element.textContent = quietCss(element.textContent ?? "");
       continue;
     }
@@ -1908,10 +1939,10 @@ export function sanitizeTwinTree(root: ParentNode, figure = false): void {
       DROPPED_WITH_CONTENT.has(name) ||
       (DROPPED_TAG.has(name) && name !== "html" && name !== "body")
     ) {
-      element.remove();
+      callOwn(element, "remove");
       continue;
     }
-    for (const attribute of Array.from(element.attributes)) {
+    for (const attribute of read.attributes) {
       const attr = attribute.name.toLowerCase();
       if (
         attr.startsWith("on") ||
@@ -1922,8 +1953,13 @@ export function sanitizeTwinTree(root: ParentNode, figure = false): void {
           attribute.value
             .split(/[\s,]+/)
             .some((part) => part && isRiskyUrl(part)))
-      )
-        element.removeAttribute(attribute.name);
+      ) {
+        callOwn(element, "removeAttribute", attribute.name);
+        if (readElement(element)?.attributes.includes(attribute) !== false) {
+          callOwn(element, "remove");
+          break;
+        }
+      }
     }
   }
 }
@@ -1941,23 +1977,22 @@ export const TWIN_FIGURE_INERT_CSS =
  */
 export function attachTwinFigures(root: ParentNode): void {
   for (const template of Array.from(root.querySelectorAll("template"))) {
-    const host = template.parentElement;
-    const figure = isFigureTemplate(template);
-    template.remove();
-    if (!figure || !host || host.shadowRoot) continue;
+    const host = readOwn(template, "parentElement");
+    const content = isFigureTemplate(template)
+      ? readOwn(template, "content")
+      : null;
+    callOwn(template, "remove");
+    if (!content || !host || readOwn(host, "shadowRoot")) continue;
     let shadow: ShadowRoot;
     try {
-      shadow = host.attachShadow({ mode: "open" });
+      shadow = callOwn(host, "attachShadow", { mode: "open" });
     } catch {
       continue;
     }
-    const doc = host.ownerDocument;
+    const doc = readOwn(host, "ownerDocument");
     const pause = doc.createElement("style");
     pause.textContent = TWIN_FIGURE_INERT_CSS;
-    shadow.append(
-      doc.importNode((template as HTMLTemplateElement).content, true),
-      pause,
-    );
+    shadow.append(doc.importNode(content, true), pause);
     attachTwinFigures(shadow);
   }
 }
@@ -2031,14 +2066,17 @@ function flattenInline(scope: ParentNode, flat: boolean): void {
     if (known && known.flat === read) write(known.was);
   };
   for (const element of Array.from(scope.querySelectorAll("*"))) {
-    const style = element.getAttribute("style");
+    const style = callOwn(element, "getAttribute", "style");
     if (style)
-      swap(element, style, (css) => element.setAttribute("style", css));
-    if (element.localName === "style")
+      swap(element, style, (css) =>
+        callOwn(element, "setAttribute", "style", css),
+      );
+    if (readOwn(element, "localName") === "style")
       swap(element, element.textContent ?? "", (css) => {
         element.textContent = css;
       });
-    if (element.shadowRoot) flattenInline(element.shadowRoot, flat);
+    const shadow = readOwn(element, "shadowRoot");
+    if (shadow) flattenInline(shadow, flat);
   }
 }
 
@@ -2128,6 +2166,13 @@ export const TWIN_PATH_SKIP = [
   "title",
 ];
 
+/** The children of `element` a scroll path counts. */
+const pathKids = (element: Element): Element[] =>
+  Array.from(readOwn(element, "children")).filter(
+    (child) =>
+      !TWIN_PATH_SKIP.includes(readOwn(child, "localName").toLowerCase()),
+  );
+
 /** The element a scroll path (child indexes from the body, skipping
  *  `TWIN_PATH_SKIP`) names under `body`, or null. */
 export function elementAtPath(
@@ -2137,10 +2182,7 @@ export function elementAtPath(
   let node: Element | null = body;
   for (const index of path) {
     if (!node) return null;
-    const kids: Element[] = Array.from(node.children).filter(
-      (child) => !TWIN_PATH_SKIP.includes(child.localName.toLowerCase()),
-    );
-    node = kids[index] ?? null;
+    node = pathKids(node)[index] ?? null;
   }
   return node;
 }
@@ -2154,13 +2196,11 @@ export function pathOfElement(
   const path: number[] = [];
   let node: Element = element;
   while (node !== body) {
-    const up: Element | null = node.parentElement;
+    const up: Element | null = readOwn(node, "parentElement");
     if (!up) return null;
-    if (TWIN_PATH_SKIP.includes(node.localName.toLowerCase())) return null;
-    const kids = Array.from(up.children).filter(
-      (child) => !TWIN_PATH_SKIP.includes(child.localName.toLowerCase()),
-    );
-    path.unshift(kids.indexOf(node));
+    const at = pathKids(up).indexOf(node);
+    if (at < 0) return null;
+    path.unshift(at);
     node = up;
   }
   return path;

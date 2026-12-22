@@ -49,6 +49,7 @@ import {
   type PlanProxyLook,
   type PlanProxyState,
 } from "./planBridge.ts";
+import { callOwn, closestOwn, readOwn } from "./domRead.ts";
 import type { PagePictureField } from "./pagePicture.ts";
 import { pathOfElement } from "./shadowTwin.ts";
 
@@ -102,12 +103,13 @@ const editsValue = (
 ): el is HTMLInputElement | HTMLTextAreaElement =>
   el.localName === "input" || el.localName === "textarea";
 
-/** The text control a tap on a twin hit (a text input, a textarea or an
- *  editable region's root), or null: a button, select, checkbox or picker
- *  needs no keyboard, and a disabled or read-only field takes none. */
+/** The text control a tap on a twin hit (a text input or a textarea), or
+ *  null: a button, select, checkbox or picker needs no keyboard, and a
+ *  disabled or read-only field takes none. Nor is an editable region one: its
+ *  markup stays in its own frame, where a second tap types. */
 export function twinTextControl(hit: Element | null): HTMLElement | null {
   if (!hit) return null;
-  const field = hit.closest("input, textarea");
+  const field = closestOwn(hit, "input, textarea");
   if (field) {
     const control = field as HTMLInputElement | HTMLTextAreaElement;
     if (control.disabled || control.readOnly) return null;
@@ -118,31 +120,29 @@ export function twinTextControl(hit: Element | null): HTMLElement | null {
       return null;
     return control;
   }
-  // An editable region: its root (the outermost editable element).
-  let editable: Element | null = hit.closest("[contenteditable]");
-  if (!editable || !isEditableAttr(editable)) return null;
-  for (
-    let up = editable.parentElement?.closest("[contenteditable]") ?? null;
-    up && isEditableAttr(up);
-    up = up.parentElement?.closest("[contenteditable]") ?? null
-  )
-    editable = up;
-  return editable as HTMLElement;
+  return null;
+}
+
+/** The nearest `[contenteditable]` above `el`, or null. */
+function editableAround(el: Element): Element | null {
+  const up = readOwn(el, "parentElement");
+  return up && closestOwn(up, "[contenteditable]");
 }
 
 function isEditableAttr(el: Element): boolean {
-  const value = (el.getAttribute("contenteditable") ?? "").toLowerCase();
+  const value = (
+    callOwn(el, "getAttribute", "contenteditable") ?? ""
+  ).toLowerCase();
   return value === "" || value === "true" || value === "plaintext-only";
 }
 
-/** A field's value, as its frame says it: an editable region's markup. */
+/** A field's value. The proxy is a text field: never an element's markup. */
 export function proxyValueOf(el: HTMLElement): string {
-  return editsValue(el) ? el.value : el.innerHTML;
+  return editsValue(el) ? el.value : "";
 }
 
 function setProxyValue(el: HTMLElement, value: string) {
   if (editsValue(el)) el.value = value;
-  else el.innerHTML = value;
 }
 
 /** The caret and selection: an editable region's as text offsets. */
@@ -295,16 +295,16 @@ export function lookAround(
   if (!view) return [];
   let top: Element = control;
   for (let n = 0; n < 3; n += 1) {
-    const up = top.parentElement;
+    const up = readOwn(top, "parentElement");
     if (
       !up ||
-      up.localName === "cp-page-body" ||
-      up.hasAttribute("data-cp-twin-box")
+      readOwn(up, "localName") === "cp-page-body" ||
+      callOwn(up, "hasAttribute", "data-cp-twin-box")
     )
       break;
     top = up;
   }
-  const near = [top, ...Array.from(top.querySelectorAll("*"))]
+  const near = [top, ...Array.from(callOwn(top, "querySelectorAll", "*"))]
     .filter((el) => el !== control)
     .slice(0, 60);
   return [control, ...near].map((el) => ({ el, look: lookOf(view, el) }));
@@ -319,12 +319,15 @@ function tabOrder(control: HTMLElement): HTMLElement[] {
       "a[href], button, input, select, textarea, [tabindex], [contenteditable]",
     ),
   ).filter((el) => {
-    if ((el as HTMLInputElement).disabled) return false;
-    if (el.getAttribute("tabindex") === "-1") return false;
-    if (el.localName === "input" && (el as HTMLInputElement).type === "hidden")
+    if (readOwn(el as HTMLInputElement, "disabled")) return false;
+    if (callOwn(el, "getAttribute", "tabindex") === "-1") return false;
+    if (
+      readOwn(el, "localName") === "input" &&
+      (el as HTMLInputElement).type === "hidden"
+    )
       return false;
     // Within an editable region: the region is the stop.
-    const region = el.parentElement?.closest("[contenteditable]");
+    const region = editableAround(el);
     return !region || !isEditableAttr(region);
   });
 }
@@ -395,17 +398,14 @@ function pictureControl(
   const box = doc.createElement("div");
   box.setAttribute("data-cp-twin-box", "");
   const body = doc.createElement("cp-page-body");
-  const control =
-    field.kind === "textarea"
-      ? doc.createElement("textarea")
-      : doc.createElement(field.kind === "editable" ? "div" : "input");
+  const control = doc.createElement(
+    field.kind === "textarea" ? "textarea" : "input",
+  );
   if (control.localName === "input")
     control.setAttribute(
       "type",
       NOT_TEXT.has(field.kind) ? "text" : field.kind,
     );
-  if (control.localName === "div")
-    control.setAttribute("contenteditable", "true");
   control.setAttribute("data-field", "");
   control.style.left = `${field.x}px`;
   control.style.top = `${field.y}px`;
@@ -733,7 +733,7 @@ export function useTwinTextProxy({
     if (!page || !body) return;
     const looks: PlanProxyLook[] = [];
     for (const { el, look } of live.around) {
-      if (!el.isConnected) continue;
+      if (!readOwn(el, "isConnected")) continue;
       const now = lookOf(page, el);
       const style: Record<string, string> = {};
       PLAN_PROXY_LOOK.forEach((name, n) => {
@@ -815,7 +815,7 @@ export function useTwinTextProxy({
       viaKey = false,
       picture: PagePictureField | null = null,
     ): boolean => {
-      if (!enabled) return false;
+      if (!enabled || !editsValue(control as Element)) return false;
       const root = control.getRootNode();
       if (!(root instanceof ShadowRoot)) return false;
       const host = root.host as HTMLElement;
@@ -939,7 +939,8 @@ export function useTwinTextProxy({
           !event.metaKey
         ) {
           // Never into the twin's hidden copies: the next text field takes
-          // the proxy, else the frame takes the focus on from its own field.
+          // the proxy, else (an editable region too) the frame takes the
+          // focus on from its own field.
           event.preventDefault();
           const order = tabOrder(control);
           const at = order.indexOf(control);
@@ -1013,7 +1014,7 @@ export function useTwinTextProxy({
 
   const startOnPicture = useCallback<TwinTextProxy["startOnPicture"]>(
     ({ layer, field, drawn, paper = "", clientX, pendingTap }) => {
-      if (!enabled) return false;
+      if (!enabled || field.kind === "editable") return false;
       const { host, control } = pictureControl(layer, field, drawn, paper);
       if (startRef.current(control, clientX, pendingTap, false, field))
         return true;

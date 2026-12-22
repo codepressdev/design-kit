@@ -1357,7 +1357,8 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     var el = data.box ? fieldAt(data.box) :
       data.path && data.path.length !== undefined && data.path.length <= 64 ?
       atPath(data.path) : null;
-    if (el && !editsValue(el) && !el.isContentEditable) el = null;
+    // (Never an editable region: its markup stays here.)
+    if (el && !editsValue(el)) el = null;
     if (!el || !takesText(el) || el.disabled || el.readOnly) {
       post({ type: "cp-plan-proxy-missing", reason: "none",
         id: Number(data.id) || 0 });
