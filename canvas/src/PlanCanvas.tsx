@@ -415,6 +415,13 @@ export function planHtmlCachesForTest(): {
   };
 }
 
+/** #33879: how many times a canvas has run its render, for tests: a commit
+ *  that ran it twice threw a render away (a state set while rendering). */
+let canvasRenders = 0;
+export function planCanvasRendersForTest(): number {
+  return canvasRenders;
+}
+
 /** #30849: the canvas's per-HTML caches read for a page's HTML, for tests:
  *  as a render reads them. */
 export function readPlanHtmlCachesForTest(html: string): void {
@@ -430,6 +437,17 @@ function runsScriptsOf(
 }
 function scriptOnlyOf(html: string): boolean {
   return scriptInfoOf(html).scriptOnly;
+}
+
+/** #33879: runs `act` on the next animation frame (a timer where there is
+ *  none); returns what cancels it, for an effect's cleanup. */
+function nextAnimationFrame(act: () => void): () => void {
+  if (typeof requestAnimationFrame !== "function") {
+    const timer = setTimeout(act, 16);
+    return () => clearTimeout(timer);
+  }
+  const frame = requestAnimationFrame(act);
+  return () => cancelAnimationFrame(frame);
 }
 
 const sameList = (a: readonly string[], b: readonly string[]) =>
@@ -1088,6 +1106,7 @@ export function PlanCanvas({
   // A held view writes the host's memory (#30849); the canvas's own only
   // when it is the one drawn.
   const ownView = usePlanCanvasView("", heldView === undefined);
+  canvasRenders += 1;
   const controller = heldView ?? ownView;
   // #30849: hidden by its host, the canvas mounts no live frame.
   const active = useContext(PlanCanvasActiveContext);
@@ -2312,16 +2331,21 @@ export function PlanCanvas({
     if (fingersRef.current.most > 1) return;
     setPinnedId(id);
   }, []);
-  const pinned =
+  const pinnedAt =
     pinnedId === null
       ? -1
       : pages.findIndex((page) => (page.id ?? page.key) === pinnedId);
-  if (
+  // #33879: drifted out of the keep area, it is unpinned in this render and
+  // the state cleared after the commit, never while rendering (which threw
+  // that render away, as on a Pages-menu jump after a tap).
+  const pinDrifted =
     pinnedId !== null &&
     laidOut &&
-    (pinned < 0 || !keepWindow([boxes[pinned]!], visible)[0])
-  )
-    setPinnedId(null);
+    (pinnedAt < 0 || !keepWindow([boxes[pinnedAt]!], visible)[0]);
+  const pinned = pinDrifted ? -1 : pinnedAt;
+  useEffect(() => {
+    if (pinDrifted) setPinnedId(null);
+  }, [pinDrifted]);
   // #22966: on a touch screen the window's frames share a memory budget,
   // and a page live before stays so a little longer (`liveFrames`), so the
   // live set depends on the last one, held here.
@@ -2434,6 +2458,25 @@ export function PlanCanvas({
   // unmounts at `twinWindow` (#30019).
   const twinLowZoom = touchLowZoom(drawn.scale);
   const [twinsMounted, setTwinsMounted] = useState<Record<string, true>>({});
+  // #33879: a jump to a page (the Pages menu, a `?node=` link) draws that
+  // page first: its twin and its live frame mount in the jump's own commit,
+  // while the pages around it (their twins, the rest of the live pool) wait
+  // for the next animation frame, so the menu's close and the jump paint at
+  // once. `controller.focused` itself is never delayed.
+  const focusTarget = controller.focused ?? null;
+  const [settledFocus, setSettledFocus] = useState<string | null>(focusTarget);
+  const pacingFocus = focusTarget !== null && focusTarget !== settledFocus;
+  useEffect(() => {
+    // A pan or zoom ends the focus: the next jump, to this page too, is
+    // paced again.
+    if (focusTarget === null) {
+      setSettledFocus(null);
+      return;
+    }
+    if (!pacingFocus) return;
+    return nextAnimationFrame(() => setSettledFocus(focusTarget));
+  }, [pacingFocus, focusTarget]);
+  const pacedIndex = pacingFocus ? indexOfId(focusTarget) : -1;
   // #33478: a page its picture stands for draws no twin, but the one it was
   // drawn as stays until the picture is on screen.
   const twinNear = laidOut
@@ -2449,7 +2492,10 @@ export function PlanCanvas({
   // #33476: below 50% on a touch screen the twins share a cap by area, the
   // pages in view first. The room one hidden render (a bake) may take, a
   // frame's most, is set aside of it.
-  const [poolIds, setPoolIds] = useState<string[]>([]);
+  // #33879: the live pool last taken (`keptPoolIds`), recorded after its
+  // commit; each render derives the pool it draws (`poolIds`) from it,
+  // never setting it mid-render, which threw that render away.
+  const [keptPoolIds, setKeptPoolIds] = useState<string[]>([]);
   const twinCost = (index: number) =>
     rasterCost(boxes[index]!, touchMaxHeight, pixelRatio);
   const cappedTwins = (near: readonly boolean[], rect: CanvasRect) =>
@@ -2457,7 +2503,7 @@ export function PlanCanvas({
       cap: PLAN_TOUCH_TWIN_CAP - touchLowZoomBudget,
       viewCap: PLAN_TOUCH_VIEW_TWIN_CAP - touchLowZoomBudget,
       cost: twinCost,
-      live: pages.map((page) => poolIds.includes(idOf(page))),
+      live: pages.map((page) => keptPoolIds.includes(idOf(page))),
     });
   const twinWanted =
     laidOut && lowZoom ? cappedTwins(twinNear, visible) : twinNear;
@@ -2481,14 +2527,20 @@ export function PlanCanvas({
     ),
     boxes,
     visible,
-    !touch
-      ? {
-          held: twinHeld,
-          lru: twinLruIndexes,
-          maxMounted: PLAN_DESKTOP_TWIN_CAP,
-        }
-      : {},
+    {
+      ...(!touch
+        ? {
+            held: twinHeld,
+            lru: twinLruIndexes,
+            maxMounted: PLAN_DESKTOP_TWIN_CAP,
+          }
+        : {}),
+      // #33879: a jump mounts no new twin but its target's this commit.
+      ...(pacingFocus ? { perFrame: 0 } : {}),
+    },
   );
+  if (pacedIndex >= 0 && twinBacked[pacedIndex] === true)
+    twinSlice[pacedIndex] = true;
   const twinSliceKey = pages
     .filter((_, index) => twinSlice[index])
     .map(idOf)
@@ -2523,14 +2575,21 @@ export function PlanCanvas({
     nearOnly.sort(byDist);
     return [...onScreen, ...nearOnly].map((entry) => entry.id).join("\n");
   })();
-  useEffect(() => {
-    setTwinsMounted((current) => {
-      const next = twinSliceKey ? twinSliceKey.split("\n") : [];
-      return sameList(Object.keys(current), next)
-        ? current
-        : Object.fromEntries(next.map((id) => [id, true as const]));
-    });
-  }, [twinSliceKey]);
+  // #33879: the next twins (at most `PLAN_TWINS_PER_FRAME`) mount on the
+  // next animation frame, not in a commit run straight after this one, so a
+  // canvas of cold twins paints between batches.
+  useEffect(
+    () =>
+      nextAnimationFrame(() =>
+        setTwinsMounted((current) => {
+          const next = twinSliceKey ? twinSliceKey.split("\n") : [];
+          return sameList(Object.keys(current), next)
+            ? current
+            : Object.fromEntries(next.map((id) => [id, true as const]));
+        }),
+      ),
+    [twinSliceKey],
+  );
   useEffect(() => {
     if (touch) {
       twinLruRef.current = [];
@@ -2646,6 +2705,8 @@ export function PlanCanvas({
     focusedFramePage,
     frameFocus ?? "",
     controller.focused ?? "",
+    // #33879: the pool a jump held back is taken once its frame has come.
+    settledFocus ?? "",
   ].join("|");
   const explicitRef = useRef(explicitKey);
   const reached = explicitRef.current !== explicitKey;
@@ -2672,16 +2733,32 @@ export function PlanCanvas({
           focused: indexOfId(controller.focused ?? null),
           recent: recentIndexes,
           held: heldPages,
-          previous: poolIds.map(indexOfId),
+          previous: keptPoolIds.map(indexOfId),
           cost: touch ? twinFrameCost : undefined,
           budget: touch ? budget : undefined,
           near: twinWanted,
         }).map((index) => idOf(pages[index]!))
       : [];
-  if (laidOut && (!frozen || reached)) {
+  const takePool = laidOut && (!frozen || reached);
+  // #33879: on a jump, the pages already live stay, the target (and a
+  // pinned page) joins, and the rest of the pool waits for the next frame.
+  const takenPool = pacingFocus
+    ? wantedPool.filter(
+        (id) =>
+          keptPoolIds.includes(id) ||
+          id === focusTarget ||
+          pages[indexOfId(id)]?.pinnedLive === true,
+      )
+    : wantedPool;
+  const poolIds =
+    takePool && !sameList(takenPool, keptPoolIds) ? takenPool : keptPoolIds;
+  const poolKey = poolIds.join("\n");
+  useEffect(() => {
+    if (!takePool) return;
     explicitRef.current = explicitKey;
-    if (!sameList(wantedPool, poolIds)) setPoolIds(wantedPool);
-  }
+    const taken = poolKey ? poolKey.split("\n") : [];
+    setKeptPoolIds((current) => (sameList(current, taken) ? current : taken));
+  }, [takePool, explicitKey, poolKey]);
   const [pendingTap, setPendingTap] = useState<PendingTap | null>(null);
   // #32973: rebuilding the same frame on every tab return grows WebContent.
   // Remember only its key on hide. A settled snapshot must still match the
@@ -2761,8 +2838,10 @@ export function PlanCanvas({
       return true;
     return !snapshotDraws(snapshot);
   };
+  // #33879: a jump draws its page first: no bake starts in its commit.
   if (
     !frozen &&
+    !pacingFocus &&
     (bakingIndex < 0 || !needsBake(pages[bakingIndex]!, bakingIndex))
   ) {
     const centre = {
@@ -2956,13 +3035,19 @@ export function PlanCanvas({
         !stays[index + 1],
     );
   })();
-  if (
-    touch &&
-    laidOut &&
-    (near.length !== touchLive.length ||
-      near.some((on, index) => on !== touchLive[index]))
-  )
-    setTouchLive(near);
+  // #33879: recorded after the commit, never set while rendering (which
+  // threw that render away).
+  const nearKey = touch && laidOut ? near.map(Number).join("") : null;
+  useEffect(() => {
+    if (nearKey === null) return;
+    const next = [...nearKey].map((on) => on === "1");
+    setTouchLive((current) =>
+      current.length === next.length &&
+      current.every((on, index) => on === next[index])
+        ? current
+        : next,
+    );
+  }, [nearKey]);
   const inViewIndex = laidOut ? pageInView(boxes, visible) : -1;
   // What a scroll position decides: the window (its live frames and its
   // "Tap to load" placeholders), the page in view and, below 50% on a touch

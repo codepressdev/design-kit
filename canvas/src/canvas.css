@@ -102,6 +102,15 @@
   pointer-events: none !important;
 }
 
+/* #33879: while a host's menu is open beside the canvas, a page framed with
+   no bridge (which says nothing of its presses) takes no pointer, so a
+   press on it lands on the canvas and closes the menu; any frame of it,
+   one mounted while the menu is open too, over the inline value the canvas
+   sets. */
+[data-cpc-menu-open] iframe[data-plan-bridgeless] {
+  pointer-events: none !important;
+}
+
 .cpc-grab {
   cursor: grab;
 }

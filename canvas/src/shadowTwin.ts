@@ -1031,7 +1031,36 @@ const BOX_PAPER: PlanPagePaper = {
  *   words heavier than the twin's, drawn over the opaque box.
  */
 export function planPagePaper(html: string | null | undefined): PlanPagePaper {
-  return html && pageMayBeDark(html) ? BOX_PAPER : WHITE_PAPER;
+  if (!html) return WHITE_PAPER;
+  // A page that says no `scheme` anywhere (nor spells one in an attribute
+  // with numeric entities, `&#`) takes no dark scheme: answered from one
+  // native scan, not a hash of a document of megabytes (#33879).
+  if (!MAY_SAY_SCHEME.test(html)) return WHITE_PAPER;
+  const key = `${html.length}:${twinHash(html)}`;
+  let dark = pagePaperRead.get(key);
+  if (dark === undefined) {
+    dark = pageMayBeDark(html);
+  } else {
+    pagePaperRead.delete(key);
+  }
+  pagePaperRead.set(key, dark);
+  while (pagePaperRead.size > MAX_PAGE_PAPER_READ)
+    pagePaperRead.delete(pagePaperRead.keys().next().value as string);
+  return dark ? BOX_PAPER : WHITE_PAPER;
+}
+
+/** #33879: whether each of the last pages' HTML may be dark, by its key
+ *  (`${html.length}:${twinHash(html)}`, as `planHtmlKey`; #30849): a page's
+ *  tags and CSS are not parsed again on each render. Holds no page's HTML,
+ *  and at most 64 entries, the least recently read going first. */
+const pagePaperRead = new Map<string, boolean>();
+const MAY_SAY_SCHEME = /scheme|&#/i;
+const MAX_PAGE_PAPER_READ = 64;
+
+/** #33879: what `planPagePaper`'s cache holds now, for tests: its keys (never
+ *  a page's HTML), least recently read first. */
+export function planPagePaperCacheForTest(): string[] {
+  return [...pagePaperRead.keys()];
 }
 
 const ROOT_SELECTOR = /^\s*(?::root|html)\s*$/i;

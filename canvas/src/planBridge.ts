@@ -493,6 +493,11 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       else if (data.type === "cp-plan-reset-kit-state") kitReset(data);
       return;
     }
+    // A press in a frame of this page is a press in this page.
+    if (data.type === "cp-plan-pointer") {
+      if (childFrame(event.source)) post({ type: "cp-plan-pointer" });
+      return;
+    }
     if (data.type !== "cp-plan-wheel" && data.type !== "cp-plan-gesture")
       return;
     var frame = childFrame(event.source);
@@ -507,6 +512,22 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       clientX: event.clientX, clientY: event.clientY
     });
   }
+  // #33879: a person's press anywhere in the page, said at its start (a
+  // tap on plain content fires no click on a touch screen, and a page may
+  // cancel the press), and only for real input: a page's own script
+  // clicking (a slideshow that advances itself) is no press. The host
+  // closes an open menu on it.
+  // Timed by the event's own clock: a page may stop or replace Date.now.
+  var pressedAt = -1;
+  function onPressStart(event) {
+    if (event.isTrusted !== true) return;
+    var now = Number(event.timeStamp);
+    if (now === now && pressedAt >= 0 && now >= pressedAt &&
+      now - pressedAt < 300) return;
+    pressedAt = now;
+    post({ type: "cp-plan-pointer" });
+  }
+
   var replayingLiveClick = false;
   function onClick(event) {
     // Any click in the page is a press on it (#25494): the host ends a
@@ -1874,9 +1895,15 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     });
     window.addEventListener("message", onMessage);
     window.addEventListener("click", onClick, true);
+    ["pointerdown", "mousedown"].forEach(function (name) {
+      window.addEventListener(name, onPressStart, true);
+    });
     window.addEventListener("submit", onSubmit);
     window.addEventListener("DOMContentLoaded", stillFigures);
     if (nested) return;
+    // A nested copy reads no touches (its pointerdown says its presses).
+    window.addEventListener("touchstart", onPressStart,
+      { capture: true, passive: true });
     window.addEventListener("keydown", onKey);
     window.addEventListener("dblclick", onDoubleClick);
     window.addEventListener("click", used);
@@ -1911,11 +1938,19 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   // client attached it searches for one again for every object it reads,
   // which froze the app for seconds with a few such pages on the canvas,
   // exposed or not. Its aria-modal is renamed, as the kit now writes it.
+  // #33879: each figure is stilled once: the check every 250 ms skips the
+  // ones already done, and looks only at new ones whose root is there.
+  var stilledFigures = typeof WeakSet === "function" ? new WeakSet() : null;
   function stillFigures() {
     var figures = document.querySelectorAll("[data-kit-figure-page]");
     for (var i = 0; i < figures.length; i++) {
+      if (stilledFigures && stilledFigures.has(figures[i])) continue;
       var root = figures[i].shadowRoot;
       if (!root) continue;
+      // Marked once the page is parsed: a root the parser is still filling
+      // may not hold its dialogs yet.
+      if (stilledFigures && document.readyState !== "loading")
+        stilledFigures.add(figures[i]);
       var modals = root.querySelectorAll("[aria-modal]");
       if (!modals.length) continue;
       for (var j = 0; j < modals.length; j++) {

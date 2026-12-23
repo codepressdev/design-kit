@@ -149,6 +149,106 @@ describe("createPlanFetchQueue", () => {
     assert.equal(fetches.started.length, 30);
     assert.equal(fetches.state.most, 6);
   });
+
+  it("starts a page jumped to at once in the priority slot when all 6 slots are busy, and never reads one in flight twice (#33879)", async () => {
+    const order = Array.from({ length: 12 }, (_, at) =>
+      at === 0 ? "plan" : `p${at}`,
+    );
+    let ranks = canvas.planFetchRanks(order);
+    const queue = canvas.createPlanFetchQueue({
+      rank: (key) => ranks.get(key) ?? Infinity,
+    });
+    const fetches = held();
+    for (const key of order) queue.add(key, fetches.run(key));
+    await flush();
+    assert.deepEqual(fetches.started, ["plan", "p1", "p2", "p3", "p4", "p5"]);
+    // The person jumps to p10: it is ranked first, but every slot is busy.
+    ranks = canvas.planFetchRanks(order, ["p10"]);
+    assert.equal(queue.prioritize("p10"), true);
+    await flush();
+    assert.deepEqual(fetches.started.slice(6), ["p10"]);
+    assert.equal(queue.active, 7);
+    assert.equal(fetches.state.most, 7);
+    // Negative: asked for again while in flight, nothing more starts.
+    assert.equal(queue.prioritize("p10"), false);
+    await flush();
+    assert.equal(fetches.started.filter((key) => key === "p10").length, 1);
+    // Negative: the priority slot holds one: a second jump waits its turn.
+    ranks = canvas.planFetchRanks(order, ["p11", "p10"]);
+    assert.equal(queue.prioritize("p11"), true);
+    await flush();
+    assert.equal(fetches.started.includes("p11"), false);
+    // p10 ending frees the priority slot for p11; plan..p5 are still busy.
+    await fetches.settle("p10");
+    assert.deepEqual(fetches.started.slice(6), ["p10", "p11"]);
+    assert.equal(fetches.started.includes("p6"), false);
+    // A background slot freeing takes the rest by rank, as before.
+    await fetches.settle("plan");
+    assert.deepEqual(fetches.started.slice(8), ["p9"]);
+    assert.equal(fetches.started.filter((key) => key === "p11").length, 1);
+  });
+
+  it("never runs the same read twice at once: one asked for again while in flight waits for it, even with priority and a slot free, while new content starts beside it (#33879)", async () => {
+    const queue = canvas.createPlanFetchQueue({
+      concurrency: 2,
+      rank: (key) => ({ a: 0, b: 1, c: 2 })[key] ?? 9,
+    });
+    const fetches = held();
+    queue.add("a", fetches.run("a"), { identity: "v1" });
+    queue.add("b", fetches.run("b"), { identity: "v1" });
+    await flush();
+    // a's view let it go and came back: the same read asked for again,
+    // with priority.
+    queue.add("a", fetches.run("a"), { identity: "v1", priority: true });
+    queue.add("c", fetches.run("c"), { identity: "v1" });
+    // b ends: its slot goes to c, not to a second read of a.
+    await fetches.settle("b");
+    assert.deepEqual(fetches.started, ["a", "b", "c"]);
+    assert.equal(queue.prioritize("a"), true);
+    await flush();
+    assert.equal(fetches.started.filter((key) => key === "a").length, 1);
+    // a's first read ends: its next one starts then.
+    await fetches.settle("a");
+    assert.deepEqual(fetches.started, ["a", "b", "c", "a"]);
+    assert.equal(queue.queued, 0);
+    // New content of a (republished) starts beside the read still out.
+    await fetches.settle("c");
+    queue.add("a", fetches.run("a"), { identity: "v2" });
+    await flush();
+    assert.deepEqual(fetches.started, ["a", "b", "c", "a", "a"]);
+  });
+
+  it("a priority add starts at once with every slot busy, but a page already in flight is not read again in the priority slot (#33879)", async () => {
+    const queue = canvas.createPlanFetchQueue({
+      concurrency: 2,
+      rank: () => 0,
+    });
+    const fetches = held();
+    queue.add("a", fetches.run("a"));
+    queue.add("b", fetches.run("b"));
+    await flush();
+    assert.deepEqual(fetches.started, ["a", "b"]);
+    // Re-read of a page in flight, asked for with priority: it waits.
+    queue.add("a", fetches.run("a"), { priority: true });
+    queue.add("c", fetches.run("c"), { priority: true });
+    await flush();
+    assert.deepEqual(fetches.started, ["a", "b", "c"]);
+    assert.equal(queue.queued, 1);
+    // With no priority slot, nothing jumps the queue.
+    const plain = canvas.createPlanFetchQueue({
+      concurrency: 1,
+      priorityConcurrency: 0,
+      rank: () => 0,
+    });
+    const others = held();
+    plain.add("x", others.run("x"));
+    await flush();
+    plain.add("y", others.run("y"), { priority: true });
+    await flush();
+    assert.deepEqual(others.started, ["x"]);
+    await others.settle("x");
+    assert.deepEqual(others.started, ["x", "y"]);
+  });
 });
 
 describe("planFetchRanks", () => {

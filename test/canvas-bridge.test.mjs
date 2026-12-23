@@ -1066,6 +1066,7 @@ function runBridge({
   later = null,
   ids = {},
   names = {},
+  figures = [],
 } = {}) {
   let listeners = {};
   const clock = { t: 1_000_000 };
@@ -1124,8 +1125,10 @@ function runBridge({
     getElementsByName: (name) => names[name] ?? [],
     // The page's iframes: all of them, and those with a srcdoc.
     getElementsByTagName: () => frames,
-    querySelectorAll: () =>
-      frames.filter((f) => f.getAttribute("srcdoc") !== null),
+    querySelectorAll: (selector) =>
+      selector === "[data-kit-figure-page]"
+        ? figures
+        : frames.filter((f) => f.getAttribute("srcdoc") !== null),
     addEventListener: () => {},
     readyState: "loading",
     write: (text) => written.push(text),
@@ -1202,6 +1205,125 @@ function runBridge({
     window,
   };
 }
+
+test("a person's press in the page is said once at its start, a tap and a cancelled press too, but never a click the page's own script makes (#33879)", () => {
+  const child = { contentWindow: { name: "child" } };
+  const { posted, dispatchPhase, hear } = runBridge({ frames: [child] });
+  const presses = () =>
+    posted.filter((message) => message.type === "cp-plan-pointer").length;
+  // Timed by the event's clock, never the page's Date.now (which a page
+  // may stop: the harness's stays put throughout).
+  let at = 5_000;
+  const event = (type, isTrusted = true) => ({
+    type,
+    isTrusted,
+    timeStamp: at,
+    cancelable: true,
+    preventDefault: () => {},
+    stopImmediatePropagation: () => {},
+    touches: [],
+    target: null,
+  });
+  // A tap: touchstart, pointerdown and mousedown, said once.
+  dispatchPhase("touchstart", event("touchstart"), "capture");
+  dispatchPhase("pointerdown", event("pointerdown"), "capture");
+  dispatchPhase("mousedown", event("mousedown"), "capture");
+  assert.equal(presses(), 1);
+  // A later press is said again, heard in the capture phase before the
+  // page's own listeners can cancel it.
+  at += 1_000;
+  dispatchPhase("pointerdown", event("pointerdown"), "capture");
+  assert.equal(presses(), 2);
+  // A touch alone says it too.
+  at += 1_000;
+  dispatchPhase("touchstart", event("touchstart"), "capture");
+  assert.equal(presses(), 3);
+  // The page's script clicking or dispatching a press: nothing said.
+  at += 1_000;
+  dispatchPhase("pointerdown", event("pointerdown", false), "capture");
+  dispatchPhase("click", event("click", false), "capture");
+  assert.equal(presses(), 3);
+  // A press said by a frame in the page is passed on, once; the same from
+  // the canvas (no frame of the page) or a stranger is not.
+  hear({ type: "cp-plan-pointer" }, child.contentWindow);
+  assert.equal(presses(), 4);
+  hear({ type: "cp-plan-pointer" });
+  hear({ type: "cp-plan-pointer" }, { name: "stranger" });
+  assert.equal(presses(), 4);
+});
+
+test("the bridge stills each kit figure once the page is parsed: the 250 ms check skips the ones already done, and a root still being parsed is read again (#33879, #30155)", () => {
+  /** A `figure --page` host; its shadow root counts the reads made of it. */
+  const figure = ({ withRoot = true, withModal = true } = {}) => {
+    const reads = { count: 0 };
+    const modal = {
+      attributes: { "aria-modal": "true" },
+      getAttribute(name) {
+        return this.attributes[name] ?? null;
+      },
+      setAttribute(name, value) {
+        this.attributes[name] = value;
+      },
+      removeAttribute(name) {
+        delete this.attributes[name];
+      },
+    };
+    const sheet = { textContent: "[aria-modal]{color:red}" };
+    const state = { modalIn: withModal };
+    const root = {
+      querySelectorAll: (selector) => {
+        reads.count += 1;
+        if (selector !== "[aria-modal]") return [sheet];
+        return state.modalIn && Object.hasOwn(modal.attributes, "aria-modal")
+          ? [modal]
+          : [];
+      },
+    };
+    return {
+      host: { shadowRoot: withRoot ? root : null },
+      root,
+      reads,
+      modal,
+      sheet,
+      state,
+    };
+  };
+  const first = figure();
+  // Mid-parse: its root is there, its dialog not yet.
+  const parsing = figure({ withModal: false });
+  const late = figure({ withRoot: false });
+  const figures = [first.host, parsing.host, late.host];
+  const { window, document } = runBridge({ figures });
+  // Stilled when the bridge starts: renamed, its sheet following.
+  assert.deepEqual(first.modal.attributes, { "data-kit-aria-modal": "true" });
+  assert.equal(first.sheet.textContent, "[data-kit-aria-modal]{color:red}");
+  // The parser adds the dialog; the next check, still while loading, reads
+  // the root again and stills it.
+  parsing.state.modalIn = true;
+  window.__cpPlanBridge.check();
+  assert.deepEqual(parsing.modal.attributes, {
+    "data-kit-aria-modal": "true",
+  });
+  // Parsed: the next check marks each figure done, and later ones skip it.
+  document.readyState = "interactive";
+  window.__cpPlanBridge.check();
+  const once = first.reads.count;
+  const parsedOnce = parsing.reads.count;
+  for (let tick = 0; tick < 5; tick += 1) window.__cpPlanBridge.check();
+  assert.equal(first.reads.count, once);
+  assert.equal(parsing.reads.count, parsedOnce);
+  // A figure whose root came later, and a new figure, are each read once.
+  late.host.shadowRoot = late.root;
+  const added = figure();
+  figures.push(added.host);
+  window.__cpPlanBridge.check();
+  window.__cpPlanBridge.check();
+  assert.deepEqual(late.modal.attributes, { "data-kit-aria-modal": "true" });
+  assert.deepEqual(added.modal.attributes, { "data-kit-aria-modal": "true" });
+  assert.equal(late.reads.count, 2);
+  assert.equal(added.reads.count, 2);
+  assert.equal(first.reads.count, once);
+});
 
 test("a double-click is said to the host from a view frame only, never the edit frame's or a field's (#22712)", () => {
   assert.deepEqual(parsePlanBridgeMessage({ type: "cp-plan-dblclick" }), {

@@ -22,6 +22,7 @@ const {
   isScriptRenderedHtml,
   isRiskyUrl,
   planPagePaper,
+  planPagePaperCacheForTest,
   sanitizeTwinMarkup,
   twinDrawsSomething,
   twinFixedToAbsolute,
@@ -230,6 +231,75 @@ test("a live page frame takes white paper unless its page may be dark, by its me
     "<style>:root { --color-scheme: dark; }</style>",
   ])
     assert.deepEqual(page(head), WHITE, head);
+});
+
+test("planPagePaper reads a page once: its cache is keyed by length and hash, holds no HTML, keeps the last 64 and answers as a fresh read does (#33879)", () => {
+  const WHITE = { backgroundColor: "#fff" };
+  const BOX = { backgroundColor: "var(--cpc-background, transparent)" };
+  const dark = (n) =>
+    `<!doctype html><html><head><style>:root{color-scheme:dark}</style></head><body><p>${n}${"d".repeat(512)}</p></body></html>`;
+  const light = (n) =>
+    `<!doctype html><html><head><meta name="color-scheme" content="light"></head><body><p>${n}${"l".repeat(512)}</p></body></html>`;
+  const metaDark = (n) =>
+    `<!doctype html><html><head><meta name="color-scheme" content="dark"></head><body><p>${n}</p></body></html>`;
+  const keyOf = (html) => `${html.length}:${twinHash(html)}`;
+  const pages = Array.from({ length: 80 }, (_, n) =>
+    n % 3 === 0 ? dark(n) : n % 3 === 1 ? light(n) : metaDark(n),
+  );
+  for (const html of pages) planPagePaper(html);
+  // Read again: the same paper, and the same object, as the first read.
+  for (const [n, html] of pages.entries()) {
+    const want = n % 3 === 1 ? WHITE : BOX;
+    assert.deepEqual(planPagePaper(html), want, `page ${n}`);
+    assert.equal(planPagePaper(html), planPagePaper(html));
+  }
+  const keys = planPagePaperCacheForTest();
+  assert.equal(keys.length, 64);
+  for (const key of keys) {
+    assert.match(key, /^\d+:[0-9a-z]+$/);
+    assert.ok(key.length < 40, key);
+  }
+  // Negative: no page's HTML is a key, nor part of one.
+  for (const html of pages) {
+    assert.ok(!keys.includes(html));
+    assert.ok(keys.every((key) => !key.includes("<html")));
+  }
+  // The last 64 read are kept, the 16 read before them let go.
+  assert.ok(!keys.includes(keyOf(pages[15])));
+  assert.ok(keys.includes(keyOf(pages[16])));
+  assert.ok(keys.includes(keyOf(pages[79])));
+  // A page read again is kept over one read less recently.
+  planPagePaper(pages[16]);
+  planPagePaper(light(1000));
+  const after = planPagePaperCacheForTest();
+  assert.ok(after.includes(keyOf(pages[16])));
+  assert.ok(!after.includes(keyOf(pages[17])));
+  assert.equal(after.at(-1), keyOf(light(1000)));
+  // Pages differing only in length or scheme are told apart.
+  const a = light(2000);
+  const b = a.replace('content="light"', 'content="dark"');
+  assert.deepEqual(planPagePaper(a), WHITE);
+  assert.deepEqual(planPagePaper(b), BOX);
+  // A page that says no scheme is answered without a hash or a cache entry
+  // (#33879: a document of megabytes cost a full hash on each first read);
+  // one that spells its meta with numeric entities still reads dark.
+  const plain = `<!doctype html><html><body><p>${"p".repeat(4096)}</p></body></html>`;
+  const plainBefore = planPagePaperCacheForTest().length;
+  assert.deepEqual(planPagePaper(plain), WHITE);
+  assert.equal(planPagePaperCacheForTest().length, plainBefore);
+  assert.ok(!planPagePaperCacheForTest().includes(keyOf(plain)));
+  const spelled = `<!doctype html><html><head><meta name="color-&#115;cheme" content="dark"></head><body></body></html>`;
+  assert.deepEqual(planPagePaper(spelled), BOX);
+  const upper = `<!doctype html><html><head><style>:root{COLOR-SCHEME:dark}</style></head><body></body></html>`;
+  assert.deepEqual(
+    planPagePaper(upper),
+    planPagePaper(upper.replace("COLOR-SCHEME", "color-scheme")),
+  );
+  // No text is never cached.
+  const before = planPagePaperCacheForTest().length;
+  planPagePaper("");
+  planPagePaper(null);
+  assert.equal(planPagePaperCacheForTest().length, before);
 });
 
 test("a twin's root starts light, as a frame's document does, unless the page's color-scheme meta asks for another (#30019)", () => {
