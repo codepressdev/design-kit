@@ -16,7 +16,9 @@ import {
   twinHash,
   type CompiledTwin,
 } from "./shadowTwin.ts";
+import { callOwn, readOwn } from "./domRead.ts";
 import type { PlanScrollState } from "./planBridge.ts";
+import { twinTextControl } from "./twinTextProxy.ts";
 
 /** The last pages compiled, by HTML and box: a twin that mounts again (a
  *  page scrolled back into the window) is drawn without compiling again. */
@@ -239,6 +241,29 @@ export interface ShadowTwinProps extends Omit<
   onDrawn?: (html: string) => void;
 }
 
+/** Whether a click is for the field being typed in (`twinTextProxy.ts`) alone,
+ *  as on a search field's clear button: nothing it is in, or is slotted in,
+ *  acts on a click too. */
+function isFieldsOwnClick(event: Event, host: HTMLElement | null): boolean {
+  const [field, ...around] = event.composedPath();
+  if (
+    !host ||
+    !(field instanceof Element) ||
+    twinTextControl(field) !== field ||
+    host.shadowRoot?.activeElement !== field
+  )
+    return false;
+  return around
+    .slice(0, around.indexOf(host))
+    .every(
+      (each) =>
+        !(each instanceof Element) ||
+        !callOwn(each, "matches", "a, button, label, summary, [*|href]") ||
+        (each instanceof HTMLLabelElement &&
+          readOwn(each, "control") === field),
+    );
+}
+
 /**
  * A page drawn as its Static Twin (#30016, `shadowTwin.ts`): an open shadow
  * root with the page's markup and CSS, no script, no frame. It takes the
@@ -401,21 +426,41 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       return () => observer.disconnect();
     }, [html, measure]);
     return (
+      // The page's box on the canvas, outside its shadow root: a design at rest
+      // stays inside its card.
       <div
-        data-testid="plan-canvas-twin"
-        // Its content is never read out (it is inert); a caller standing it
-        // in for a design names it instead, passing aria-hidden undefined.
-        aria-hidden="true"
-        {...rest}
-        ref={setRef}
-        className={className ? `cpc-twin ${className}` : "cpc-twin"}
+        // A click on it is the canvas's, and does nothing by itself.
+        onClickCapture={(event) => {
+          if (!isFieldsOwnClick(event.nativeEvent, hostRef.current))
+            event.preventDefault();
+        }}
         style={{
-          ...style,
+          position: "absolute",
+          left: 0,
+          top: 0,
           width,
           height,
+          overflow: "hidden",
+          contain: "paint",
           visibility: covered ? "hidden" : undefined,
         }}
-      />
+      >
+        <div
+          data-testid="plan-canvas-twin"
+          // Its content is never read out (it is inert); a caller standing it
+          // in for a design names it instead, passing aria-hidden undefined.
+          aria-hidden="true"
+          {...rest}
+          ref={setRef}
+          className={className ? `cpc-twin ${className}` : "cpc-twin"}
+          style={{
+            ...style,
+            width,
+            height,
+            visibility: covered ? "hidden" : undefined,
+          }}
+        />
+      </div>
     );
   },
 );

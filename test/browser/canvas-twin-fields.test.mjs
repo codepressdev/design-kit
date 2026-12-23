@@ -273,6 +273,55 @@ for (const [name, engine] of [
   });
 }
 
+test("WebKit touch: a search field's clear button clears it while it is typed in, in a label or not", async () => {
+  const browser = await webkit.launch();
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+    });
+    const field =
+      '<input type="search" style="display:block;width:280px;font-size:16px">';
+    for (const markup of [field, `<label>${field}</label>`]) {
+      const tab = await context.newPage();
+      await tab.goto(pageUrl);
+      await tab.evaluate(
+        (html) => window.__mount(html),
+        `<!doctype html><html><body style="margin:0">${markup}</body></html>`,
+      );
+      await tab.waitForSelector('[data-testid="plan-canvas"]');
+      await tab.evaluate(() =>
+        window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: 10 })),
+      );
+      const copy = tab.locator(
+        '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
+      );
+      await copy.waitFor();
+      await tab.waitForSelector('[data-page-key="a"][data-revealed="true"]');
+      const box = await copy.boundingBox();
+      await tab.touchscreen.tap(box.x + 60, box.y + 10);
+      await tab.waitForSelector('[data-page-key="b"][data-revealed="true"]');
+      const frame = await (await tab.$('iframe[title="b"]')).contentFrame();
+      const holds = (value) =>
+        frame.waitForFunction(
+          (wanted) => document.querySelector("input")?.value === wanted,
+          value,
+        );
+      await tab.keyboard.type("abc");
+      await holds("abc");
+      assert.equal(
+        await copy.evaluate((twin) => twin.shadowRoot.activeElement?.localName),
+        "input",
+      );
+      await tab.touchscreen.tap(box.x + 268, box.y + 10);
+      await holds("");
+      await tab.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test("WebKit touch: an editable region stays in its frame, where a second tap or a Tab types; a text field types at the first tap", async () => {
   const browser = await webkit.launch();
   try {

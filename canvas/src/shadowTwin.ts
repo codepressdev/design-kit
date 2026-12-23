@@ -202,6 +202,9 @@ const DROPPED_ATTRS = new Set([
   "integrity",
   "is",
   "popovertarget",
+  "command",
+  "commandfor",
+  "interestfor",
 ]);
 
 const NAMED_ENTITIES: Record<string, string> = {
@@ -792,12 +795,19 @@ function cssArguments(
   return { parts, end: -1 };
 }
 
+/** An at-rule's name, escapes and all. */
+const AT_KEYWORD = /@(?:[\w-]|\\(?:[0-9a-f]{1,6}\s?|[^0-9a-f\n\r\f]))+/gi;
+
 /** CSS that fetches or runs nothing a twin should not: `@import` goes (a
  *  constructed sheet takes none), and a `url()` with a script scheme, a
  *  legacy `expression()` or `-moz-binding` becomes `none`. */
 function quietCss(css: string): string {
   return css
-    .replace(/@import\b[^;{}]*;?/gi, "")
+    .replace(AT_KEYWORD, (at) => {
+      const name = unescapeCss(at);
+      return /^@import$/i.test(name) ? name : at;
+    })
+    .replace(/@import\b[^;{}]*;?/gi, " ")
     .replace(/url\(\s*(['"]?)\s*(?:javascript|vbscript):[^)]*\)/gi, "none")
     .replace(/expression\s*\(/gi, "none(")
     .replace(/-moz-binding\s*:[^;}]*/gi, "");
@@ -1665,8 +1675,15 @@ const sheets = new Map<string, CSSStyleSheet>();
  * The twin's own frame inside its shadow root: the host is the page's box
  * and clips to it; the box (`[data-cp-twin-box]`, inert) is the page's width
  * and takes no pointer, so nothing in the page hovers, focuses or selects.
+ * The host is a plain box with no more boxes of its own, as a live page has
+ * none, and the pointer over it is the card's: `!important` in the first
+ * layer, which has no name, is above any of the page's.
  */
 export const TWIN_HOST_CSS =
+  "@layer{:host{display:block!important;cursor:inherit!important;columns:auto!important;scroll-marker-group:none!important}" +
+  ":host::before,:host::after{content:none!important}" +
+  // On its own: an engine without it drops the rule.
+  ":host::scroll-button(*){content:none!important}}" +
   ":host{display:block;overflow:hidden;contain:paint}" +
   "[data-cp-twin-box]{display:block;width:100%;position:relative;pointer-events:none;user-select:none;-webkit-user-select:none}";
 
@@ -1790,7 +1807,8 @@ export const MAX_HOISTED_FONT_RULES = 32;
  *  document holding the font's text and the browser decoding it. */
 export const MAX_HOISTED_FONT_RULE_CHARS = 256 * 1024;
 
-/** The hoisted rules, oldest first, by their hash (#30849). */
+/** The hoisted rules as the browser writes them, oldest first, by the hash of
+ *  the page's own text (#30849). */
 const hoistedFonts = new Map<string, string>();
 /** The twin roots that drew with each rule, held weakly: a rule a twin on
  *  the page still draws with is never let go (#30849). */
@@ -1823,6 +1841,49 @@ function liveFontUsers(key: string): WeakRef<ShadowRoot>[] {
   return live;
 }
 
+/**
+ * `rule` as the browser writes it, when the browser reads it as one
+ * `@font-face` rule and reads what it wrote as the same rule again, also with
+ * another after it; else null. Read in a document of its own, never shown,
+ * which draws and loads nothing. The second read leaves out the middle of an
+ * inlined font, whose letters end nothing, so a large one is read only once.
+ */
+function fontFaceText(rule: string, doc: Document): string | null {
+  try {
+    const aside = (fontReader ??= doc.implementation.createHTMLDocument(""));
+    const read = (css: string): (string | null)[] => {
+      const style = aside.createElement("style");
+      style.textContent = css;
+      aside.head.append(style);
+      const texts = Array.from(style.sheet!.cssRules, (each) =>
+        each.type === CSS_FONT_FACE_RULE ? each.cssText : null,
+      );
+      style.remove();
+      return texts;
+    };
+    const [text, ...more] = read(rule);
+    if (!text || more.length > 0) return null;
+    const short = text.replace(LONG_DATA, "$1$2");
+    const again = read(`${short}\n${short}`);
+    return again.length === 2 && again.every((each) => each === short)
+      ? text
+      : null;
+  } catch {
+    return null;
+  }
+}
+/** A long run of base64, but for its ends (what stands next to them can give
+ *  those a meaning: an escape, a comment). */
+const LONG_DATA =
+  /([A-Za-z0-9+/=]{16})[A-Za-z0-9+/=]{64,}([A-Za-z0-9+/=]{16})/g;
+/** The last rules `fontFaceText` refused, by `twinHash`: a page drawn again
+ *  does not read them again. */
+const notFontRules = new Set<string>();
+/** The document `fontFaceText` reads in. */
+let fontReader: Document | undefined;
+/** `CSSRule.FONT_FACE_RULE`. */
+const CSS_FONT_FACE_RULE = 5;
+
 /** The document's `<style data-cpc-twin-fonts>`, made when absent. */
 function twinFontsStyle(doc: Document): HTMLStyleElement {
   let style = doc.head?.querySelector<HTMLStyleElement>(
@@ -1845,7 +1906,8 @@ function twinFontsStyle(doc: Document): HTMLStyleElement {
  * or one this call hoists: those stay, past the cap if they must. The sheet
  * is written again only when a rule new to it is added (or one goes), so a
  * twin that mounts again with fonts already there changes nothing in the
- * document's font set. A rule over `MAX_HOISTED_FONT_RULE_CHARS` is skipped.
+ * document's font set. A rule over `MAX_HOISTED_FONT_RULE_CHARS`, or one the
+ * browser does not read as a font rule (`fontFaceText`), is skipped.
  */
 export function hoistTwinFonts(
   fonts: readonly string[],
@@ -1866,13 +1928,22 @@ export function hoistTwinFonts(
   for (const rule of fonts) {
     if (rule.length > MAX_HOISTED_FONT_RULE_CHARS) continue;
     const key = twinHash(rule);
-    keys.add(key);
-    if (hoistedFonts.has(key)) {
+    const known = hoistedFonts.get(key);
+    if (known !== undefined) {
+      keys.add(key);
       hoistedFonts.delete(key);
-      hoistedFonts.set(key, rule);
+      hoistedFonts.set(key, known);
       continue;
     }
-    hoistedFonts.set(key, rule);
+    if (notFontRules.has(key)) continue;
+    const text = fontFaceText(rule, doc);
+    if (text === null) {
+      if (notFontRules.size >= MAX_HOISTED_FONT_RULES) notFontRules.clear();
+      notFontRules.add(key);
+      continue;
+    }
+    keys.add(key);
+    hoistedFonts.set(key, text);
     changed = true;
   }
   if (root) {
@@ -2046,7 +2117,12 @@ export function renderTwin(
   // The box is a static, inert picture of the page (nothing in it is pressed,
   // focused or read out), so the UI recorder leaves it out of its layout
   // checks: a scaled-down copy of a 44px button is not an 11px tap target.
-  template.innerHTML = `<div data-cp-twin-box data-layout-ignore inert>${compiled.markup}</div>`;
+  const box = template.content.ownerDocument.createElement("div");
+  for (const name of ["data-cp-twin-box", "data-layout-ignore", "inert"])
+    box.setAttribute(name, "");
+  // Read inside the box, so the page's markup stays in it whatever it closes.
+  box.innerHTML = compiled.markup;
+  template.content.append(box);
   sanitizeTwinTree(template.content);
   const nodes: Node[] = [];
   if (sheet && host) {

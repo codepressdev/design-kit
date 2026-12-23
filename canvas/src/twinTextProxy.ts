@@ -99,10 +99,11 @@ export function planTextProxyWanted(): boolean {
   return isWebKit();
 }
 
+/** (By what it is: markup can give another kind of element the same name.) */
 const editsValue = (
   el: Element,
 ): el is HTMLInputElement | HTMLTextAreaElement =>
-  el.localName === "input" || el.localName === "textarea";
+  el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
 
 /** The text control a tap on a twin hit (a text input or a textarea), or
  *  null: a button, select, checkbox or picker needs no keyboard, and a
@@ -110,9 +111,8 @@ const editsValue = (
  *  markup stays in its own frame, where a second tap types. */
 export function twinTextControl(hit: Element | null): HTMLElement | null {
   if (!hit) return null;
-  const field = closestOwn(hit, "input, textarea");
-  if (field) {
-    const control = field as HTMLInputElement | HTMLTextAreaElement;
+  const control = closestOwn(hit, "input, textarea");
+  if (control && editsValue(control)) {
     if (control.disabled || control.readOnly) return null;
     if (
       control.localName === "input" &&

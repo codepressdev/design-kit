@@ -403,6 +403,178 @@ const schemeHost = (page, scheme) =>
     document.head.append(theme);
   }, scheme === "dark");
 
+for (const [name, engine] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+]) {
+  test(`${name}: a still copy's box clips and contains its content; the copy keeps its size, class, name and focus ring, and moves nothing going live`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1000, height: 700 },
+      });
+      const config = {
+        pool: 0,
+        budget: 0,
+        pages: ["a", "b"].map((key, index) => ({
+          key,
+          title: `Design ${key}`,
+          html: `<!doctype html><html><body style="margin:0;background:rgb(250,250,210)"><button>${key}</button></body></html>`,
+          // The larger one is the page in view, live on touch.
+          viewport: { width: 300, height: 200 + index * 60 },
+          placement: { x: 40 + index * 400, y: 60 },
+        })),
+      };
+      const read = () =>
+        page.evaluate(() => {
+          const twin = document.querySelector(
+            '[data-page-key="a"] [data-testid="plan-canvas-twin"]',
+          );
+          const box = twin.parentElement;
+          const rect = (element) => {
+            const { x, y, width, height } = element.getBoundingClientRect();
+            return [x, y, width, height].map(Math.round);
+          };
+          const { overflow, contain } = getComputedStyle(box);
+          return {
+            overflow,
+            contain,
+            twins: document.querySelectorAll(".cpc-twin").length,
+            size: [twin.style.width, twin.style.height],
+            skips: getComputedStyle(twin).contentVisibility,
+            backdrop: twin.style.backgroundColor,
+            page: rect(twin.closest("[data-page-key]")),
+            box: rect(box),
+            twin: rect(twin),
+          };
+        });
+      for (const touch of [true, false]) {
+        await mount(page, { ...config, touch });
+        await page.waitForSelector(settledTwin("a"));
+        const { page: card, box, twin, ...rest } = await read();
+        assert.deepEqual(rest, {
+          overflow: "hidden",
+          contain: "paint",
+          twins: 2,
+          size: ["300px", "200px"],
+          skips: touch ? "auto" : "visible",
+          backdrop: "rgb(250, 250, 210)",
+        });
+        assert.deepEqual(box, card);
+        assert.deepEqual(twin, card);
+      }
+
+      // Reached by the keyboard, the ring is drawn all round the card, here
+      // away from the window's edges.
+      await page.evaluate(() =>
+        window.__view.update(() => ({ fit: false, scale: 1, x: 40, y: 60 })),
+      );
+      await page.waitForFunction(
+        () =>
+          document.querySelector('[data-page-key="a"]').getBoundingClientRect()
+            .y === 60,
+      );
+      const twin = page.locator(settledTwin("a"));
+      const named = page.getByRole("button", { name: /Design a/ });
+      assert.ok((await named.count()) > 0, "named for a screen reader");
+      const place = (await read()).page;
+      await page.keyboard.press("Tab");
+      await twin.evaluate((element) => element.focus());
+      const ring = await page.evaluate(() => {
+        const card = document.querySelector('[data-page-key="a"]');
+        const style = getComputedStyle(card);
+        return {
+          style: style.outlineStyle,
+          at:
+            parseFloat(style.outlineOffset) +
+            parseFloat(style.outlineWidth) / 2,
+          colour: style.outlineColor,
+        };
+      });
+      assert.equal(ring.style, "solid");
+      const [x, y, width, height] = place;
+      const rgb = (colour) => colour.match(/\d+/g).slice(0, 3).map(Number);
+      const apart = (one, other) =>
+        Math.max(...rgb(one).map((part, i) => Math.abs(part - rgb(other)[i])));
+      // Far nearer the ring's colour than the canvas just past it, not equal
+      // to it: Chromium draws a frame or so of a new ring a little lighter.
+      for (const [side, point, past] of [
+        ["left", [x - ring.at, y + height / 2], [-12, 0]],
+        ["right", [x + width + ring.at - 1, y + height / 2], [12, 0]],
+        ["bottom", [x + width / 2, y + height + ring.at - 1], [0, 12]],
+      ]) {
+        const drawn = await settledColourAt(page, ...point);
+        const canvas = await settledColourAt(
+          page,
+          point[0] + past[0],
+          point[1] + past[1],
+        );
+        assert.ok(
+          apart(drawn, ring.colour) * 4 < apart(drawn, canvas),
+          `${side}: ${drawn} for a ring of ${ring.colour} on ${canvas}`,
+        );
+      }
+
+      await page.evaluate((c) => window.__update(c), {
+        ...config,
+        touch: false,
+        pool: 1,
+        pages: config.pages.map((each) => ({
+          ...each,
+          pinnedLive: each.key === "a",
+        })),
+      });
+      await page.waitForSelector('[data-page-key="a"][data-revealed="true"]');
+      const live = await read();
+      assert.deepEqual(live.page, place);
+      assert.deepEqual(live.box, place);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test(`${name}: a page adds only its font rules to the document, each once`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1000, height: 700 },
+      });
+      const html = (text) => `<!doctype html><html><head><style>
+        @font-face { font-family: "Page Sans"; src: url(data:font/woff2;base64,d09GMg==) format("woff2"); font-weight: 100 900 }
+        p { color: rgb(1, 2, 3) }
+        @media (min-width: 1px) { @font-face { font-family: Wide; src: local("Arial") } }
+      </style></head><body><p>${text}</p></body></html>`;
+      await mount(page, {
+        pool: 0,
+        pages: ["a", "b"].map((key, index) => ({
+          key,
+          title: key,
+          html: html(key),
+          viewport: { width: 300, height: 200 },
+          placement: { x: index * 400, y: 0 },
+        })),
+      });
+      await page.waitForSelector(settledTwin("b"));
+      const rules = await page.evaluate(() =>
+        [
+          ...document.querySelector("style[data-cpc-twin-fonts]").sheet
+            .cssRules,
+        ].map((rule) => [
+          rule.constructor.name,
+          rule.style.getPropertyValue("font-family").replace(/"/g, ""),
+          rule.style.getPropertyValue("src").includes("d09GMg=="),
+        ]),
+      );
+      assert.deepEqual(rules, [
+        ["CSSFontFaceRule", "Page Sans", true],
+        ["CSSFontFaceRule", "Wide", false],
+      ]);
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
 /** The colour drawn at a page box's empty bottom-right corner, as "r,g,b". */
 /** A page's twin once drawn and done fading in over its "Drawing…"
  *  placeholder (#30586): its pixels are its own, not mid-fade. */
@@ -411,14 +583,23 @@ const settledTwin = (key) =>
 
 async function cornerColour(page, key) {
   const box = await page.locator(`[data-page-key="${key}"]`).boundingBox();
-  const png = await page.screenshot({
-    clip: {
-      x: box.x + box.width - 12,
-      y: box.y + box.height - 12,
-      width: 1,
-      height: 1,
-    },
-  });
+  return colourAt(page, box.x + box.width - 12, box.y + box.height - 12);
+}
+
+/** `colourAt`, once two pictures in a row agree, or the last of 20. */
+async function settledColourAt(page, x, y) {
+  let colour;
+  for (let tries = 0; tries < 20; tries += 1) {
+    const next = await colourAt(page, x, y);
+    if (next === colour) break;
+    colour = next;
+  }
+  return colour;
+}
+
+/** The colour drawn at a point of the window, as "r,g,b". */
+async function colourAt(page, x, y) {
+  const png = await page.screenshot({ clip: { x, y, width: 1, height: 1 } });
   return page.evaluate(async (b64) => {
     const image = new Image();
     image.src = `data:image/png;base64,${b64}`;
