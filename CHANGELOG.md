@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.37.2
+
+### Patch Changes
+
+- 7896a2b: A design at rest on the canvas always stays inside its card.
+
 ## 0.37.1
 
 ### Patch Changes
