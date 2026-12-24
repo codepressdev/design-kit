@@ -11,6 +11,7 @@
 import {
   PAGE_PICTURE_MAX_BYTES,
   parsePagePicture,
+  pictureFitsLayout,
   type PagePicture,
 } from "./pagePicture.ts";
 import {
@@ -185,7 +186,7 @@ export function createPictureStore({
             : null;
         if (
           !file ||
-          file.header.layout !== pictureLayout() ||
+          !pictureFitsLayout(file.header, pictureLayout()) ||
           !pictureHeaderFits(file.header, size)
         ) {
           fail(entry);

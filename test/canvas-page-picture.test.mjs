@@ -107,6 +107,12 @@ test("a file that is not a whole page picture reads as none", () => {
     "a layout this build does not know": withHeader(
       (h) => void (h.layout = "tight"),
     ),
+    "layouts that leave out its own": withHeader(
+      (h) => void (h.layouts = ["rounded-bars"]),
+    ),
+    "a layout among them this build does not know": withHeader(
+      (h) => void (h.layouts = ["fractional", "tight"]),
+    ),
     "no list of controls": withHeader((h) => void delete h.controls),
     "a control with no name": withHeader((h) => void delete h.controls[0].is),
     "a control with no box": withHeader(
@@ -147,6 +153,11 @@ test("a file that is not a whole page picture reads as none", () => {
     assert.equal(canvas.parsePagePicture(bytes), null, name);
   assert.notEqual(canvas.parsePagePicture(withHeader(() => undefined)), null);
   assert.notEqual(canvas.parsePagePicture(encode({ fonts: [] })), null);
+  // #33962: right for each layout, and still a picture to an older build,
+  // which reads its own layout alone.
+  const layouts = ["fractional", "rounded-bars"];
+  const { header } = canvas.parsePagePicture(encode({ layouts }));
+  assert.deepEqual([header.layout, header.layouts], ["fractional", layouts]);
 });
 
 test("a size listed in one scheme is for both", () => {

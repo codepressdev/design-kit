@@ -75,26 +75,72 @@ export function pictureFontsMatch(
 /** The test line: 13 px text at 1.5 is 19.5 px high. */
 const LINES = 40;
 const LINE = 19.5;
-let layout: PagePictureLayout | null = null;
+/** The width of the test scrollbar, in px. */
+const BAR = 8;
+let layout: { known: PagePictureLayout | null } | null = null;
 
-/** How this device lays out a line of text (#33479). */
-export function pictureLayout(): PagePictureLayout {
-  if (layout) return layout;
+/** An element of the device's own style alone, added to the page unseen for as
+ *  long as `read` takes. */
+function probe<T>(css: string, read: (el: HTMLElement) => T): T {
+  const el = document.createElement("div");
+  el.style.cssText =
+    "all:initial;position:absolute;visibility:hidden;display:block;" + css;
+  document.body.append(el);
+  try {
+    return read(el);
+  } finally {
+    el.remove();
+  }
+}
+
+/** Whether a scrollbar a page styles takes its width from what it scrolls. In
+ *  a shadow root, so the rule is for it alone; a sheet made by script is not
+ *  refused by a content policy. False where that is not possible. */
+function styledBarTakesWidth(): boolean {
+  return probe("width:100px;height:50px;overflow:hidden", (host) => {
+    try {
+      const root = host.attachShadow({ mode: "open" });
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(
+        `div{width:100px;height:50px;overflow-y:scroll}div::-webkit-scrollbar{width:${BAR}px}`,
+      );
+      root.adoptedStyleSheets = [sheet];
+      const scroller = document.createElement("div");
+      root.append(scroller);
+      return scroller.clientWidth === 100 - BAR;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * How this device lays out a page (#33479), which says the pictures it draws.
+ * Its lines decide: with their fractions kept (iOS 27, Android), it is
+ * `fractional`, whatever its scrollbars do. The `rounded-bars` pictures are made as
+ * iOS 26 lays a page out, where a styled scrollbar takes its width too
+ * (#33962); a device that rounds its lines and gives a scrollbar no width is
+ * neither, and draws no picture: null.
+ */
+export function pictureLayout(): PagePictureLayout | null {
+  if (layout) return layout.known;
   if (typeof document === "undefined" || !document.body) return "fractional";
-  const probe = document.createElement("div");
-  probe.style.cssText =
-    "all:initial;position:absolute;visibility:hidden;display:block;" +
-    "font:13px/1.5 sans-serif";
-  for (let line = 0; line < LINES; line += 1)
-    probe.append(line ? document.createElement("br") : "", "x");
-  document.body.append(probe);
-  // As laid out, whatever the page is zoomed to.
-  const height = parseFloat(getComputedStyle(probe).height);
-  probe.remove();
+  const height = probe("font:13px/1.5 sans-serif", (el) => {
+    for (let line = 0; line < LINES; line += 1)
+      el.append(line ? document.createElement("br") : "", "x");
+    // As laid out, whatever the page is zoomed to.
+    return parseFloat(getComputedStyle(el).height);
+  });
   // Nothing is laid out (a hidden page, a test): asked again next time.
   if (!(height > 0)) return "fractional";
-  return (layout =
-    Math.abs(height - LINES * LINE) < LINES / 4 ? "fractional" : "rounded");
+  const known =
+    Math.abs(height - LINES * LINE) < LINES / 4
+      ? "fractional"
+      : styledBarTakesWidth()
+        ? "rounded-bars"
+        : null;
+  layout = { known };
+  return known;
 }
 
 /** The pictures refused for their fonts, by content: no other listing, size

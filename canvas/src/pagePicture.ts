@@ -60,13 +60,33 @@ export interface PagePictureTile {
 
 /** How the browser that drew the page lays out a line of text: at its exact
  *  height, or rounded down to a whole px (WebKit before 27), which moves
- *  everything below it (#33479). A device draws only pictures laid out as it
- *  lays out the page. */
-export const PAGE_PICTURE_LAYOUTS = ["fractional", "rounded"] as const;
+ *  everything below it (#33479), with a styled scrollbar taking its width
+ *  (#33962). A device draws only pictures laid out as it lays out the page. A
+ *  phone page from before #33962 calls any phone that rounds its lines
+ *  "rounded": no picture is ever listed by that name, so it draws none. */
+export const PAGE_PICTURE_LAYOUTS = ["fractional", "rounded-bars"] as const;
 export type PagePictureLayout = (typeof PAGE_PICTURE_LAYOUTS)[number];
 
-/** The layout of a picture made in Chromium, as every picture is today. */
+/** The layout Chromium has by itself. The other is laid out for it (#33962). */
 export const CHROMIUM_PICTURE_LAYOUT = "fractional" satisfies PagePictureLayout;
+export const ROUNDED_PICTURE_LAYOUT =
+  "rounded-bars" satisfies PagePictureLayout;
+
+/**
+ * Whether a picture, by its file's header or its listing, is right for a
+ * device that lays pages out as `device`. `layouts` names every layout it is
+ * right for; one made before that was written is right for its own alone.
+ */
+export function pictureFitsLayout(
+  picture: { layout?: string; layouts?: readonly string[] },
+  device: PagePictureLayout | null,
+): boolean {
+  return (
+    device !== null &&
+    (picture.layout === device ||
+      (Array.isArray(picture.layouts) && picture.layouts.includes(device)))
+  );
+}
 
 /** What names a control of the page, in the page the picture was taken of and
  *  in the live one (`PAGE_CONTROL_SCRIPT`). */
@@ -137,8 +157,12 @@ export interface PagePictureHeader {
   schemes: PagePictureScheme[];
   /** Top to bottom, touching, covering the whole height. */
   tiles: PagePictureTile[];
-  /** In document order. */
   layout: PagePictureLayout;
+  /** Every layout it is right for (#33962): the page is the same in them to
+   *  1 screen px on a zoomed-out canvas. Absent in older files, which are
+   *  right for their own alone. */
+  layouts?: PagePictureLayout[];
+  /** In document order. */
   fields: PagePictureField[];
   /** In document order. */
   controls: PagePictureControl[];
@@ -170,7 +194,7 @@ export function encodePagePicture(
     offset += webp.byteLength;
     return tile;
   });
-  const { width, height, scale, scheme, schemes, layout } = header;
+  const { width, height, scale, scheme, schemes, layout, layouts } = header;
   const { fields, controls, fonts } = header;
   const full: PagePictureHeader = {
     version: PAGE_PICTURE_VERSION,
@@ -181,6 +205,7 @@ export function encodePagePicture(
     schemes,
     tiles: placed,
     layout,
+    ...(layouts ? { layouts } : {}),
     fields,
     controls,
     fonts,
@@ -307,8 +332,18 @@ function isHeader(
 ): value is PagePictureHeader {
   if (!isRecord(value) || value.version !== PAGE_PICTURE_VERSION) return false;
   const { width, height, scale, scheme, schemes, tiles, fields, fonts } = value;
-  const { controls, layout } = value;
-  if (!(PAGE_PICTURE_LAYOUTS as readonly unknown[]).includes(layout))
+  const { controls, layout, layouts } = value;
+  const isLayout = (value: unknown) =>
+    (PAGE_PICTURE_LAYOUTS as readonly unknown[]).includes(value);
+  if (!isLayout(layout)) return false;
+  if (
+    layouts !== undefined &&
+    !(
+      Array.isArray(layouts) &&
+      layouts.every(isLayout) &&
+      layouts.includes(layout)
+    )
+  )
     return false;
   if (!isCount(width) || !isCount(height) || !isScheme(scheme)) return false;
   if (!(PAGE_PICTURE_SCALES as readonly unknown[]).includes(scale))
