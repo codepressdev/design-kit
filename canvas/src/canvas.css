@@ -551,7 +551,7 @@ button.cpc-label-title:focus-visible {
 
 /* On a touch screen, where the label has its full room (which holds a
    host's 32 px touch-sized actions), pills are touch-sized too, with wider
-   gaps. A compact label holds them to its line. */
+   gaps. A compact label holds them to 24 px, or to its line without room. */
 .cpc-label:not(.cpc-label--compact) .cpc-states--coarse,
 .cpc-label:not(.cpc-label--compact) .cpc-states--coarse .cpc-states-scroll {
   height: 2rem;
@@ -567,6 +567,22 @@ button.cpc-label-title:focus-visible {
   padding: 0 0.75rem;
   font-size: 12px;
   line-height: calc(2rem - 2px);
+}
+
+/* A compact label with room for a touch target (`labelFit`'s `tap`, which
+   laid-out rows always leave) holds its touch pills at 24 px, the least a
+   touch target is, rather than its 16 px line. */
+.cpc-label--compact.cpc-label--tap .cpc-states--coarse,
+.cpc-label--compact.cpc-label--tap .cpc-states--coarse .cpc-states-scroll {
+  height: 1.5rem;
+  gap: 0.5rem;
+}
+
+.cpc-label--compact.cpc-label--tap .cpc-states--coarse .cpc-state {
+  height: 1.5rem;
+  padding: 0 0.625rem;
+  font-size: 12px;
+  line-height: calc(1.5rem - 2px);
 }
 
 .cpc-states-word,

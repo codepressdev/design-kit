@@ -1716,6 +1716,11 @@ export const PLAN_LABEL_FULL_ROOM = 32 + 3 + PLAN_LABEL_RING_OUT * 2;
 /** The least a compact label is: its 16 px line. */
 export const PLAN_LABEL_LINE = 16;
 
+/** The least a touch target is, in screen px (WCAG 2.5.8). A compact label
+ *  with room for it holds a touch screen's state pills at this height
+ *  rather than its 16 px line. */
+export const PLAN_LABEL_TAP = 24;
+
 /**
  * The room above each page for its label (#30019), in content px: from its
  * box's top up to the nearest box above whose width meets its own, or
@@ -1743,19 +1748,20 @@ export function labelRooms(boxes: readonly CanvasRect[]): number[] {
  * How a page's label fits the `room` above its box (content px) at `scale`:
  * whole, or compact (its actions held to its line) and no taller than the
  * room left once a ring above and its own lift are kept clear (never under
- * its line).
+ * its line). `tap`: the label has room for a `PLAN_LABEL_TAP` touch target,
+ * so a touch screen's actions keep that height even when it is compact.
+ * Laid-out rows always leave a compact label that room, even at the least
+ * zoom (`CANVAS_PAGE_CLEARANCE` × `CANVAS_MIN_SCALE` is 36 screen px).
  */
 export function labelFit(
   room: number,
   scale: number,
-): { compact: boolean; maxHeight: number | null } {
+): { compact: boolean; maxHeight: number | null; tap: boolean } {
   const screen = room * scale;
   if (!Number.isFinite(screen) || screen >= PLAN_LABEL_FULL_ROOM)
-    return { compact: false, maxHeight: null };
-  return {
-    compact: true,
-    maxHeight: Math.max(PLAN_LABEL_LINE, screen - PLAN_LABEL_RING_OUT * 2),
-  };
+    return { compact: false, maxHeight: null, tap: true };
+  const maxHeight = Math.max(PLAN_LABEL_LINE, screen - PLAN_LABEL_RING_OUT * 2);
+  return { compact: true, maxHeight, tap: maxHeight >= PLAN_LABEL_TAP };
 }
 
 // ── A page's side toolbar (#30590, #30718) ──────────────────────────────────

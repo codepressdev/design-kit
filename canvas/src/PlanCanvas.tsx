@@ -6920,6 +6920,9 @@ function PageLabel({
         copy && "cpc-label--copy",
         movable && (lifted ? "cpc-label--grabbing" : "cpc-label--grab"),
         fit.compact && "cpc-label--compact",
+        // A compact label with room for a touch target keeps its touch
+        // pills that tall (`PLAN_LABEL_TAP`).
+        fit.compact && fit.tap && "cpc-label--tap",
       )}
       data-compact={fit.compact || undefined}
       style={{
@@ -7006,7 +7009,8 @@ function PageLabel({
 /**
  * #30658: a page's state strip, at the end of its label: a pill for each
  * state of each of its `data-kit-state` groups (the one shown pressed), and
- * Reset. It is the label's height, so a compact label (`labelFit`) holds it;
+ * Reset. It is the label's height, so a compact label (`labelFit`) holds it
+ * (on a touch screen, at a touch target's height when the label has room);
  * what does not fit scrolls inside the strip, the title keeps a share of the
  * line, and below `PLAN_STATES_MIN_LABEL` screen px it is not drawn. A press
  * on it never picks the page up.

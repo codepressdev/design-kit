@@ -41,6 +41,7 @@ const {
   PLAN_PAGE_TOUCH_MAX_HEIGHT,
   PLAN_LABEL_FULL_ROOM,
   PLAN_LABEL_LINE,
+  PLAN_LABEL_TAP,
   PLAN_LABEL_RING_OUT,
   labelFit,
   labelRooms,
@@ -982,20 +983,43 @@ describe("labelRooms and labelFit", () => {
     expect(labelFit(Infinity, 0.25)).toEqual({
       compact: false,
       maxHeight: null,
+      tap: true,
     });
-    expect(labelFit(116, 1)).toEqual({ compact: false, maxHeight: null });
+    expect(labelFit(116, 1)).toEqual({
+      compact: false,
+      maxHeight: null,
+      tap: true,
+    });
     expect(labelFit(PLAN_LABEL_FULL_ROOM, 1).compact).toBe(false);
     // 116 content px at 25% is 29 screen px: the label is compact, and its
-    // own lift and a ring above (3 px each) keep 23 px for it.
+    // own lift and a ring above (3 px each) keep 23 px for it, too little
+    // for a touch target.
     expect(labelFit(116, 0.25)).toEqual({
       compact: true,
       maxHeight: 29 - PLAN_LABEL_RING_OUT * 2,
+      tap: false,
     });
     // Never under its line.
     expect(labelFit(10, 0.25)).toEqual({
       compact: true,
       maxHeight: PLAN_LABEL_LINE,
+      tap: false,
     });
+  });
+
+  it("a compact label between laid-out rows has room for a 24 px touch target, even at the least zoom", () => {
+    // Laid-out rows are at least the clearance apart: 36 screen px at 25%.
+    const fit = labelFit(CANVAS_PAGE_CLEARANCE, CANVAS_MIN_SCALE);
+    expect(fit.compact).toBe(true);
+    expect(fit.maxHeight).toBeGreaterThanOrEqual(PLAN_LABEL_TAP);
+    expect(fit.tap).toBe(true);
+    // Just under the room a touch target needs, it is held to its line.
+    expect(labelFit(PLAN_LABEL_TAP + PLAN_LABEL_RING_OUT * 2 - 1, 1).tap).toBe(
+      false,
+    );
+    expect(labelFit(PLAN_LABEL_TAP + PLAN_LABEL_RING_OUT * 2, 1).tap).toBe(
+      true,
+    );
   });
 });
 
