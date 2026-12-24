@@ -596,6 +596,7 @@ export function useTwinTextProxy({
   typedAhead,
   onFocus,
   onRestart = () => {},
+  onGive = () => {},
 }: {
   enabled: boolean;
   frameRef: RefObject<HTMLIFrameElement | null>;
@@ -615,6 +616,8 @@ export function useTwinTextProxy({
   /** A Tab moved the proxy to another field: say it to the frame, as
    *  after a tap (`bridgeReady`). */
   onRestart?: () => void;
+  /** What the person typed here is about to go into the frame's fields. */
+  onGive?: () => void;
 }): TwinTextProxy {
   const liveRef = useRef<Live | null>(null);
   const queueRef = useRef(typedAhead);
@@ -634,6 +637,8 @@ export function useTwinTextProxy({
   onFocusRef.current = onFocus;
   const onRestartRef = useRef(onRestart);
   onRestartRef.current = onRestart;
+  const onGiveRef = useRef(onGive);
+  onGiveRef.current = onGive;
 
   const post = useCallback(
     (message: unknown) => {
@@ -1091,6 +1096,7 @@ export function useTwinTextProxy({
   const flush = useCallback<TwinTextProxy["flush"]>(
     (controls) => {
       const typed = queueRef.current.splice(0);
+      if (typed.length > 0) onGiveRef.current();
       const names = [
         ...(controls ?? []),
         ...[...typed, liveRef.current].flatMap(
@@ -1126,6 +1132,7 @@ export function useTwinTextProxy({
       if (!live.tapSeen || !replayed) return;
       const state = stateOf(live);
       const typed = state.value !== live.startValue;
+      onGiveRef.current();
       live.phase = "begun";
       live.sent = {
         value: state.value,

@@ -184,6 +184,7 @@ import {
 } from "./pictureModel.ts";
 import { pictureRefused } from "./pictureFonts.ts";
 import { createPictureStore, type PictureStore } from "./pictureStore.ts";
+import { TypedCheck } from "./typedCheck.ts";
 import {
   planTextProxyWanted,
   pictureFieldAt,
@@ -2263,6 +2264,7 @@ export function PlanCanvas({
       const memory = pageMemory.get(pageSizeKey(page.key, page.viewport));
       if (memory && change.group === null && change.state === null) {
         memory.fields = null;
+        memory.typedCheck.forget();
         memory.typedAhead.length = 0;
         // A page with no HTML here keeps its snapshot, with the fields in it.
         memory.fieldsLost = true;
@@ -4498,6 +4500,8 @@ interface PageMemory {
   /** None are given back until the page says them again: it was reset, or
    *  can't say them. */
   fieldsLost: boolean;
+  /** Whether what was typed is there again in a new frame (#34168). */
+  typedCheck: TypedCheck;
   /** What the person typed on its picture and no frame has had yet. */
   typedAhead: PlanTypedAhead[];
 }
@@ -4519,6 +4523,7 @@ const newPageMemory = (
   toolbarHeld: false,
   fields: null,
   fieldsLost: false,
+  typedCheck: new TypedCheck(),
   typedAhead: [],
 });
 
@@ -5219,6 +5224,10 @@ function CanvasPage({
   const twinStandsInRef = useRef(false);
   htmlRef.current = page.html;
   sourceRef.current = source;
+  useEffect(() => {
+    if (hasPageHtml(htmlRef.current))
+      memory.typedCheck.htmlIs(() => sizedHtmlKey(htmlRef.current));
+  }, [source, memory]);
   // The HTML its frame's bridge was started with. A `srcdoc` frame takes new
   // HTML in place, so what it says of its fields is of that one only
   // (#33634). A frame with an address is a new one for a new page, whose
@@ -5243,6 +5252,8 @@ function CanvasPage({
     onFocus: () => onFrameFocusRef.current?.(pressIdRef.current, true),
     // A Tab moved it to another field: said to the frame as after a tap.
     onRestart: () => readyProxy(),
+    // The person types on: the frame's fields are no longer what it held.
+    onGive: () => memory.typedCheck.cancel(),
   });
   const proxyRef = useRef(proxy);
   proxyRef.current = proxy;
@@ -5296,8 +5307,9 @@ function CanvasPage({
     );
     interactedRef.current = true;
     usedRef.current = true;
+    memory.typedCheck.cancel();
     setAwaitTap(tap.step);
-  }, []);
+  }, [memory]);
   // Once its bridge is heard (its first size, or its load), the frame is
   // asked for its DOM, given back its state, then its tap.
   const startBridge = useCallback(() => {
@@ -5324,6 +5336,7 @@ function CanvasPage({
         }),
         "*",
       );
+      if (fields) memory.typedCheck.gaveBack();
       setAwaitRestore(true);
     }
     target.postMessage(planCapture(!!unusedFrame && !bakingRef.current), "*");
@@ -5463,6 +5476,7 @@ function CanvasPage({
       if (message.type === "proxy-used") {
         interactedRef.current = true;
         lastUseRef.current = Date.now();
+        memory.typedCheck.cancel();
         proxyRef.current.frameUsed();
         return;
       }
@@ -5489,6 +5503,7 @@ function CanvasPage({
         // shown: the floor stays until the frame's own size reaches it.)
         if (shownRef.current) {
           usedRef.current = true;
+          memory.typedCheck.cancel();
           releaseFloor();
         }
         return;
@@ -5496,6 +5511,7 @@ function CanvasPage({
       if (message.type === "fields-lost") {
         memory.fields = null;
         memory.fieldsLost = true;
+        memory.typedCheck.cannotSay();
         return;
       }
       if (message.type === "dom-snapshot") {
@@ -5538,6 +5554,10 @@ function CanvasPage({
             fields && hasPageHtml(fieldsOf)
               ? { of: sizedHtmlKey(fieldsOf)!, list: fields }
               : null;
+          memory.typedCheck.said(fields, memory.fields?.of ?? null, {
+            settled: message.settled === true,
+            length: message.html.length,
+          });
           const scriptOnly =
             hasPageHtml(sourceHtml) && scriptOnlyOf(sourceHtml);
           const useHtml =
@@ -5601,7 +5621,10 @@ function CanvasPage({
       if (message.type === "focus") {
         if (message.focused) {
           interactedRef.current = true;
-          if (shownRef.current) usedRef.current = true;
+          if (shownRef.current) {
+            usedRef.current = true;
+            memory.typedCheck.cancel();
+          }
           proxyRef.current.frameUsed();
           onFrameFocusRef.current?.(pressId, true, message.typing);
         } else onFrameFocusRef.current?.(pressId, null, message.typing);
@@ -5809,6 +5832,9 @@ function CanvasPage({
           unusedFrame.current = null;
         latchedPress.current = null;
         bridgeSent.current = false;
+        if (frame && engineRef.current)
+          memory.typedCheck.frameStarts(() => sizedHtmlKey(htmlRef.current));
+        else memory.typedCheck.cancel();
         sentTap.current = null;
         clipOwnsScroll.current = false;
         restoresOut.current = 0;
@@ -5841,7 +5867,7 @@ function CanvasPage({
         setFrameKitGroups(null);
       }
     },
-    [unusedFrame],
+    [unusedFrame, memory],
   );
   const onFrameLoad = useCallback(() => {
     latchedPress.current = null;
