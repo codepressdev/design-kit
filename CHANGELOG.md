@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.38.0
+
+### Minor Changes
+
+- 9c5c63f: A canvas on a phone can now go without the HTML of the pages it draws from pictures. `onHtmlWanted` says which of those pages need their HTML, so a host can leave the others unread. A page's `html` can also be lent with `holdPlanPageHtml`, and let go while the canvas is open. Zooming in past 50% builds the page previews one at a time, so the pinch stays smooth. A page that was used but not changed goes back to its picture, and pages with pictures no longer make the browser tab grow when they are panned past again and again. On every touch canvas, with pictures or without, pages far from the view are left out of the document, so the browser's Find on Page does not find their text. A tap on a page's picture says at once that the page is opening and waits up to 15 seconds for it, unless the person moves on; `onReadAgain` lets a host offer another read of a page it could not read.
+
 ## 0.37.2
 
 ### Patch Changes
