@@ -17,7 +17,7 @@
  * (`apps/backend/apps/org_pages/page_picture.py`); change both together.
  */
 
-export const PAGE_PICTURE_VERSION = 1;
+export const PAGE_PICTURE_VERSION = 2;
 
 /** Image px per CSS px of each size, smallest first. */
 export const PAGE_PICTURE_SCALES = [0.75, 1.5, 3] as const;
@@ -58,6 +58,40 @@ export interface PagePictureTile {
   length: number;
 }
 
+/** How the browser that drew the page lays out a line of text: at its exact
+ *  height, or rounded down to a whole px (WebKit before 27), which moves
+ *  everything below it (#33479). A device draws only pictures laid out as it
+ *  lays out the page. */
+export const PAGE_PICTURE_LAYOUTS = ["fractional", "rounded"] as const;
+export type PagePictureLayout = (typeof PAGE_PICTURE_LAYOUTS)[number];
+
+/** The layout of a picture made in Chromium, as every picture is today. */
+export const CHROMIUM_PICTURE_LAYOUT = "fractional" satisfies PagePictureLayout;
+
+/** What names a control of the page, in the page the picture was taken of and
+ *  in the live one (`PAGE_CONTROL_SCRIPT`). */
+export interface PagePictureControlName {
+  /** Each step's place among its parent's children, from the body. */
+  path: number[];
+  /** A hash of its kind and of all that is in the page. */
+  is: string;
+  /** How many controls the page has. */
+  of: number;
+}
+
+/** Something a person can press or type in, where the page drew it. */
+export interface PagePictureControl extends PagePictureControlName {
+  /** `[x, y, width, height]` of each of its boxes: a link has one a line. */
+  boxes: Array<[number, number, number, number]>;
+  /** The parts of them the page does not show, cut off or with something else
+   *  drawn over them: a tap there is not for this control. */
+  under?: Array<[number, number, number, number]>;
+}
+
+/** The most `controls` has; a page with more has no picture, since a tap on
+ *  one left out would press nothing. */
+export const PAGE_PICTURE_MAX_CONTROLS = 1500;
+
 /** A field a tap types into, where the page drew it. */
 export interface PagePictureField {
   /** An `<input>`'s type (`text`, `email`, `search`, …), `textarea`, or
@@ -67,6 +101,9 @@ export interface PagePictureField {
   y: number;
   width: number;
   height: number;
+  /** What names it, for the live page to find it by. None for one in a shadow
+   *  tree: a tap on it types nothing. */
+  control?: PagePictureControlName;
 }
 
 /**
@@ -94,14 +131,17 @@ export interface PagePictureHeader {
   scale: PagePictureScale;
   scheme: PagePictureScheme;
   /**
-   * Every scheme the page was captured in. `["light"]` says it looks the same
+   * Every scheme the page was captured in. `["light"]` says it is the same
    * in both; with `["light", "dark"]` the size has a file for each.
    */
   schemes: PagePictureScheme[];
   /** Top to bottom, touching, covering the whole height. */
   tiles: PagePictureTile[];
   /** In document order. */
+  layout: PagePictureLayout;
   fields: PagePictureField[];
+  /** In document order. */
+  controls: PagePictureControl[];
   /**
    * One entry for each family, weight and slant whose ordinary text was drawn
    * by a font the page does not embed; empty when it embeds its fonts. A
@@ -130,7 +170,8 @@ export function encodePagePicture(
     offset += webp.byteLength;
     return tile;
   });
-  const { width, height, scale, scheme, schemes, fields, fonts } = header;
+  const { width, height, scale, scheme, schemes, layout } = header;
+  const { fields, controls, fonts } = header;
   const full: PagePictureHeader = {
     version: PAGE_PICTURE_VERSION,
     width,
@@ -139,7 +180,9 @@ export function encodePagePicture(
     scheme,
     schemes,
     tiles: placed,
+    layout,
     fields,
+    controls,
     fonts,
   };
   const json = new TextEncoder().encode(JSON.stringify(full));
@@ -195,7 +238,7 @@ export function parsePagePicture(bytes: Uint8Array): PagePicture | null {
 
 /**
  * The listed size to draw for a color scheme: the one in that scheme, or a
- * page's only one, since a page listed in one scheme looks the same in both.
+ * page's only one, since a page listed in one scheme is the same in both.
  * `sizes` are one page's entries of one scale.
  */
 export function pagePictureForScheme<Size extends { scheme: string }>(
@@ -215,11 +258,35 @@ const isCount = (value: unknown): value is number =>
 const isScheme = (value: unknown): value is PagePictureScheme =>
   (PAGE_PICTURE_SCHEMES as readonly unknown[]).includes(value);
 
+const isName = (value: unknown): value is PagePictureControlName =>
+  isRecord(value) &&
+  Array.isArray(value.path) &&
+  value.path.every((step) => Number.isSafeInteger(step) && step >= 0) &&
+  typeof value.is === "string" &&
+  isCount(value.of);
+
 function isField(value: unknown): value is PagePictureField {
   return (
     isRecord(value) &&
     typeof value.kind === "string" &&
-    [value.x, value.y, value.width, value.height].every(Number.isFinite)
+    [value.x, value.y, value.width, value.height].every(Number.isFinite) &&
+    (value.control === undefined || isName(value.control))
+  );
+}
+
+const areBoxes = (value: unknown): boolean =>
+  Array.isArray(value) &&
+  value.every(
+    (box) =>
+      Array.isArray(box) && box.length === 4 && box.every(Number.isFinite),
+  );
+
+function isControl(value: unknown): value is PagePictureControl {
+  return (
+    isName(value) &&
+    "boxes" in value &&
+    areBoxes(value.boxes) &&
+    (!("under" in value) || areBoxes(value.under))
   );
 }
 
@@ -240,6 +307,9 @@ function isHeader(
 ): value is PagePictureHeader {
   if (!isRecord(value) || value.version !== PAGE_PICTURE_VERSION) return false;
   const { width, height, scale, scheme, schemes, tiles, fields, fonts } = value;
+  const { controls, layout } = value;
+  if (!(PAGE_PICTURE_LAYOUTS as readonly unknown[]).includes(layout))
+    return false;
   if (!isCount(width) || !isCount(height) || !isScheme(scheme)) return false;
   if (!(PAGE_PICTURE_SCALES as readonly unknown[]).includes(scale))
     return false;
@@ -250,6 +320,12 @@ function isHeader(
   )
     return false;
   if (!Array.isArray(fields) || !fields.every(isField)) return false;
+  if (
+    !Array.isArray(controls) ||
+    controls.length > PAGE_PICTURE_MAX_CONTROLS ||
+    !controls.every(isControl)
+  )
+    return false;
   if (
     !Array.isArray(fonts) ||
     fonts.length > PAGE_PICTURE_MAX_FONTS ||

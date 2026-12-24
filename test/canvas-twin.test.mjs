@@ -1013,6 +1013,34 @@ test("desktop bounded-LRU twin retention (#30711): keeps keepWindow plus up to P
   });
 });
 
+test("twins kept out of the view share a size with those in it, and one too large for what is left is passed over (#33479)", () => {
+  const boxes = Array.from({ length: 6 }, (_, index) => ({
+    x: index * 500,
+    y: 0,
+    width: 400,
+    height: 300,
+  }));
+  const view = { x: 0, y: 0, width: 400, height: 300 };
+  const wanted = boxes.map((_, index) => index === 0);
+  const kept = (sizes, maxMounted = 6) =>
+    sliceTwinMounts(
+      wanted,
+      boxes.map(() => true),
+      boxes,
+      view,
+      {
+        maxMounted,
+        size: (index) => sizes[index],
+        maxSize: 10,
+      },
+    ).flatMap((on, index) => (on ? [index] : []));
+  assert.deepEqual(kept([1, 1, 1, 1, 1, 1]), [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual(kept([1, 1, 1, 1, 1, 1], 3), [0, 1, 2]);
+  assert.deepEqual(kept([4, 3, 9, 3, 1, 0]), [0, 1, 3, 5]);
+  // The one in view is drawn whatever its size, and leaves no room.
+  assert.deepEqual(kept([40, 1, 1, 1, 1, 1]), [0]);
+});
+
 test("canvas.css applies content-visibility: auto only on touch (.cpc-canvas--touch .cpc-twin), never on desktop .cpc-twin (#30711)", () => {
   const cssPath = resolve(
     dirname(fileURLToPath(import.meta.url)),
@@ -1262,12 +1290,17 @@ test("the host reads a DOM snapshot clamped, refuses an oversized one, and reads
   );
   assert.equal(parsePlanBridgeMessage({ type: "cp-plan-replayed" }), null);
   assert.deepEqual(planCapture(), { type: "cp-plan-capture" });
-  assert.deepEqual(planReplayTap(10, 20, 1), {
+  assert.deepEqual(planReplayTap({ x: 10, y: 20 }, 1), {
     type: "cp-plan-replay-tap",
     x: 10,
     y: 20,
     step: 1,
   });
+  // Made on a picture (#33479): none is said too, for a tap on no control.
+  assert.deepEqual(
+    planReplayTap({ x: 10, y: 20, controls: [] }, 1).controls,
+    [],
+  );
   assert.equal(
     planRestore({ kitStates: {}, scroll: {} }).type,
     "cp-plan-restore",

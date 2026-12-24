@@ -15,6 +15,7 @@ import {
 } from "./pagePicture.ts";
 import {
   pictureFontsMatch,
+  pictureLayout,
   pictureRefused,
   refusePicture,
 } from "./pictureFonts.ts";
@@ -182,7 +183,11 @@ export function createPictureStore({
                 data instanceof Uint8Array ? data : new Uint8Array(data),
               )
             : null;
-        if (!file || !pictureHeaderFits(file.header, size)) {
+        if (
+          !file ||
+          file.header.layout !== pictureLayout() ||
+          !pictureHeaderFits(file.header, size)
+        ) {
           fail(entry);
           return;
         }

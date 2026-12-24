@@ -188,6 +188,25 @@ describe("createPlanFetchQueue", () => {
     assert.equal(fetches.started.filter((key) => key === "p11").length, 1);
   });
 
+  it("of several pages asked for, reads the one that leads the view first, not the one queued first (#33479)", async () => {
+    const order = Array.from({ length: 12 }, (_, at) => `p${at}`);
+    const ranks = canvas.planFetchRanks(order, ["p11", "p6"]);
+    const queue = canvas.createPlanFetchQueue({
+      rank: (key) => ranks.get(key) ?? Infinity,
+    });
+    const fetches = held();
+    // Every slot reads a page nobody asked for by name.
+    for (const key of order.slice(0, 6)) queue.add(key, fetches.run(key));
+    await flush();
+    for (const key of order.slice(6)) queue.add(key, fetches.run(key));
+    queue.prioritize("p6");
+    queue.prioritize("p11");
+    await flush();
+    assert.deepEqual(fetches.started.slice(6), ["p11"]);
+    await fetches.settle("p11");
+    assert.deepEqual(fetches.started.slice(6), ["p11", "p6"]);
+  });
+
   it("never runs the same read twice at once: one asked for again while in flight waits for it, even with priority and a slot free, while new content starts beside it (#33879)", async () => {
     const queue = canvas.createPlanFetchQueue({
       concurrency: 2,
@@ -216,6 +235,55 @@ describe("createPlanFetchQueue", () => {
     queue.add("a", fetches.run("a"), { identity: "v2" });
     await flush();
     assert.deepEqual(fetches.started, ["a", "b", "c", "a", "a"]);
+  });
+
+  it("a read given up frees its slot, and the same read starts again beside it, once (#33479)", async () => {
+    const queue = canvas.createPlanFetchQueue({
+      concurrency: 1,
+      priorityConcurrency: 1,
+      rank: () => 0,
+    });
+    const fetches = held();
+    queue.add("a", fetches.run("a"), { identity: "v1" });
+    await flush();
+    queue.add("b", fetches.run("b"), { identity: "v1", priority: true });
+    await flush();
+    assert.equal(queue.active, 2);
+    // b never ends, and the same read is queued behind it.
+    const late = fetches.open.get("b");
+    queue.add("b", fetches.run("stale b"), {
+      identity: "v1",
+      priority: true,
+    });
+    await flush();
+    // Given up, neither runs until it is asked for anew, a render later.
+    queue.giveUp("b");
+    await flush();
+    assert.deepEqual(fetches.started, ["a", "b"]);
+    assert.equal(queue.active, 1);
+    queue.add("b", fetches.run("b"), {
+      identity: "v1",
+      urgent: true,
+      priority: true,
+    });
+    queue.add("c", fetches.run("c"), { identity: "v1" });
+    await flush();
+    assert.deepEqual(fetches.started, ["a", "b", "b"]);
+    assert.equal(queue.active, 2);
+    // The late end of the first frees no slot: the second still holds it.
+    const second = fetches.open.get("b");
+    late();
+    await flush();
+    assert.equal(queue.active, 2);
+    second();
+    await flush();
+    assert.equal(queue.active, 1);
+    await fetches.settle("a");
+    assert.deepEqual(fetches.started, ["a", "b", "b", "c"]);
+    // Negative: giving up a page not being read changes nothing.
+    queue.giveUp("z");
+    await flush();
+    assert.equal(fetches.started.length, 4);
   });
 
   it("a priority add starts at once with every slot busy, but a page already in flight is not read again in the priority slot (#33879)", async () => {

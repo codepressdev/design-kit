@@ -32,6 +32,8 @@ import {
   planInsertionPoints,
 } from "./planBridgeHtml.ts";
 import { parseKitGroups, type PlanKitGroup } from "./kitStates.ts";
+import { PAGE_CONTROL_SCRIPT, type PageControlTap } from "./pageControls.ts";
+import type { PagePictureControlName } from "./pagePicture.ts";
 
 /** The tallest a page's frame grows, in CSS px. */
 export const PLAN_PAGE_MAX_HEIGHT = 40_000;
@@ -484,6 +486,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       else if (nested) return;
       else if (data.type === "cp-plan-capture") startCapture(data.checkAnimations === true);
       else if (data.type === "cp-plan-restore") restore(data);
+      else if (data.type === "cp-plan-name-controls") nameAhead(data);
       else if (data.type === "cp-plan-replay-tap") replayTap(data);
       else if (data.type === "cp-plan-proxy-begin") proxyBegin(data);
       else if (data.type === "cp-plan-proxy-input") proxyInput(data);
@@ -771,36 +774,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   // load-time timer, fetch or mount adds is in), or SETTLE_MAX ms after load
   // whatever changes.
   var SETTLE_QUIET = 800, SETTLE_MAX = 1800;
-  var SKIP = { script: 1, style: 1, link: 1, meta: 1, noscript: 1, template: 1,
-    iframe: 1, frame: 1, object: 1, embed: 1, applet: 1, base: 1, title: 1 };
-  // \`node[name]\` as the browser has it: a form answers for its fields by
-  // their names first (\`<input name="parentElement">\`).
-  function own(node, name) {
-    return Reflect.get(Object.getPrototypeOf(node), name, node);
-  }
-  function kidsOf(el) {
-    var out = [];
-    for (var c = own(el, "firstElementChild"); c; c = own(c, "nextElementSibling"))
-      if (!SKIP[String(own(c, "localName")).toLowerCase()]) out.push(c);
-    return out;
-  }
-  function pathOf(el) {
-    var body = document.body, path = [];
-    while (el && el !== body) {
-      var up = own(el, "parentElement");
-      if (!up) return null;
-      var at = kidsOf(up).indexOf(el);
-      if (at < 0) return null;
-      path.unshift(at);
-      el = up;
-    }
-    return el === body ? path : null;
-  }
-  function atPath(path) {
-    var el = document.body;
-    for (var n = 0; el && n < path.length; n++) el = kidsOf(el)[path[n]] || null;
-    return el;
-  }
+${PAGE_CONTROL_SCRIPT}
   var KIT_PARTS = [
     ["state", "[data-kit-state]", "hidden"],
     ["tab", "[data-kit-tab]", "selected"],
@@ -1424,13 +1398,65 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     };
     attempt();
   }
+  // The control a tap on the page's picture was for (#33479), and where in it:
+  // the only one of those the picture showed there that is on top here. The
+  // press is given to the control itself: at that place in it, laid out here,
+  // can be another one inside it.
+  // Each one found is kept: the press can change the page it is named by, and
+  // what was typed on the picture comes after it.
+  var namedOnes = {}, tapNamed = false, typedIn = [], saidAhead = "";
+  function keyOf(name) { return [name.path, name.is, name.of].join(); }
+  // Before text typed on the picture goes in, which changes the page all these
+  // are named by: its fields, and what is tapped after it.
+  function nameAhead(data) {
+    var controls = data.controls || [], says = pageSays();
+    namedOnes = {};
+    typedIn = [];
+    for (var n = 0; n < controls.length; n++) {
+      var el = controlNamed(controls[n], says);
+      if (el) namedOnes[keyOf(controls[n])] = el;
+      if (el && takesText(el)) typedIn.push(el);
+    }
+    tapNamed = data.tap === true;
+    saidAhead = tapNamed ? pageSays(typedIn) : "";
+  }
+  function pointOn(controls) {
+    var found = [], ahead = tapNamed;
+    var says = controls.length && !ahead ? pageSays() : "";
+    tapNamed = false;
+    if (!ahead) namedOnes = {};
+    // A page can put another row in the same button for what was typed.
+    else if (pageSays(typedIn) !== saidAhead) return null;
+    for (var n = 0; n < controls.length; n++) {
+      var tap = controls[n];
+      var el = ahead ? namedOnes[keyOf(tap)] : controlNamed(tap, says);
+      if (!el) return null;
+      namedOnes[keyOf(tap)] = el;
+      var boxes = el.getClientRects(), same = boxes.length === tap.boxes;
+      var box = boxes[same ? tap.box : 0];
+      if (!box) continue;
+      var x = box.left + box.width * (same ? Number(tap.x) : 0.5),
+        y = box.top + box.height * (same ? Number(tap.y) : 0.5);
+      var on = document.elementFromPoint(x, y);
+      if (on && (on === el || el.contains(on)))
+        found.push({ el: el, x: x, y: y });
+    }
+    return found.length === 1 ? found[0] : null;
+  }
   function replayTap(data) {
     // A live click intercepted by the wheel latch (step zero) is already
     // in viewport coordinates. A twin supplies a document point instead.
     var live = data.step === 0;
     var x = Number(data.x) - (live ? 0 : window.scrollX || 0),
       y = Number(data.y) - (live ? 0 : window.scrollY || 0);
-    var el = isFinite(x) && isFinite(y) && document.elementFromPoint ?
+    var point = null;
+    if (data.controls) {
+      point = document.elementFromPoint ? pointOn(data.controls) : null;
+      x = point ? point.x : NaN;
+      y = point ? point.y : NaN;
+    }
+    var el = point ? point.el :
+      isFinite(x) && isFinite(y) && document.elementFromPoint ?
       document.elementFromPoint(x, y) : null;
     if (el) {
       // Only a control that takes text is focused (so its keyboard opens):
@@ -1475,7 +1501,9 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
       personActs = true;
       try {
         if (el.click) el.click();
-        else if (live) fire(window.MouseEvent, "click", { buttons: 0 });
+        // An SVG part has no click of its own.
+        else if (live || point)
+          fire(window.MouseEvent, "click", { buttons: 0 });
       } finally {
         replayingLiveClick = personActs = false;
       }
@@ -1636,32 +1664,6 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     }
     proxy = null;
   }
-  // The field a picture of this page showed at a box (#33478), in document
-  // px: the control whose box is nearest it, of those with their middle in it.
-  function fieldAt(box) {
-    var best = null, bestGap = Infinity;
-    var look = function (root) {
-      var all = root.querySelectorAll("*");
-      for (var n = 0; n < all.length; n++) {
-        var el = all[n];
-        if (el.shadowRoot) look(el.shadowRoot);
-        if (!takesText(el) || el.disabled || el.readOnly) continue;
-        if (!editsValue(el) && el.parentElement &&
-          el.parentElement.isContentEditable) continue;
-        var r = el.getBoundingClientRect();
-        var left = r.left + (window.scrollX || 0) - Number(box.x),
-          top = r.top + (window.scrollY || 0) - Number(box.y);
-        var x = left + r.width / 2, y = top + r.height / 2;
-        if (!(r.width > 0 && r.height > 0 && x >= 0 && y >= 0 &&
-          x <= Number(box.width) && y <= Number(box.height))) continue;
-        var gap = Math.abs(left) + Math.abs(top) +
-          Math.abs(r.width - box.width) + Math.abs(r.height - box.height);
-        if (gap < bestGap) { best = el; bestGap = gap; }
-      }
-    };
-    look(document);
-    return best;
-  }
   var PROXY_DRAWN = ${JSON.stringify(PLAN_PROXY_DRAWN)};
   // How the field is drawn here, for a stand-in with none of this page's CSS:
   // with what is behind a see-through one, and its placeholder.
@@ -1679,7 +1681,9 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   }
   function proxyBegin(data) {
     proxyStop();
-    var el = data.box ? fieldAt(data.box) :
+    var kept = data.control && namedOnes[keyOf(data.control)];
+    var el = kept && kept.isConnected ? kept :
+      data.control ? controlNamed(data.control) :
       data.path && data.path.length !== undefined && data.path.length <= 64 ?
       atPath(data.path) : null;
     // (Never an editable region: its markup stays here.)
@@ -1697,7 +1701,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     proxy = { el: el, seq: Number(data.seq) || 0, said: null, timer: null,
       began: proxyValue(el), id: Number(data.id) || 0, looks: [] };
     var drawn = null;
-    if (data.box) try { drawn = proxyDrawn(el); } catch (error) {}
+    if (data.control) try { drawn = proxyDrawn(el); } catch (error) {}
     window.addEventListener("pointerdown", proxyUsed, true);
     if (!proxyApply(data)) return;
     post({ type: "cp-plan-proxy-ready", rect: proxyRect(el),
@@ -2095,13 +2099,24 @@ export function planBridgeCspSources(): { script: string; style: string } {
 export function injectPlanBridge(html: string): string {
   const known = injected.get(html);
   if (known !== undefined) return known;
-  const out = html.includes(PLAN_BRIDGE_TAG) ? html : inject(html);
+  const out = withPlanBridge(html);
   if (html.length <= MAX_MEMO_CHARS) {
     if (injected.size >= MAX_MEMO_PAGES)
       injected.delete(injected.keys().next().value as string);
     injected.set(html, out);
   }
   return out;
+}
+
+/** As `injectPlanBridge`, keeping nothing: for a text nobody lets go of by
+ *  name, as the copy of a page being edited. */
+export const withPlanBridge = (html: string): string =>
+  html.includes(PLAN_BRIDGE_TAG) ? html : inject(html);
+
+/** Lets go of what is kept of a page's HTML here, once its host has no more
+ *  use of it (#33479). */
+export function forgetPlanBridge(html: string): void {
+  injected.delete(html);
 }
 
 /** The last few pages injected: the view draws a page's frame on every
@@ -2351,24 +2366,49 @@ export function planRestore(snapshot: {
 }
 
 /** A twin tap uses a positive step and document coordinates in CSS px.
- *  Step zero delivers a click to a live frame in its viewport coordinates. */
+ *  Step zero delivers a click to a live frame in its viewport coordinates.
+ *  One made on the page's picture gives `controls`, those it showed there, and
+ *  is made on one of them or on nothing (#33479): it has no point, which a
+ *  bridge that knows no `controls` would press, whatever is there. */
 export function planReplayTap(
-  x: number,
-  y: number,
+  tap: { x: number; y: number; controls?: readonly PageControlTap[] },
   step: number,
   focus = true,
 ): {
   type: "cp-plan-replay-tap";
   x: number;
   y: number;
+  controls?: readonly PageControlTap[];
   step: number;
   focus?: false;
 } {
-  // A tap whose field the canvas keeps as its proxy (#30096) focuses
-  // nothing in the frame.
-  return focus
-    ? { type: "cp-plan-replay-tap", x, y, step }
-    : { type: "cp-plan-replay-tap", x, y, step, focus: false };
+  const { x, y, controls } = tap;
+  return {
+    type: "cp-plan-replay-tap",
+    ...(controls ? { x: NaN, y: NaN, controls } : { x, y }),
+    step,
+    // A tap whose field the canvas keeps as its proxy (#30096) focuses
+    // nothing in the frame.
+    ...(focus ? {} : { focus: false as const }),
+  };
+}
+
+/** The controls to find in the page before text typed on its picture goes in
+ *  (#33479): the text changes what they are named by. `tap`: those of the tap
+ *  made after it are among them. */
+export function planNameControls(
+  controls: readonly PagePictureControlName[],
+  tap: boolean,
+): {
+  type: "cp-plan-name-controls";
+  controls: PagePictureControlName[];
+  tap: boolean;
+} {
+  return {
+    type: "cp-plan-name-controls",
+    controls: controls.map(({ path, is, of }) => ({ path, is, of })),
+    tap,
+  };
 }
 
 /** The longest value a proxy forwards (#30096), in characters. */
@@ -2378,12 +2418,12 @@ export const PLAN_PROXY_MAX_CHARS = 200_000;
  *  indexes from the body (as a scroll path), with what the person has typed
  *  in it so far, or a null value when they have typed nothing yet (the
  *  frame's own value then stands, and the proxy takes it). A field tapped in
- *  the page's picture has no path: `box` is where the picture showed it, in
- *  the page's CSS px (#33478). An older bridge never answers. */
+ *  the page's picture has no path: `control` names it, as the picture does
+ *  (#33479). An older bridge never answers. */
 export function planProxyBegin(
   path: readonly number[],
   state: Omit<PlanProxyState, "value"> & { value: string | null },
-  box?: { x: number; y: number; width: number; height: number },
+  control?: PagePictureControlName,
 ): {
   type: "cp-plan-proxy-begin";
   path: number[];
@@ -2393,16 +2433,14 @@ export function planProxyBegin(
   seq: number;
   id: number;
   append?: true;
-  box?: { x: number; y: number; width: number; height: number };
+  control?: PagePictureControlName;
 } {
   const begin = {
     type: "cp-plan-proxy-begin" as const,
     path: [...path],
     ...state,
   };
-  if (!box) return begin;
-  const { x, y, width, height } = box;
-  return { ...begin, box: { x, y, width, height } };
+  return control ? { ...begin, control } : begin;
 }
 
 /** The proxy's value and caret, for its frame's field to take as typing

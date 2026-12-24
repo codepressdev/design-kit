@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import type { CanvasRect } from "./canvasModel.ts";
-import type { PagePicture, PagePictureField } from "./pagePicture.ts";
+import type { PagePicture, PagePictureHeader } from "./pagePicture.ts";
 import { cx } from "./parts.tsx";
 import {
   pictureBand,
@@ -89,7 +89,9 @@ function PictureTile({
     if (!image) return;
     let drawn = true;
     const done = () => {
-      if (drawn) calls.current.onDecoded(index);
+      if (!drawn) return;
+      image.dataset.drawn = "";
+      calls.current.onDecoded(index);
     };
     const failed = () => {
       if (drawn) calls.current.onFail();
@@ -140,7 +142,6 @@ function PictureLevel({
   wanted,
   onReady,
   onFail,
-  onFields,
 }: {
   store: PictureStore;
   viewport: PictureViewport;
@@ -151,9 +152,8 @@ function PictureLevel({
   /** The size to draw now. The other is only on screen until this one is: a
    *  failure of it matters if it is wanted again. */
   wanted: boolean;
-  onReady: () => void;
+  onReady: (header: PagePictureHeader) => void;
   onFail: () => void;
-  onFields?: (fields: readonly PagePictureField[]) => void;
 }) {
   const [held, setHeld] = useState<{
     file: PagePicture;
@@ -161,8 +161,8 @@ function PictureLevel({
   } | null>(null);
   const [decoded, setDecoded] = useState<ReadonlySet<number>>(new Set());
   const [broken, setBroken] = useState(false);
-  const latest = useRef({ picture, size, box, onReady, onFail, onFields });
-  latest.current = { picture, size, box, onReady, onFail, onFields };
+  const latest = useRef({ picture, size, box, onReady, onFail });
+  latest.current = { picture, size, box, onReady, onFail };
   useEffect(() => {
     if (broken && wanted) latest.current.onFail();
   }, [broken, wanted]);
@@ -181,7 +181,6 @@ function PictureLevel({
       onFile: (file) =>
         queueMicrotask(() => {
           if (!live) return;
-          latest.current.onFields?.(file.header.fields);
           setHeld({ file, lease });
         }),
       onFail: () => {
@@ -225,18 +224,19 @@ function PictureLevel({
   );
   const failed = useCallback(() => setBroken(true), []);
   const ready = held !== null && indexes.every((index) => decoded.has(index));
+  const header = held?.file.header;
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !header) return;
     // Two frames: the tiles are on screen before what they replace goes.
     let second = 0;
     const one = requestAnimationFrame(() => {
-      second = requestAnimationFrame(() => latest.current.onReady());
+      second = requestAnimationFrame(() => latest.current.onReady(header));
     });
     return () => {
       cancelAnimationFrame(one);
       cancelAnimationFrame(second);
     };
-  }, [ready]);
+  }, [ready, header]);
   if (!held || !tiles) return null;
   return (
     <>
@@ -312,8 +312,21 @@ export interface PagePictureViewProps extends Omit<
   onReady?: (ready: boolean) => void;
   /** A file or a tile of it could not be drawn: the page needs its HTML. */
   onFail?: () => void;
-  /** Where the page's text fields are, once a file says. */
-  onFields?: (fields: readonly PagePictureField[]) => void;
+  /** Where the controls and text fields of what is on screen are; null while
+   *  nothing is. */
+  onHeader?: (header: PagePictureHeader | null) => void;
+}
+
+/** Whether a person sees the picture in `host` at `y`, in the page's px. */
+export function pictureDrawnAt(
+  host: HTMLElement,
+  header: PagePictureHeader,
+  y: number,
+): boolean {
+  const tile = header.tiles.findIndex(
+    ({ top, height }) => y >= top && y <= top + height,
+  );
+  return host.querySelector(`[data-tile="${tile}"][data-drawn]`) !== null;
 }
 
 /**
@@ -337,7 +350,7 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
       waiting,
       onReady,
       onFail,
-      onFields,
+      onHeader,
       style,
       className,
       ...rest
@@ -352,6 +365,7 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
     const [shown, setShown] = useState<{
       picture: PlanPagePicture;
       size: PlanPictureSize;
+      header: PagePictureHeader;
     } | null>(null);
     // Another version of the page, its other color scheme included, is never
     // shown while this one loads.
@@ -364,8 +378,8 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
       : shown && current !== wanted
         ? [shown, { picture, size }]
         : [{ picture, size }];
-    const calls = useRef({ onReady, onFail });
-    calls.current = { onReady, onFail };
+    const calls = useRef({ onReady, onFail, onHeader });
+    calls.current = { onReady, onFail, onHeader };
     const drawnNow = shown !== null;
     // Nothing of its own hides the page under it before its tiles do.
     const bare = overPage && !drawnNow;
@@ -373,6 +387,8 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
       calls.current.onReady?.(drawnNow);
     }, [drawnNow]);
     useEffect(() => () => calls.current.onReady?.(false), []);
+    const header = shown?.header ?? null;
+    useLayoutEffect(() => calls.current.onHeader?.(header), [header]);
     return (
       <div
         data-testid="plan-canvas-picture"
@@ -408,11 +424,15 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
               box={box}
               drawn={drawn}
               wanted={key === wanted}
-              onReady={() => {
-                if (key === wanted) setShown(level);
+              onReady={(header) => {
+                if (key === wanted)
+                  setShown({
+                    picture: level.picture,
+                    size: level.size,
+                    header,
+                  });
               }}
               onFail={() => calls.current.onFail?.()}
-              onFields={onFields}
             />
           );
         })}

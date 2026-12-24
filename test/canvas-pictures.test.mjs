@@ -43,6 +43,8 @@ const fileOf = (size, { bytes = 100, fonts = [] } = {}) => {
       scheme: size.scheme,
       schemes: [size.scheme],
       fields: [],
+      layout: "fractional",
+      controls: [],
       fonts,
     },
     cut(height).map((tile) => ({ ...tile, webp: new Uint8Array(bytes) })),

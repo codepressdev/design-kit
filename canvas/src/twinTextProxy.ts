@@ -37,6 +37,7 @@ import {
 } from "react";
 import { isWebKit } from "./engine.ts";
 import {
+  planNameControls,
   planProxyBegin,
   planProxyEnd,
   planProxyInput,
@@ -50,6 +51,7 @@ import {
   type PlanProxyLook,
   type PlanProxyState,
 } from "./planBridge.ts";
+import type { PageControlTap } from "./pageControls.ts";
 import { callOwn, closestOwn, readOwn } from "./domRead.ts";
 import type { PagePictureField } from "./pagePicture.ts";
 import { pathOfElement } from "./shadowTwin.ts";
@@ -489,7 +491,8 @@ interface Live {
   lookTimer: ReturnType<typeof setTimeout> | null;
 }
 
-interface Queued {
+/** What was typed in a proxy that ended before its frame was heard. */
+export interface PlanTypedAhead {
   path: number[];
   picture: PagePictureField | null;
   state: PlanProxyState;
@@ -533,13 +536,20 @@ export interface TwinTextProxy {
   /** The frame's bridge can take messages: the proxy's begin is sent once
    *  the tap that promoted it was replayed. */
   bridgeReady: (state: { pendingTap: unknown; replayed: boolean }) => void;
+  /** The frame's bridge can take messages: what was typed in a proxy that has
+   *  ended goes in. Before a tap is made there, on one of `controls`: that may
+   *  send it. */
+  flush: (controls?: readonly PageControlTap[]) => void;
   /** A bridge message from the frame; true when it was the proxy's. */
   onMessage: (message: PlanBridgeMessage) => boolean;
-  /** The frame went (eviction, a new frame): the proxy ends at once. */
+  /** The frame went (eviction, a new frame): the proxy it had ends at once. */
   frameGone: () => void;
   /** The person used the frame itself (a press in it, or it took the
    *  focus): a tap elsewhere on the design, which blurs the proxy. */
   frameUsed: () => void;
+  /** The person went elsewhere (#33479): the proxy ends, and what they typed
+   *  goes in its field, but no Enter or Tab is made after it. */
+  leave: () => void;
 }
 
 /** The text the person left in the field at that path, if it is that kind of
@@ -583,6 +593,7 @@ export function useTwinTextProxy({
   gestures,
   loadMs,
   held = () => null,
+  typedAhead,
   onFocus,
   onRestart = () => {},
 }: {
@@ -596,6 +607,9 @@ export function useTwinTextProxy({
   /** The fields the person changed in the page, which its frame is given back
    *  (#33634): its twin may be a copy from before. */
   held?: () => readonly PlanField[] | null;
+  /** What waits for a frame to be heard. On a picture it is the page's, not
+   *  its frame's (#33479): that can be let go, or started again, first. */
+  typedAhead: PlanTypedAhead[];
   /** The proxy took the focus: its page holds it, as a focused frame does. */
   onFocus: () => void;
   /** A Tab moved the proxy to another field: say it to the frame, as
@@ -603,7 +617,13 @@ export function useTwinTextProxy({
   onRestart?: () => void;
 }): TwinTextProxy {
   const liveRef = useRef<Live | null>(null);
-  const queueRef = useRef<Queued[]>([]);
+  const queueRef = useRef(typedAhead);
+  queueRef.current = typedAhead;
+  // A twin's field is known by its place alone, and is of its frame.
+  const keepPictured = () => {
+    const kept = queueRef.current.filter((each) => each.picture);
+    queueRef.current.splice(0, Infinity, ...kept);
+  };
   const [active, setActive] = useState(false);
   const [hole, setHole] = useState<string | undefined>(undefined);
   const showingRef = useRef(showing);
@@ -1056,7 +1076,9 @@ export function useTwinTextProxy({
 
   const startOnPicture = useCallback<TwinTextProxy["startOnPicture"]>(
     ({ layer, field, drawn, paper = "", clientX, pendingTap }) => {
-      if (!enabled || field.kind === "editable") return false;
+      // One its page cannot be asked for (#33479) would take what is typed
+      // and lose it.
+      if (!enabled || field.kind === "editable" || !field.control) return false;
       const { host, control } = pictureControl(layer, field, drawn, paper);
       if (startRef.current(control, clientX, pendingTap, false, field))
         return true;
@@ -1066,10 +1088,18 @@ export function useTwinTextProxy({
     [enabled],
   );
 
-  const bridgeReady = useCallback(
-    ({ pendingTap, replayed }: { pendingTap: unknown; replayed: boolean }) => {
-      // What ended before the frame was heard goes in first.
-      for (const queued of queueRef.current.splice(0)) {
+  const flush = useCallback<TwinTextProxy["flush"]>(
+    (controls) => {
+      const typed = queueRef.current.splice(0);
+      const names = [
+        ...(controls ?? []),
+        ...[...typed, liveRef.current].flatMap(
+          (each) => each?.picture?.control ?? [],
+        ),
+      ];
+      if (typed.length > 0 && names.length > 0)
+        post(planNameControls(names, controls !== undefined));
+      for (const queued of typed) {
         post(
           planProxyBegin(
             queued.path,
@@ -1077,11 +1107,19 @@ export function useTwinTextProxy({
               ...queued.state,
               value: queued.typed ? queued.state.value : null,
             },
-            queued.picture ?? undefined,
+            queued.picture?.control,
           ),
         );
         post(planProxyEnd(queued.state, true, queued.key));
       }
+    },
+    [post],
+  );
+
+  const bridgeReady = useCallback(
+    ({ pendingTap, replayed }: { pendingTap: unknown; replayed: boolean }) => {
+      // What ended before the frame was heard goes in first.
+      flush();
       const live = liveRef.current;
       if (!live || live.phase !== "local") return;
       if (pendingTap !== live.since) live.tapSeen = true;
@@ -1098,7 +1136,7 @@ export function useTwinTextProxy({
         planProxyBegin(
           live.path,
           { ...state, value: typed ? state.value : null },
-          live.picture ?? undefined,
+          live.picture?.control,
         ),
       );
       // An older bridge never answers: #30016's second tap.
@@ -1106,7 +1144,7 @@ export function useTwinTextProxy({
     },
     // stateOf and later read their arguments only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [finish, post],
+    [finish, flush, post],
   );
 
   const onMessage = useCallback(
@@ -1176,16 +1214,24 @@ export function useTwinTextProxy({
   // Let go (evicted): its frame is gone with the value it had.
   useEffect(() => {
     if (!mounted) {
-      queueRef.current = [];
+      if (liveRef.current?.picture) endRef.current(true);
+      keepPictured();
       finish();
     }
   }, [mounted, finish]);
   useEffect(() => () => finish(), [finish]);
 
   const frameGone = useCallback(() => {
-    queueRef.current = [];
-    finish();
+    keepPictured();
+    // One on a picture that no frame has heard of goes on without it.
+    const live = liveRef.current;
+    if (!live?.picture || live.phase !== "local") finish();
   }, [finish]);
+
+  const leave = useCallback(() => {
+    endRef.current(true);
+    for (const queued of queueRef.current) queued.key = undefined;
+  }, []);
 
   const frameUsed = useCallback(() => {
     // Only once the frame has the field: the replayed tap's own press comes
@@ -1204,8 +1250,10 @@ export function useTwinTextProxy({
       return live !== null && event.composedPath().includes(live.el);
     }, []),
     bridgeReady,
+    flush,
     onMessage,
     frameGone,
     frameUsed,
+    leave,
   };
 }

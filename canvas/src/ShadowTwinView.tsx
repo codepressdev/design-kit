@@ -13,9 +13,13 @@ import {
   releaseTwinSheets,
   renderTwin,
   setTwinFlat,
+  takeTwin,
   twinHash,
+  type BuiltTwin,
   type CompiledTwin,
 } from "./shadowTwin.ts";
+import { PLAN_TOUCH_TWINS_KEPT } from "./canvasModel.ts";
+import { isPlanPageHtml, readPageHtml, type PlanPageHtml } from "./pageHtml.ts";
 import { callOwn, readOwn } from "./domRead.ts";
 import type { PlanScrollState } from "./planBridge.ts";
 import { twinTextControl } from "./twinTextProxy.ts";
@@ -40,22 +44,47 @@ function compiledBytesOf(twin: CompiledTwin): number {
 
 /** The byte cap for this screen: a coarse pointer's, else a fine one's. */
 function compiledByteCap(): number {
-  const coarse =
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(pointer: coarse)").matches === true;
-  return coarse ? TWIN_COMPILED_BYTES_TOUCH : TWIN_COMPILED_BYTES_DESKTOP;
+  return onTouch() ? TWIN_COMPILED_BYTES_TOUCH : TWIN_COMPILED_BYTES_DESKTOP;
 }
 
-function compileCached(html: string, width: number, height: number) {
-  const key = `${twinHash(html)}@${width}x${height}`;
+const onTouch = () =>
+  typeof window !== "undefined" &&
+  typeof window.matchMedia === "function" &&
+  window.matchMedia("(pointer: coarse)").matches === true;
+
+/** What a compiled twin is of: a lent text's own key is not worked out
+ *  again. */
+const compiledOf = (html: string | PlanPageHtml) =>
+  isPlanPageHtml(html) ? html.key : twinHash(html);
+
+/** #33479: a page's HTML was let go (`PlanPageHtml.key`), and what was
+ *  compiled of it goes too. */
+export function dropCompiledTwins(htmlKey: string): void {
+  for (const [key, { bytes }] of compiled) {
+    if (!key.startsWith(`${htmlKey}@`)) continue;
+    compiledBytes -= bytes;
+    compiled.delete(key);
+  }
+  for (const key of [...built.keys()])
+    if (key.startsWith(`${htmlKey}@`)) built.delete(key);
+}
+
+const twinKey = (html: string | PlanPageHtml, width: number, height: number) =>
+  `${compiledOf(html)}@${width}x${height}`;
+
+function compileCached(
+  html: string | PlanPageHtml,
+  width: number,
+  height: number,
+  key = twinKey(html, width, height),
+) {
   const known = compiled.get(key);
   if (known) {
     compiled.delete(key);
     compiled.set(key, known);
     return known.twin;
   }
-  const next = compileTwin(html, { width, height });
+  const next = compileTwin(readPageHtml(html), { width, height });
   const bytes = compiledBytesOf(next);
   compiled.set(key, { twin: next, bytes });
   compiledBytes += bytes;
@@ -71,6 +100,33 @@ function compileCached(html: string, width: number, height: number) {
     compiled.delete(oldest);
   }
   return next;
+}
+
+/**
+ * #33479: on a touch screen, the last pages taken out of the document, as
+ * they were built (`takeTwin`), by the key they are compiled under. WebKit
+ * frees a dropped page only when it collects garbage, which the memory its
+ * elements hold does not make it do, so a page built again at every return
+ * grew the tab with every pan past it. As many as the canvas opens at 25%
+ * (12 pages), within a size of their own: the HTML of the twelve pages
+ * measured is 13 MiB as UTF-16. What is over goes, the oldest first.
+ */
+const built = new Map<string, BuiltTwin>();
+const TWIN_BUILT_PAGES_TOUCH = PLAN_TOUCH_TWINS_KEPT;
+export const TWIN_BUILT_BYTES_TOUCH = 16 * 1024 * 1024;
+
+function keepBuilt(key: string, twin: BuiltTwin) {
+  if (canvasesMounted === 0) return;
+  built.delete(key);
+  built.set(key, twin);
+  let bytes = 0;
+  for (const { compiled } of built.values()) bytes += compiledBytesOf(compiled);
+  for (const [oldest, { compiled }] of built) {
+    if (built.size <= TWIN_BUILT_PAGES_TOUCH && bytes <= TWIN_BUILT_BYTES_TOUCH)
+      break;
+    bytes -= compiledBytesOf(compiled);
+    built.delete(oldest);
+  }
 }
 
 /** #31247: how many plan canvases are mounted (`retainTwinCaches`). */
@@ -89,11 +145,15 @@ export function retainTwinCaches(): () => void {
     released = true;
     canvasesMounted -= 1;
     if (canvasesMounted > 0) return;
+    built.clear();
     compiled.clear();
     compiledBytes = 0;
     releaseTwinSheets();
   };
 }
+
+/** #33479: how many built pages are kept now (for tests). */
+export const builtTwinCountForTest = () => built.size;
 
 /** #31247: the compiled twins kept now (for tests). */
 export function compiledTwinCacheForTest(): {
@@ -211,7 +271,7 @@ export interface ShadowTwinProps extends Omit<
   "children"
 > {
   /** The page, or its live DOM's snapshot (`cp-plan-dom-snapshot`). */
-  html: string;
+  html: string | PlanPageHtml;
   /** The page's box, in CSS px: `width` is its viewport's, `height` the
    *  box drawn (a declared viewport's height clips it). */
   width: number;
@@ -238,7 +298,7 @@ export interface ShadowTwinProps extends Omit<
    *  changes; a zero height (nothing laid out) is not said. */
   onSize?: (size: { width: number; height: number }) => void;
   /** The twin has drawn this `html`. */
-  onDrawn?: (html: string) => void;
+  onDrawn?: (html: string | PlanPageHtml) => void;
 }
 
 /** Whether a click is for the field being typed in (`twinTextProxy.ts`) alone,
@@ -292,14 +352,14 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
   ) {
     const hostRef = useRef<HTMLDivElement | null>(null);
     const drawnRef = useRef<{
-      html: string;
+      html: string | PlanPageHtml;
       key: string;
       flat: boolean;
     } | null>(null);
     const flatRef = useRef(flat);
     flatRef.current = flat;
     const appliedScrollRef = useRef<{
-      html: string;
+      html: string | PlanPageHtml;
       key: string;
       scrollY: number;
       innerKey: string;
@@ -333,6 +393,20 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       const wide = Math.ceil(Math.max(box.offsetWidth, page?.scrollWidth ?? 0));
       if (tall > 0) onSizeRef.current?.({ width: wide, height: tall });
     }, []);
+    // #33479: its page left the document, and is kept as it was built. Before
+    // the effects that draw, so that React's strict mode, which runs them all
+    // a second time, puts it back.
+    const keptAsRef = useRef("");
+    useLayoutEffect(() => {
+      const host = hostRef.current;
+      return () => {
+        drawnRef.current = null;
+        appliedScrollRef.current = null;
+        const twin =
+          host?.shadowRoot && onTouch() ? takeTwin(host.shadowRoot) : null;
+        if (twin) keepBuilt(keptAsRef.current, twin);
+      };
+    }, []);
     // Drawn before paint, so a twin that replaces its frame (or a frame
     // that leaves) shows the page in the same frame the frame goes.
     useLayoutEffect(() => {
@@ -344,10 +418,17 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       // Covered by its live frame, a twin already drawn waits: the frame's
       // snapshots come often, and nobody sees the twin until it shows.
       if (drawn && (covered || hold)) return;
+      if (isPlanPageHtml(html) && html.read() === null) return;
       const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
-      renderTwin(root, compileCached(html, boxWidth, boxHeight), {
-        flat: flatRef.current,
-      });
+      const as = twinKey(html, boxWidth, boxHeight);
+      const kept = built.get(as);
+      built.delete(as);
+      renderTwin(
+        root,
+        kept?.compiled ?? compileCached(html, boxWidth, boxHeight, as),
+        { flat: flatRef.current, built: kept },
+      );
+      keptAsRef.current = as;
       drawnRef.current = { html, key, flat: flatRef.current };
       appliedScrollRef.current = null;
       paintRootBackground(host, root, paperRef.current);
@@ -360,6 +441,8 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       const root = hostRef.current?.shadowRoot;
       const drawn = drawnRef.current;
       if (!root || !drawn || drawn.flat === flat) return;
+      // Let go meanwhile: the page is about to be drawn from something newer.
+      if (isPlanPageHtml(drawn.html) && drawn.html.read() === null) return;
       const [drawnWidth, drawnHeight] = drawn.key.split("x").map(Number);
       setTwinFlat(
         root,

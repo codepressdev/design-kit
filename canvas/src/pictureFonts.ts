@@ -10,6 +10,7 @@
 import {
   PAGE_PICTURE_FONT_SAMPLE,
   type PagePictureFont,
+  type PagePictureLayout,
 } from "./pagePicture.ts";
 
 /** How far, in px at `PAGE_PICTURE_FONT_SIZE`, two measurements of one font
@@ -69,6 +70,31 @@ export function pictureFontsMatch(
       )
     );
   });
+}
+
+/** The test line: 13 px text at 1.5 is 19.5 px high. */
+const LINES = 40;
+const LINE = 19.5;
+let layout: PagePictureLayout | null = null;
+
+/** How this device lays out a line of text (#33479). */
+export function pictureLayout(): PagePictureLayout {
+  if (layout) return layout;
+  if (typeof document === "undefined" || !document.body) return "fractional";
+  const probe = document.createElement("div");
+  probe.style.cssText =
+    "all:initial;position:absolute;visibility:hidden;display:block;" +
+    "font:13px/1.5 sans-serif";
+  for (let line = 0; line < LINES; line += 1)
+    probe.append(line ? document.createElement("br") : "", "x");
+  document.body.append(probe);
+  // As laid out, whatever the page is zoomed to.
+  const height = parseFloat(getComputedStyle(probe).height);
+  probe.remove();
+  // Nothing is laid out (a hidden page, a test): asked again next time.
+  if (!(height > 0)) return "fractional";
+  return (layout =
+    Math.abs(height - LINES * LINE) < LINES / 4 ? "fractional" : "rounded");
 }
 
 /** The pictures refused for their fonts, by content: no other listing, size

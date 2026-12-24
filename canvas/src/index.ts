@@ -8,6 +8,8 @@ export * from "./canvasModel.ts";
 export * from "./planBridge.ts";
 export * from "./planBridgeHtml.ts";
 export * from "./shadowTwin.ts";
+export * from "./pageControls.ts";
+export * from "./pageHtml.ts";
 export * from "./engine.ts";
 export * from "./fetchQueue.ts";
 export * from "./pagePicture.ts";

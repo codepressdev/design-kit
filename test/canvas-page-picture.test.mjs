@@ -12,6 +12,21 @@ const FONT = {
   descent: 24,
 };
 
+const NAME = { path: [0, 2], is: "k3x9", of: 4 };
+const FIELD = {
+  kind: "text",
+  x: 12.5,
+  y: 40,
+  width: 200,
+  height: 32,
+  control: NAME,
+};
+const CONTROL = {
+  ...NAME,
+  boxes: [[12.5, 40, 200, 32]],
+  under: [[12.5, 60, 200, 12]],
+};
+
 /** Two tiles, `one` over `two`, of a 390×1500 page. */
 const encode = (header = {}, tiles) =>
   canvas.encodePagePicture(
@@ -21,7 +36,9 @@ const encode = (header = {}, tiles) =>
       scale: 3,
       scheme: "light",
       schemes: ["light"],
-      fields: [{ kind: "text", x: 12.5, y: 40, width: 200, height: 32 }],
+      layout: "fractional",
+      fields: [FIELD],
+      controls: [CONTROL],
       fonts: [FONT],
       ...header,
     },
@@ -54,7 +71,7 @@ test("a page picture reads back as it was written, from any place in a buffer", 
   for (const bytes of [file, padded.subarray(3)]) {
     const picture = canvas.parsePagePicture(bytes);
     assert.deepEqual(picture.header, {
-      version: 1,
+      version: 2,
       width: 390,
       height: 1500,
       scale: 3,
@@ -64,7 +81,9 @@ test("a page picture reads back as it was written, from any place in a buffer", 
         { top: 0, height: 1000, offset: 0, length: 3 },
         { top: 1000, height: 500, offset: 3, length: 4 },
       ],
-      fields: [{ kind: "text", x: 12.5, y: 40, width: 200, height: 32 }],
+      layout: "fractional",
+      fields: [FIELD],
+      controls: [CONTROL],
       fonts: [FONT],
     });
     assert.equal(Buffer.from(picture.tile(0)).toString(), "one");
@@ -81,7 +100,24 @@ test("a file that is not a whole page picture reads as none", () => {
     "cut in the header": file.subarray(0, 40),
     "cut in the last tile": file.subarray(0, file.length - 1),
     "bytes after the last tile": Buffer.concat([file, Buffer.from("x")]),
-    "a later version": withHeader((h) => void (h.version = 2)),
+    "a later version": withHeader((h) => void (h.version = 3)),
+    "the version before controls were listed": withHeader(
+      (h) => void (h.version = 1),
+    ),
+    "a layout this build does not know": withHeader(
+      (h) => void (h.layout = "tight"),
+    ),
+    "no list of controls": withHeader((h) => void delete h.controls),
+    "a control with no name": withHeader((h) => void delete h.controls[0].is),
+    "a control with no box": withHeader(
+      (h) => void (h.controls[0].boxes = [[]]),
+    ),
+    "a control whose covered parts are out of shape": withHeader(
+      (h) => void (h.controls[0].under = [[1, 2]]),
+    ),
+    "more controls than the limit": withHeader(
+      (h) => void (h.controls = Array(1501).fill(CONTROL)),
+    ),
     "a header that is no object": withHeader(() => []),
     "an unknown scale": withHeader((h) => void (h.scale = 2)),
     "a scheme it was not captured in": withHeader(

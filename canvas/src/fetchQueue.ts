@@ -46,6 +46,12 @@ export interface PlanFetchQueue {
    * stays queued, if it is, as it was. True when `key` was waiting.
    */
   prioritize(key: string): boolean;
+  /**
+   * #33479: `key`'s fetches in flight count no longer, and one queued behind
+   * them is dropped: the caller adds its own next. For a read that never
+   * ended, asked for anew; its late answer is the caller's to drop.
+   */
+  giveUp(key: string): void;
   /** Drops every queued fetch; one in flight runs on, holding its slot. */
   clear(): void;
   /** How many fetches are in flight (the priority slot's too), and how
@@ -67,9 +73,9 @@ interface Job {
 
 /**
  * A queue that runs at most `concurrency` fetches at once, taking next the
- * urgent ones (earliest first), then the priority ones, then the one with
- * the lowest `rank` (read when a slot frees, so the order follows the
- * view), then the earliest. With every one of those slots taken, a
+ * urgent ones (earliest first), then the priority ones, then the others,
+ * each by the lowest `rank` (read when a slot frees, so the order follows
+ * the view), then the earliest. With every one of those slots taken, a
  * priority fetch of a page not in flight takes one of `priorityConcurrency`
  * slots of its own at once (#33879).
  */
@@ -90,6 +96,7 @@ export function createPlanFetchQueue({
   const runningAs = new Map<string, number>();
   const identityKey = (key: string, identity: string) =>
     `${key}\u0000${identity}`;
+  const flights = new Set<{ key: string; end: () => void }>();
   let active = 0;
   let burst = 0;
   let seq = 0;
@@ -98,6 +105,7 @@ export function createPlanFetchQueue({
   const next = (priorityOnly: boolean): string | null => {
     let best: string | null = null;
     let bestJob: Job | null = null;
+    let bestClass = Infinity;
     let bestRank = Infinity;
     for (const [key, job] of waiting) {
       // #33879: the same read in flight (one asked for again after its
@@ -109,18 +117,18 @@ export function createPlanFetchQueue({
         continue;
       // The priority slot never reads a page that has a fetch in flight.
       if (priorityOnly && (!job.priority || running.has(key))) continue;
-      const value = job.urgent
-        ? -Infinity
-        : job.priority
-          ? Number.MIN_SAFE_INTEGER
-          : rank(key);
+      const of = job.urgent ? 0 : job.priority ? 1 : 2;
+      // Of several priority pages the one that leads the view goes first.
+      const value = job.urgent ? 0 : rank(key);
       const better =
         bestJob === null ||
-        value < bestRank ||
-        (value === bestRank && job.seq < bestJob.seq);
+        of < bestClass ||
+        (of === bestClass &&
+          (value < bestRank || (value === bestRank && job.seq < bestJob.seq)));
       if (better) {
         best = key;
         bestJob = job;
+        bestClass = of;
         bestRank = value;
       }
     }
@@ -142,9 +150,11 @@ export function createPlanFetchQueue({
     } catch (error) {
       ran = Promise.reject(error);
     }
-    void ran
-      .catch(() => undefined)
-      .then(() => {
+    const flight = {
+      key,
+      end: () => {
+        // Given up before it ended.
+        if (!flights.delete(flight)) return;
         if (inBurst) burst -= 1;
         else active -= 1;
         const left = (running.get(key) ?? 1) - 1;
@@ -155,6 +165,13 @@ export function createPlanFetchQueue({
           if (same > 0) runningAs.set(as, same);
           else runningAs.delete(as);
         }
+      },
+    };
+    flights.add(flight);
+    void ran
+      .catch(() => undefined)
+      .then(() => {
+        flight.end();
         pump();
       });
   };
@@ -206,6 +223,11 @@ export function createPlanFetchQueue({
         schedule();
       }
       return true;
+    },
+    giveUp(key) {
+      waiting.delete(key);
+      for (const flight of [...flights]) if (flight.key === key) flight.end();
+      schedule();
     },
     clear() {
       waiting.clear();

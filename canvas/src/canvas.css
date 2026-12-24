@@ -130,6 +130,13 @@
   pointer-events: none;
 }
 
+/* #33479: where a tapped note was, for a moment. */
+.cpc-note-taps {
+  position: absolute;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* #31247: over the frames' layer (after it), the toolbars of the pages whose
    frames are there; it holds no frame, so the frames' layer paints nothing
    of its own. */
@@ -991,6 +998,25 @@ button.cpc-label-title:focus-visible {
   font-size: 12px;
   color: var(--cpc-foreground);
   box-shadow: var(--cpc-shadow-sm);
+}
+
+/* What a page drawn from its picture says when it is tapped (#33479): small
+   enough for a phone's page at 25%. The page around the words still takes
+   taps; one on them never reaches what they cover. */
+.cpc-opening {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  box-sizing: border-box;
+  pointer-events: none;
+  padding: 0.375rem;
+}
+
+.cpc-opening .cpc-still-loading-note {
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  padding: 0.25rem 0.5rem;
 }
 
 .cpc-retry {

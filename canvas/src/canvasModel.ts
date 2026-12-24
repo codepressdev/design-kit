@@ -1322,6 +1322,17 @@ export const PLAN_TOUCH_TWIN_CAP = 192_000_000;
  */
 export const PLAN_TOUCH_VIEW_TWIN_CAP = 264_000_000;
 
+/** On touch WebKit below 50% twins stay mounted once they are out of the view,
+ *  while no more than this are in all (#33479), the nearest first. They draw no layer of their own there
+ *  (`setTwinFlat`), and taking one out redraws the canvas around it: twelve
+ *  pages panned over and over grew the tab, and peaked past 900 MB. */
+export const PLAN_TOUCH_TWINS_KEPT = 12;
+
+/** And while their HTML, those in view included, is no longer than this in all
+ *  (characters): what a twin out of the view costs is its elements and styles,
+ *  not what it paints. The twelve pages measured have 6.6 million. */
+export const PLAN_TOUCH_TWINS_KEPT_CHARS = 8_000_000;
+
 /** How near the pointer (screen px from a card's edge) starts a page's
  *  frame before the pointer reaches it (#30016). */
 export const PLAN_HOVER_HALO_PX = 140;
@@ -1342,6 +1353,14 @@ export const PLAN_POOL_SETTLE_MS = 150;
 /** How long a tap made on a twin waits for its frame to replay it (#30016),
  *  in ms; an older one is dropped. */
 export const PLAN_TAP_REPLAY_MS = 1_500;
+
+/** How long a tap on a page's picture waits for the page to open, its HTML
+ *  read first (#33479), in ms; then the page says that it could not. */
+export const PLAN_TAP_OPEN_MS = 15_000;
+
+/** #33479: how long the place of a tapped note keeps the taps on it, in ms:
+ *  the second tap of a double tap, not a person's next one. */
+export const PLAN_NOTE_TAP_MS = 500;
 
 /**
  * Which pages mount their Static Twin (#30016): those whose box meets the
@@ -1444,6 +1463,10 @@ export function capTwins(
  * `maxMounted` total, ordered by `lru` (most-recently-visible page indexes
  * first) and then distance to the view's centre. `wanted` and `held` twins
  * are never evicted by `maxMounted`.
+ *
+ * #33479: with `size` and `maxSize`, retained that way only while what is
+ * mounted stays within `maxSize` in all: one too large for the room left is
+ * passed over for the next.
  */
 export function sliceTwinMounts(
   wanted: readonly boolean[],
@@ -1455,11 +1478,15 @@ export function sliceTwinMounts(
     held,
     lru,
     maxMounted,
+    size,
+    maxSize = Infinity,
   }: {
     perFrame?: number;
     held?: readonly boolean[];
     lru?: readonly number[];
     maxMounted?: number;
+    size?: (index: number) => number;
+    maxSize?: number;
   } = {},
 ): boolean[] {
   const next = wanted.map(
@@ -1483,8 +1510,13 @@ export function sliceTwinMounts(
     });
   if (maxMounted !== undefined) {
     const keptCount = next.filter(Boolean).length;
-    const room = Math.max(0, maxMounted - keptCount);
+    let room = Math.max(0, maxMounted - keptCount);
     if (room > 0) {
+      let spare = maxSize;
+      if (size)
+        next.forEach((on, index) => {
+          if (on) spare -= size(index);
+        });
       const rank = new Map<number, number>();
       if (lru) {
         lru.forEach((index, position) => {
@@ -1505,8 +1537,11 @@ export function sliceTwinMounts(
             a.distance - b.distance ||
             a.index - b.index,
         )
-        .slice(0, room)
         .forEach(({ index }) => {
+          const takes = size?.(index) ?? 0;
+          if (room === 0 || takes > spare) return;
+          room -= 1;
+          spare -= takes;
           next[index] = true;
         });
     }

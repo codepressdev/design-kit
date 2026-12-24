@@ -306,9 +306,10 @@ interface PinchState {
  * From the first finger down on the canvas itself, the viewport carries
  * `data-touching`, which the caller uses to keep frames inside it from
  * taking the second. A finger whose element left the canvas before it
- * lifted (a page's still, replaced by its frame on that tap, #23055) still
- * ends it: its `touchend` fires on that detached element and never bubbles
- * here, so it is heard there.
+ * lifted (a page's still, replaced by its frame on that tap, #23055; a note
+ * the pinch itself takes away, #33479) is still on the canvas: its events
+ * fire on that detached element and never bubble here, so they are heard
+ * there.
  */
 export function usePanZoomInput<M extends PanZoomMetrics>({
   viewportRef,
@@ -808,10 +809,15 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
       ),
       distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
     });
-    // Each finger's element, heard for the finger's end in case it is
-    // detached first.
-    const ends = new Set<EventTarget>();
-    const onDetachedEnd = (event: Event) => {
+    // Each finger's element, heard for the finger's moves and its end in case
+    // it is detached first.
+    const touched = new Set<EventTarget>();
+    const DETACHED = ["touchmove", "touchend", "touchcancel"];
+    const forget = (target: EventTarget) => {
+      for (const name of DETACHED) target.removeEventListener(name, onDetached);
+      touched.delete(target);
+    };
+    const onDetached = (event: Event) => {
       const target = event.currentTarget;
       if (!target) return;
       // Heard until the last finger on it lifts: two fingers on one still
@@ -819,11 +825,7 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
       const still = Array.from((event as TouchEvent).touches ?? []).some(
         (each) => each.target === target,
       );
-      if (!still) {
-        target.removeEventListener("touchend", onDetachedEnd);
-        target.removeEventListener("touchcancel", onDetachedEnd);
-        ends.delete(target);
-      }
+      if (!still) forget(target);
       // Still in the canvas, the event bubbles to `onTouch` itself.
       if (target instanceof Node && viewport.contains(target)) return;
       onTouch(event as TouchEvent);
@@ -832,13 +834,15 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
       if (event.type === "touchstart")
         for (const each of Array.from(event.changedTouches ?? [])) {
           const target = each.target;
-          if (!target || ends.has(target)) continue;
-          ends.add(target);
-          target.addEventListener("touchend", onDetachedEnd);
-          target.addEventListener("touchcancel", onDetachedEnd);
+          if (!target || touched.has(target)) continue;
+          touched.add(target);
+          for (const name of DETACHED)
+            target.addEventListener(name, onDetached, { passive: false });
         }
       const touches = Array.from(event.touches).filter(
-        (each) => each.target instanceof Node && viewport.contains(each.target),
+        (each) =>
+          touched.has(each.target) ||
+          (each.target instanceof Node && viewport.contains(each.target)),
       );
       touchesRef.current = touches.length;
       viewport.toggleAttribute("data-touching", touches.length > 0);
@@ -880,11 +884,7 @@ export function usePanZoomInput<M extends PanZoomMetrics>({
     return () => {
       for (const name of names)
         viewport.removeEventListener(name, onTouch as EventListener);
-      for (const target of ends) {
-        target.removeEventListener("touchend", onDetachedEnd);
-        target.removeEventListener("touchcancel", onDetachedEnd);
-      }
-      ends.clear();
+      for (const target of touched) forget(target);
       touchesRef.current = 0;
       viewport.removeAttribute("data-touching");
       if (pair) pinch("cancel", viewport);

@@ -2097,22 +2097,63 @@ export function attachTwinFigures(root: ParentNode): void {
   }
 }
 
+/** A page built by `renderTwin` and taken out again (`takeTwin`): put back,
+ *  it is drawn as it was, with nothing parsed or built anew. */
+export interface BuiltTwin {
+  compiled: CompiledTwin;
+  box: Element;
+  flat: boolean;
+}
+
+/** What each root was drawn with last. */
+const drawnTwins = new WeakMap<ShadowRoot, Omit<BuiltTwin, "box">>();
+
+/** Takes the page out of a twin whose own page has left the document
+ *  (#33479). Null where the browser shares no sheets: the box alone is not
+ *  all of the page there. */
+export function takeTwin(root: ShadowRoot): BuiltTwin | null {
+  const drawn = drawnTwins.get(root);
+  const box = root.querySelector("[data-cp-twin-box]");
+  if (!drawn || !box || !root.adoptedStyleSheets?.length) return null;
+  drawnTwins.delete(root);
+  callOwn(box, "remove");
+  // What the person typed in it while its field stood in for the page's
+  // (#30096) is not in the HTML it is kept as.
+  for (const field of Array.from(
+    box.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      "textarea, input:not([type=checkbox], [type=radio], [type=file])",
+    ),
+  ))
+    if (field.value !== field.defaultValue) field.value = field.defaultValue;
+  root.adoptedStyleSheets = [];
+  return { ...drawn, box };
+}
+
 /**
  * `compiled` drawn into `root` (a shadow root): its sheet adopted (or a
  * `<style>` where sheets cannot be shared), its fonts in the document, and
  * its markup parsed inert in a `<template>`, swept, then put in place, its
  * kit figures attached as nested shadow roots (#30585). `flat`: with no
- * layers of its own (`twinFlatLayers`).
+ * layers of its own (`twinFlatLayers`). `built`: the same page as it was
+ * built before, put back instead.
  */
 export function renderTwin(
   root: ShadowRoot,
   compiled: CompiledTwin,
-  { flat = false }: { flat?: boolean } = {},
+  { flat = false, built }: { flat?: boolean; built?: BuiltTwin } = {},
 ): void {
   const doc = root.ownerDocument;
   hoistTwinFonts(compiled.fonts, doc, root);
   const { key, sheet } = pageSheet(compiled, flat);
   const host = hostSheet();
+  drawnTwins.set(root, { compiled, flat });
+  if (built && sheet && host) {
+    root.adoptedStyleSheets = [host, sheet];
+    noteSheetRoot(key, root);
+    root.replaceChildren(built.box);
+    if (built.flat !== flat) flattenInline(root, flat);
+    return;
+  }
   const template = doc.createElement("template");
   // The box is a static, inert picture of the page (nothing in it is pressed,
   // focused or read out), so the UI recorder leaves it out of its layout
@@ -2197,6 +2238,7 @@ export function setTwinFlat(
   flat: boolean,
 ): void {
   flattenInline(root, flat);
+  drawnTwins.set(root, { compiled, flat });
   const host = hostSheet();
   // Where sheets cannot be shared, the page's is a `<style>`, done above.
   if (!host || !root.adoptedStyleSheets?.length) return;
