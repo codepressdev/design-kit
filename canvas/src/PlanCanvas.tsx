@@ -678,6 +678,9 @@ export interface PlanCanvasViewMemory {
     view: CanvasView;
     resetKey: string;
     reader?: ReaderLayout | null;
+    /** #34792: sizes to lay pages out at until they measure, for a canvas
+     *  opened in a new document, which has measured none. */
+    pageSizes?: Record<string, PageSize>;
   } | null;
 }
 
@@ -743,7 +746,11 @@ export function usePlanCanvasView(
       };
     };
   }, [memory, pendingScroll, preserveTouchPosition, ops]);
-  const [pageSizes, setPageSizes] = useState<Record<string, PageSize>>({});
+  const [pageSizes, setPageSizes] = useState<Record<string, PageSize>>(
+    () =>
+      (memory?.current?.resetKey === resetKey && memory.current.pageSizes) ||
+      {},
+  );
   const [measuredPages, setMeasuredPages] = useState<Record<string, true>>({});
   const focuser = useRef<PageFocuser | null>(null);
   // `pending`: shown at the size it was laid out at before it measured.
