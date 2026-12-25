@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.3
+
+### Patch Changes
+
+- bffaafb: Zooming and panning a canvas of large, detailed designs is smooth with a mouse or trackpad. A design becomes interactive when you rest the pointer on it, click it, reach it with the keyboard or edit it, instead of whenever it is in view. Up to six designs near the view that need it to look right are live without that: ones that embed another page, draw on a canvas, open a dialog or popover by script, or have parts that fade or slide in and stay. A design you typed in or changed stays as you left it while you use up to five others. After that, its text, choices and ticks come back when you return to it, but other changes, such as a drawing or something you dragged, do not. In CodePress App on Linux too, the first click on a design that is not interactive yet arrives in it. A quick double click there opens Edit, as it does in an interactive one. Several quick clicks on such a design all arrive, in order, also on an icon in a button, as long as its page stays as it was. Once anything in it changes, by one of them, by what you type or by itself, those still waiting are not made, except one that puts the cursor in a text field and, after a click on a text field, one on a button that is still the one you saw. A design that loads its content late keeps showing it when you come back, instead of its loading screen. A design you scrolled keeps its place. In a design at rest, logos embedded as SVG images now show and thin outlines are drawn. On a touch screen too, a design at rest keeps its fixed bars and buttons at the edges of its screen when it is scrolled, and fills its screen when its layout uses `height: 100%`. A page that styles its scrollbars keeps its width when it becomes interactive, and a design you reach with the keyboard keeps its focus ring until something in it takes the focus.
+
 ## 0.39.2
 
 ### Patch Changes
