@@ -79,10 +79,14 @@ const bandOf = (
 type Spans = readonly PagePictureTile[];
 const NO_SPANS: Spans = [];
 
+/** The picture each drawn tile is of. */
+const drawnTiles = new WeakMap<Element, PagePictureHeader>();
+
 /** One tile. Its picture is let go with it: the object URL, and through `src`
  *  the decoded pixels, which WebKit otherwise keeps for a detached image. */
 function PictureTile({
   lease,
+  header,
   index,
   top,
   end,
@@ -92,6 +96,7 @@ function PictureTile({
   onFail,
 }: {
   lease: PictureLease;
+  header: PagePictureHeader;
   index: number;
   /** Where it is on the page, in the page's px. */
   top: number;
@@ -112,6 +117,7 @@ function PictureTile({
     const done = () => {
       if (!drawn) return;
       image.dataset.drawn = "";
+      drawnTiles.set(image, header);
       calls.current.onDecoded(index);
     };
     const failed = () => {
@@ -137,7 +143,7 @@ function PictureTile({
       lease.releaseTile(index);
       calls.current.onGone(index);
     };
-  }, [lease, index]);
+  }, [lease, header, index]);
   return (
     <img
       ref={ref}
@@ -365,6 +371,7 @@ function PictureLevel({
           <PictureTile
             key={index}
             lease={held.lease}
+            header={held.file.header}
             index={index}
             top={tile.top}
             end={tile.top + tile.height}
@@ -450,12 +457,21 @@ export interface PagePictureViewProps extends Omit<
   onHeader?: (header: PagePictureHeader | null) => void;
 }
 
-/** Whether a person sees the picture in `host` at `y`, in the page's px: in a
- *  tile of either size, which are not cut at the same places. */
-export function pictureDrawnAt(host: HTMLElement, y: number): boolean {
-  return [...host.querySelectorAll<HTMLElement>("[data-drawn]")].some(
-    ({ dataset }) => y >= Number(dataset.top) && y <= Number(dataset.end),
+/** The picture a person sees in `host` at `y`, in the page's px: that of the
+ *  uppermost tile there, of either size, as they are not cut at the same
+ *  places. From the moment it is drawn: a tap may come before the view has
+ *  said that the page is (`onHeader`, #34955). */
+export function pictureDrawnAt(
+  host: HTMLElement,
+  y: number,
+): PagePictureHeader | null {
+  const tile = [...host.querySelectorAll<HTMLElement>("[data-drawn]")].findLast(
+    ({ dataset, style }) =>
+      style.visibility !== "hidden" &&
+      y >= Number(dataset.top) &&
+      y <= Number(dataset.end),
   );
+  return (tile && drawnTiles.get(tile)) ?? null;
 }
 
 /**

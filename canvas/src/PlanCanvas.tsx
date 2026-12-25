@@ -183,7 +183,6 @@ import {
   TRANSPARENT,
 } from "./ShadowTwinView.tsx";
 import { pictureControlsAt, type PageControlTap } from "./pageControls.ts";
-import type { PagePictureHeader } from "./pagePicture.ts";
 import {
   createPictureViewport,
   PagePictureView,
@@ -195,7 +194,6 @@ import {
   listedCssSize,
   pictureSizeFor,
   pictureSizeUnder,
-  samePicturedPage,
   usablePictureSizes,
   type PlanPagePicture,
   type PlanPictureSize,
@@ -7470,11 +7468,8 @@ function CanvasPageCard({
   ]);
   const pictureHostRef = useRef<HTMLDivElement | null>(null);
   const pictureFieldsRef = useRef<HTMLDivElement | null>(null);
-  // With the picture they are of: a new version's are elsewhere.
-  const pictureHeader = useRef<{
-    of: Pick<CanvasPicture, "picture" | "size">;
-    header: PagePictureHeader;
-  } | null>(null);
+  // The size its picture is drawn at.
+  const pictureScale = useRef<number | null>(null);
   // The height its `vh` lengths are read at: its declared viewport's, else
   // the height its box first had, so the twin never compiles again as the
   // page measures itself.
@@ -7647,15 +7642,7 @@ function CanvasPageCard({
         x: (event.clientX - box.left) / ratio,
         y: (event.clientY - box.top) / ratio,
       };
-      const known = pictureHeader.current;
-      const drawn =
-        onPicture &&
-        picture &&
-        known &&
-        samePicturedPage(known.of, picture) &&
-        pictureDrawnAt(host, point.y)
-          ? known.header
-          : null;
+      const drawn = onPicture ? pictureDrawnAt(host, point.y) : null;
       const controls = drawn ? pictureControlsAt(drawn.controls, point) : [];
       const at = drawn && pictureFieldAt(drawn.fields, point);
       // One under a panel there is not the field that was tapped.
@@ -7970,8 +7957,7 @@ function CanvasPageCard({
   const pictureSpared =
     opens &&
     (twinCovered ||
-      (!slowToOpen &&
-        pictureHeader.current?.header.scale !== picture.size.scale));
+      (!slowToOpen && pictureScale.current !== picture.size.scale));
 
   // #31247: its box, where a layered toolbar is put while it is not raised;
   // and whether its toolbar is in use (its menu open, or the focus in it),
@@ -8224,8 +8210,8 @@ function CanvasPageCard({
           onReady={(ready) => onPictureReady?.(pressId, ready)}
           onFail={() => onPictureFail?.(pressId, picture.picture)}
           onHeader={(header) => {
-            pictureHeader.current = header && { of: picture, header };
-            onPictureDrawn?.(pressId, header?.scale ?? null);
+            pictureScale.current = header?.scale ?? null;
+            onPictureDrawn?.(pressId, pictureScale.current);
           }}
           waiting={
             twinShown ? undefined : (
