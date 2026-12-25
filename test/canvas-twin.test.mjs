@@ -25,7 +25,6 @@ const {
   planPagePaperCacheForTest,
   sanitizeTwinMarkup,
   twinDrawsSomething,
-  twinFixedToAbsolute,
   twinMediaMatches,
   twinSelector,
   twinViewportToPixels,
@@ -35,10 +34,11 @@ const {
   PLAN_DESKTOP_TWIN_CAP,
   PLAN_TWINS_PER_FRAME,
   PLAN_TOUCH_LIVE_POOL,
-  PLAN_HOVER_HALO_PX,
   PLAN_HOVER_PROMOTE_MS,
+  PLAN_TOUCH_HOVER_PROMOTE_MS,
   twinWindow,
   keepWindow,
+  mayBeUnlikeCopy,
   capTwins,
   pagesOnScreen,
   PLAN_TOUCH_LOW_ZOOM_BUDGET,
@@ -46,12 +46,14 @@ const {
   PLAN_TOUCH_VIEW_TWIN_CAP,
   rasterCost,
   sliceTwinMounts,
+  PLAN_HOVER_HALO_PX,
   twinFlatLayers,
   pagesNearPointer,
   selectLivePool,
   touchFrames,
   PLAN_BRIDGE_SCRIPT,
   PLAN_SNAPSHOT_MAX_CHARS,
+  PLAN_PAGE_MAX_HEIGHT,
   parsePlanBridgeMessage,
   planCapture,
   planReplayTap,
@@ -357,11 +359,24 @@ test("two pages with the same CSS at the same viewport share one transformed she
   assert.equal(a.cssKey, b.cssKey);
   assert.equal(a.css, b.css);
   assert.notEqual(a.cssKey, c.cssKey);
+  // #33435: read once: the second has the first's own lists.
+  assert.equal(b.fonts, a.fonts);
+  // Not for another scheme, or another sheet as long.
+  const sheet = (css, meta = "") =>
+    compileTwin(`${meta}<style>${css}</style><p>`, PHONE);
+  const red = sheet("p{height:10vh;color:red}");
+  const dark = sheet(
+    "p{height:10vh;color:red}",
+    '<meta name="color-scheme" content="dark">',
+  );
+  assert.match(dark.css, /color-scheme:dark/);
+  assert.doesNotMatch(red.css, /color-scheme:dark/);
+  assert.match(sheet("p{height:10vh;color:tan}").css, /color:tan/);
   assert.equal(twinHash("abc"), twinHash("abc"));
   assert.notEqual(twinHash("abc"), twinHash("abd"));
 });
 
-test("negative: hostile markup runs nothing in its twin: scripts, frames, handlers and script URLs are dropped, fixed is absolute, animation is off (#30016)", () => {
+test("negative: hostile markup runs nothing in its twin: scripts, frames, handlers and script URLs are dropped, animation is off (#30016)", () => {
   const hostile = `<!doctype html><html onload="window.__xss=1"><head>
 <meta http-equiv="refresh" content="0;url=https://evil.invalid"><base href="https://evil.invalid/">
 <style>.bar { position: fixed; inset: 0; } .spin { will-change: transform; animation: spin 1s infinite; } @import url(https://evil.invalid/x.css);</style>
@@ -398,18 +413,11 @@ test("negative: hostile markup runs nothing in its twin: scripts, frames, handle
   assert.match(markup, /<a href="#">js<\/a>/);
   assert.match(markup, /<a href="#">entity<\/a>/);
   assert.match(markup, /<a href="#cp-page:p2">next<\/a>/);
-  assert.match(markup, /style="position:absolute;top:0"/);
-  assert.match(twin.css, /\.bar \{ position:absolute; inset: 0; \}/);
-  assert.doesNotMatch(twin.css, /position:\s*fixed/);
   assert.doesNotMatch(twin.css, /@import/);
   assert.ok(
     twin.css.includes(
       "animation:none !important;transition:none !important;will-change:auto !important",
     ),
-  );
-  assert.equal(
-    twinFixedToAbsolute('.a{position : FIXED}.b{content:"position:fixed"}'),
-    '.a{position:absolute}.b{content:"position:fixed"}',
   );
   assert.ok(isRiskyUrl("JaVaScRiPt:alert(1)"));
   assert.ok(isRiskyUrl("java\tscript:alert(1)"));
@@ -417,6 +425,58 @@ test("negative: hostile markup runs nothing in its twin: scripts, frames, handle
   assert.ok(!isRiskyUrl("https://example.com/a.png"));
   assert.ok(!isRiskyUrl("data:image/png;base64,AAAA"));
   assert.ok(!isRiskyUrl("#cp-page:p2"));
+});
+
+test("an embedded SVG stays only as an HTML <img>'s src; any other place, and any other risky URL there, is dropped (#33435)", () => {
+  const svg = "data:image/svg+xml;base64,PHN2Zy8+";
+  const kept = (markup) => sanitizeTwinMarkup(markup, DESKTOP);
+  for (const url of [
+    svg,
+    "data:image/svg+xml,%3Csvg%3E%3Cscript%3Ex()%3C/script%3E%3C/svg%3E",
+    "DATA:Image/SVG+xml;utf8,%3Csvg/%3E",
+    " data:image/svg+xml;base64,PHN2Zy8+",
+    "&#100;ata&colon;image/svg&#43;xml;base64,PHN2Zy8+",
+  ])
+    assert.equal(kept(`<img src="${url}">`), `<img src="${url}">`, url);
+  assert.equal(kept(`<IMG SRC="${svg}">`), `<img src="${svg}">`);
+  for (const url of [
+    "data:text/html,<b>x</b>",
+    "data:text/xml,<a/>",
+    "data:application/xml,<a/>",
+    "data:application/xhtml+xml,<a/>",
+    "data:image/svg,x",
+    "data:image/svg+xmlx,x",
+    "javascript:x()",
+    "java&#9;script:x()",
+    "data:image/svg+xml,&unknown;",
+  ])
+    assert.equal(kept(`<img src="${url}">`), "<img>", url);
+  for (const url of [svg, svg.toUpperCase(), svg.replace("d", "&#100;")])
+    for (const [tag, attribute] of [
+      ["a", "href"],
+      ["img", "srcset"],
+      ["img", "lowsrc"],
+      ["img", "longdesc"],
+      ["source", "src"],
+      ["source", "srcset"],
+      ["video", "poster"],
+      ["video", "src"],
+      ["input", "src"],
+      ["table", "background"],
+      ["image", "src"],
+      ["svg", "href"],
+    ])
+      assert.doesNotMatch(
+        kept(`<${tag} ${attribute}="${url}">`),
+        /svg\+xml|SVG\+XML/,
+        `${tag} ${attribute}`,
+      );
+  assert.doesNotMatch(
+    kept(
+      `<svg><image href="${svg}"/><image xlink:href="${svg}"/><use href="${svg}"/></svg>`,
+    ),
+    /svg\+xml/,
+  );
 });
 
 test("sanitizing keeps text exactly and closes what it drops (#30016)", () => {
@@ -477,13 +537,13 @@ test("a page that draws only once its scripts run is script-only; one with conte
     isScriptRenderedHtml(
       '<html><body><div id="root"></div><script data-cpc-runtime="jsx"></script></body></html>',
     ),
-    { scriptOnly: true, runtime: "jsx", runsScripts: true },
+    { scriptOnly: true, runtime: "jsx", runsScripts: true, runsAtStart: true },
   );
   assert.deepEqual(
     isScriptRenderedHtml(
       '<body><div id="root"></div><script>render()</script></body>',
     ),
-    { scriptOnly: true, runtime: null, runsScripts: true },
+    { scriptOnly: true, runtime: null, runsScripts: true, runsAtStart: true },
   );
   // A script a browser would run (inline, src or a module), on a page that
   // draws without it too, is baked: what it draws may differ from its HTML.
@@ -494,10 +554,21 @@ test("a page that draws only once its scripts run is script-only; one with conte
     '<body><h1>Rows</h1><script type="text/javascript1.0">add()</script></body>',
     '<body><h1>Rows</h1><script type="module">add()</script></body>',
     '<body><h1>Rows</h1><script type="text/javascript">add()</script></body>',
+    // No script element, but a handler that runs without the person (#33435).
+    '<body onload="add()"><h1>Rows</h1></body>',
+    '<body ONLOAD="add()"><h1>Rows</h1></body>',
+    '<body onpageshow="add()"><h1>Rows</h1></body>',
+    '<body><h1>Rows</h1><img src="a.png" onload="add()"></body>',
+    '<body><h1>Rows</h1><img src="a.png" onerror="this.remove()"></body>',
   ])
     assert.deepEqual(
       isScriptRenderedHtml(runs),
-      { scriptOnly: false, runtime: null, runsScripts: true },
+      {
+        scriptOnly: false,
+        runtime: null,
+        runsScripts: true,
+        runsAtStart: true,
+      },
       runs,
     );
   // Data blocks and the canvas's own bridge run nothing of the page's.
@@ -507,8 +578,20 @@ test("a page that draws only once its scripts run is script-only; one with conte
     '<body><h1>Rows</h1><script type="importmap">{}</script></body>',
     '<body><h1>Rows</h1><script type="text/template"><p>x</p></script></body>',
     "<head><script data-codepress-plan-bridge>(function(){})()</script></head><body><h1>Rows</h1></body>",
+    // Handlers that wait for the person, or that nothing sets off (#33435).
+    '<body><button onclick="add()">Rows</button><input oninput="add()"></body>',
+    '<body onload=""><h1 onpageshow="add()">Rows</h1></body>',
+    // The words alone, outside a tag's own attribute names.
+    `<body><h1>onload="add()"</h1><!-- <body onload="add()"> --></body>`,
+    `<body title='onload="add()"' data-onload="add()"><h1>Rows</h1></body>`,
+    '<head><style>/* <img onerror="add()"> */</style></head><body><h1>Rows</h1></body>',
   ])
     assert.equal(isScriptRenderedHtml(still).runsScripts, false, still);
+  assert.equal(
+    isScriptRenderedHtml('<body onload="draw()"><div id="root"></div></body>')
+      .scriptOnly,
+    true,
+  );
   for (const drawn of [
     "<body><h1>Title</h1><script>x()</script></body>",
     "<body><img src=a.png><script>x()</script></body>",
@@ -539,6 +622,32 @@ test("@font-face rules are kept for the document, not the shadow root; @property
   assert.match(css, /\*,::before,::after,::backdrop\{--tw:0\}/);
 });
 
+test("a registered length's bare zero is set as `0px`, as the browser computes it, so a calc() with it stays valid; other types keep their zero (#33435)", () => {
+  const initial = (syntax, value) =>
+    /::backdrop\{--x:([^}]*)\}/.exec(
+      compileTwinCss(
+        `@property --x{syntax:${syntax};inherits:false;initial-value:${value}}`,
+        DESKTOP,
+      ).css,
+    )?.[1];
+  for (const syntax of [
+    '"<length>"',
+    "'<length>'",
+    '"\\3c length>"',
+    '"<length-percentage>"',
+    '"<length> | auto"',
+  ])
+    assert.equal(initial(syntax, "0"), "0px", syntax);
+  assert.equal(initial('"<length>"', "2px"), "2px");
+  for (const syntax of [
+    '"*"',
+    '"<number>"',
+    '"<integer>"',
+    '"<length> | <number>"',
+  ])
+    assert.equal(initial(syntax, "0"), "0", syntax);
+});
+
 /** A Tailwind v4 sheet's head: `@property` syntaxes, a data: SVG and a
  *  comment, each holding text that looks like a tag (#30680). */
 const TAILWIND_CSS = `@layer properties{@supports ((-webkit-hyphens:none) and (not (margin-trim:inline))){*,:before,:after{--tw-border-spacing-x:0}}}
@@ -548,6 +657,28 @@ const TAILWIND_CSS = `@layer properties{@supports ((-webkit-hyphens:none) and (n
 /* <div> */
 .check { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>"); }
 .label { color: rgb(1, 2, 3); }`;
+
+test("a size query nested in a rule follows the page's own box, and a property that does not inherit is unset on each element (#33435)", () => {
+  const { css } = compileTwinCss(
+    '@property --lead{syntax:"*";inherits:false}.a{@media (max-width:500px){top:0}@media (min-width:501px){top:9px}@media (hover:hover){left:0}}',
+    { width: 390, height: 844 },
+  );
+  assert.ok(
+    css.includes(
+      ".a{@media all{top:0}@media not all{top:9px}@media (hover:hover){left:0}}",
+    ),
+  );
+  assert.ok(css.includes("*,::before,::after,::backdrop{--lead:initial}"));
+  // Not one the browser ignores: it inherits, as any other property does.
+  for (const ignored of [
+    '@property --ink{syntax:"<color>";inherits:false}',
+    '@property --ink{syntax:"*"}',
+  ])
+    assert.doesNotMatch(
+      compileTwinCss(ignored, { width: 390, height: 844 }).css,
+      /--ink:initial/,
+    );
+});
 
 test("an HTML style holding Tailwind v4 @property syntaxes, a data: SVG or a tag in a comment keeps all its CSS, @property values hoisted (#30680)", () => {
   const twin = compileTwin(
@@ -955,7 +1086,8 @@ test("held twins (#30586): a mounted twin within the keep window stays past the 
 test("desktop bounded-LRU twin retention (#30711): keeps keepWindow plus up to PLAN_DESKTOP_TWIN_CAP (16) most-recently-visible mounted twins while pacing new mounts at 4/frame", () => {
   assert.equal(PLAN_DESKTOP_TWIN_CAP, 16);
   assert.equal(PLAN_TWINS_PER_FRAME, 4);
-  assert.equal(PLAN_HOVER_PROMOTE_MS, 120);
+  assert.equal(PLAN_HOVER_PROMOTE_MS, 400);
+  assert.equal(PLAN_TOUCH_HOVER_PROMOTE_MS, 120);
   // 32 pages in one row, 500 px apart.
   const row32 = Array.from({ length: 32 }, (_, index) => ({
     x: index * 500,
@@ -1068,43 +1200,198 @@ test("the pointer's halo: pages within 140 screen px of their edge, nearest firs
     distance: 0,
   });
   assert.equal(pagesNearPointer(GRID, { x: 5000, y: 5000 }, 1).length, 0);
+  // The page under the pointer alone: a halo of 0.
+  assert.deepEqual(pagesNearPointer(GRID, { x: 450, y: 150 }, 1, 0), []);
 });
 
-test("desktop: at most six live, ranked pinned, hovered, used, halo, focused, clicked, then nearest the centre (#30016)", () => {
-  assert.equal(PLAN_DESKTOP_LIVE_POOL, 6);
+test("desktop: at most two live, beyond the pinned ones, ranked hovered, used, focused, then clicked (#30016, #33435)", () => {
+  assert.equal(PLAN_DESKTOP_LIVE_POOL, 2);
   const view = { x: 0, y: 0, width: 2500, height: 1600 };
-  const centre = selectLivePool(GRID, view, { size: 6, eligible: all });
-  assert.equal(centre.length, 6);
-  const ranked = selectLivePool(GRID, view, {
-    size: 6,
+  const reached = {
     eligible: all,
     pinned: GRID.map((_, i) => i === 19),
     hovered: 3,
-    halo: [4],
     focused: 10,
     recent: [12, 7],
     held: GRID.map((_, i) => i === 7),
-  });
-  assert.deepEqual(ranked, [19, 3, 7, 4, 10, 12]);
-  // Not eligible (no twin): never pooled.
+  };
   assert.deepEqual(
-    selectLivePool(GRID, view, {
-      size: 6,
-      eligible: GRID.map((_, i) => i < 2),
-    }),
-    [1, 0],
+    selectLivePool(GRID, view, { ...reached, size: 6 }),
+    [19, 3, 7, 10, 12],
+  );
+  assert.deepEqual(
+    selectLivePool(GRID, view, { ...reached, size: PLAN_DESKTOP_LIVE_POOL }),
+    [19, 3, 7],
   );
 });
 
-test("negative: a page used in the last ten seconds is not let go for the halo or the centre, only for a page reached for since (#30016)", () => {
+test("desktop: changed pages stay live beyond the two last used, six in all, wherever the view is; the one used longest ago goes first, and pinned ones are on top (#33435)", () => {
+  const view = { x: 0, y: 0, width: 2500, height: 1600 };
+  const pool = (reached) =>
+    selectLivePool(GRID, view, {
+      size: PLAN_DESKTOP_LIVE_POOL,
+      eligible: all,
+      ...reached,
+    });
+  // Two others clicked since page 1 was changed, and it is far from the view.
+  assert.deepEqual(
+    pool({
+      recent: [3, 2, 1],
+      changed: [1],
+      near: GRID.map((_, i) => i !== 1),
+    }),
+    [3, 2, 1],
+  );
+  // The seventh changed page: the first one goes.
+  const used = [7, 6, 5, 4, 3, 2, 1];
+  assert.deepEqual(pool({ recent: used, changed: used }), [7, 6, 5, 4, 3, 2]);
+  assert.deepEqual(
+    pool({
+      recent: used,
+      changed: used,
+      pinned: GRID.map((_, i) => i === 1),
+    }),
+    [1, 7, 6, 5, 4, 3, 2],
+  );
+  // Negative: with nothing changed, two.
+  assert.deepEqual(pool({ recent: used }), [7, 6]);
+  // Not eligible, or on a touch screen: as before.
+  assert.deepEqual(
+    pool({ changed: [1], eligible: GRID.map((_, i) => i !== 1) }),
+    [],
+  );
+  assert.deepEqual(
+    pool({ touch: true, size: 1, recent: [3], changed: [1] }),
+    [3],
+  );
+});
+
+test("desktop: pages that show live what their copy cannot come last, near the view, up to the limit the others leave (#33435)", () => {
+  const view = { x: 0, y: 0, width: 2500, height: 1600 };
+  const unlike = [0, 1, 2, 3, 4, 5, 6, 7];
+  const pool = (reached) =>
+    selectLivePool(GRID, view, {
+      size: PLAN_DESKTOP_LIVE_POOL,
+      eligible: all,
+      unlike,
+      ...reached,
+    });
+  assert.deepEqual(pool({}), [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual(
+    pool({ hovered: 9, recent: [11, 10], changed: [10] }),
+    [9, 11, 10, 0, 1, 2],
+  );
+  assert.deepEqual(pool({ near: GRID.map((_, i) => i > 5) }), [6, 7]);
+  assert.deepEqual(pool({ unlikeMost: 2 }), [0, 1]);
+  assert.deepEqual(pool({ unlikeMost: 0, recent: [3] }), [3]);
+  // Pinned ones are on top; a touch screen has none.
+  assert.deepEqual(
+    pool({ pinned: GRID.map((_, i) => i === 19) }),
+    [19, 0, 1, 2, 3, 4, 5],
+  );
+  assert.deepEqual(pool({ touch: true, size: 1, recent: [3] }), [3]);
+});
+
+test("a page is looked at live when its HTML says its copy may miss something: an embedded page, a dialog a script opens, or an animation that stays (#33435)", () => {
+  for (const html of [
+    '<iframe src="x"></iframe>',
+    "<object data=x></object>",
+    "<dialog id=d></dialog><script>d.showModal()</script>",
+    "<p id=p popover></p><script>p . showPopover ()</script>",
+    "<style>p{animation:in 1s ease forwards}</style>",
+    "<style>p{animation : in 1s both}</style>",
+    "<style>p{animation-fill-mode:forwards}</style>",
+    '<p style="animation: var(--in)">',
+    '<style>@layer u{@media all{.a.md\\:in,.b{animation:in 1s both}}}</style><p class="a md:in">',
+    '<style>.in:not(.off) [Data-X=".y"]{animation:in 1s both}</style><p class="in"><b data-x=".y">',
+    '<svg><style><![CDATA[ .bar{animation:grow 1s forwards} ]]></style><path class="bar"/></svg>',
+    // Its first sheet is broken.
+    '<style>.gone{</style><style>.in{animation:in 1s both}</style><p class="in">',
+    '<style>.in{&:not(.off){animation:in 1s both}}</style><p class="in">',
+    '<style>.c{grid-template-columns:[full] 1fr}.in{animation:in 1s both}</style><p class="in">',
+    '<style>.c{animation:in 1s both}.in/* .c{ */{color:red;/* } */animation:in 1s both}</style><p class="in">',
+    '<style>.an-animation:first-of-type{animation:in 1s both}</style><p class="an-animation">',
+    '<style>.in{.b{color:red}animation:in 1s both}</style><p class="in">',
+    '<style>[accept="image/*"]{color:red}.in{animation:in 1s both}/* end */</style><p class="in">',
+    // (Its sheet is read once: the page below with the same one has no .x1.)
+    '<style>.x1{animation:in 1s both}</style><p class="x1">',
+    '<svg><rect><animate attributeName="opacity" to="1" dur="1s" fill="freeze"/></rect></svg>',
+    // In a component it writes out, and in that one's own.
+    '<div><template shadowrootmode="open"><iframe src=x></iframe></template></div>',
+    '<div><template shadowrootmode="open"><p><template shadowrootmode="open"><style>.in{animation:in 1s both}</style><b class="in"></b></template></p></template></div>',
+  ])
+    assert.equal(mayBeUnlikeCopy(html), true, html);
+  for (const html of [
+    "<p>both forwards</p>",
+    "<dialog id=d></dialog><p popover></p><script>const showModal = 1</script>",
+    '<p title="fill=freeze"><svg><rect fill="none"/></svg>',
+    "<style>p{animation:spin 1s infinite}b{clear:both}</style>",
+    "<style>p{transition:opacity 1s}</style>",
+    // A shared stylesheet's rule for what this page does not have.
+    '<style>.x1{animation:in 1s both}</style><p class="x2">',
+    '<style>.in,.a .b{animation:in 1s both}</style><p class="a">',
+    '<style>[data-pulse]{animation:in 1s both}</style><p class="a">',
+    '<style>.a{color:red}@media all{.c{color:red;animation:in 1s both}.a{top:0}}</style><p class="a">',
+    '<style>/* .c{animation:in 1s both} */p{color:red}</style><p class="c">',
+    // A template nothing draws, and a component's rule for what is not in it.
+    "<template><iframe src=x></iframe></template>",
+    '<p class="in"><template shadowrootmode="open"><style>.in{animation:in 1s both}</style></template></p>',
+  ])
+    assert.equal(mayBeUnlikeCopy(html), false, html);
+  const said = (more) =>
+    parsePlanBridgeMessage({
+      type: "cp-plan-dom-snapshot",
+      html: "<p>",
+      ...more,
+    }).unlike;
+  assert.equal(said({ unlike: true, settled: true }), true);
+  assert.equal(said({ unlike: true }), undefined);
+  assert.equal(said({ unlike: "yes", settled: true }), undefined);
+});
+
+test("desktop: a page in view that nobody reached for is never live; the pointer on it, a click, the focus and a pin each make it (#33435)", () => {
+  const view = { x: 0, y: 0, width: 2500, height: 1600 };
+  const only = (index) => GRID.map((_, i) => i === index);
+  const pool = (reached, eligible = all) =>
+    selectLivePool(GRID, view, { size: 6, eligible, ...reached });
+  assert.deepEqual(pool({}), []);
+  for (const [how, reached] of Object.entries({
+    hovered: { hovered: 1 },
+    clicked: { recent: [1] },
+    "holding the focus": { held: only(1) },
+    "picked in the Pages menu": { focused: 1 },
+    pinned: { pinned: only(1) },
+  })) {
+    assert.deepEqual(pool(reached), [1], how);
+    // Not eligible (no twin): never pooled.
+    assert.deepEqual(pool(reached, only(0)), [], how);
+  }
+});
+
+test("negative: a page used in the last ten seconds is let go only for a page reached for since (#30016)", () => {
   const view = { x: 0, y: 0, width: 2500, height: 1600 };
   const held = GRID.map((_, i) => i < 6);
+  // The page the pointer has just left has a place only where one is free.
+  const left = (more) =>
+    selectLivePool(GRID, view, {
+      size: PLAN_DESKTOP_LIVE_POOL,
+      eligible: GRID.map(() => true),
+      hovered: 1,
+      leaving: 0,
+      ...more,
+    });
+  assert.deepEqual(left(), [1, 0]);
+  assert.deepEqual(left({ recent: [3] }), [1, 3]);
+  assert.deepEqual(
+    left({ touch: true, leaving: 5 }),
+    left({ touch: true, leaving: -1 }),
+  );
   const before = selectLivePool(GRID, view, {
     size: 6,
     eligible: all,
     recent: [0, 1, 2, 3, 4, 5],
     held,
-    halo: [10, 11, 12],
+    focused: 10,
   });
   assert.deepEqual(
     before.sort((a, b) => a - b),
@@ -1179,10 +1466,18 @@ test("touch: a pool of one (#30019) is the last tap, else the page in view; a pi
     [19, 6],
   );
   assert.deepEqual(selectLivePool(GRID, view, costly), [19, 0]);
-  // With a mouse the pinned page is within the pool's size.
+  // With a mouse too: the page focused still goes live beside the page being
+  // edited and the one the pointer rests on (#33435).
   assert.deepEqual(
-    selectLivePool(GRID, view, { size: 1, eligible: all, pinned }),
-    [19],
+    selectLivePool(GRID, view, {
+      size: 2,
+      eligible: all,
+      pinned,
+      hovered: 3,
+      recent: [6],
+      held: GRID.map((_, i) => i === 6),
+    }),
+    [19, 3, 6],
   );
 });
 
@@ -1204,6 +1499,39 @@ test("touchFrames leaves twin pages to the pool: never live there, never Tap to 
 });
 
 // ── The bridge's new messages ───────────────────────────────────────────────
+
+test("where a page says it was scrolled to is taken as finite numbers within bounds, of sixteen areas at most (#33435)", () => {
+  const said = (scroll) =>
+    parsePlanBridgeMessage({ type: "cp-plan-scrolled", scroll });
+  assert.deepEqual(said({ x: 3, y: 480, inner: [] }), {
+    type: "scrolled",
+    scroll: { x: 3, y: 480, inner: [] },
+  });
+  for (const scroll of [
+    null,
+    "480",
+    { x: NaN, y: Infinity },
+    { x: "3", y: { valueOf: () => 480 }, inner: "all" },
+  ])
+    assert.deepEqual(said(scroll).scroll, { x: 0, y: 0, inner: [] });
+  const far = said({
+    x: -5,
+    y: 1e12,
+    inner: Array.from({ length: 40 }, () => ({
+      path: [1],
+      top: 1e12,
+      left: NaN,
+    })),
+  }).scroll;
+  assert.equal(far.x, -5);
+  assert.equal(far.y, PLAN_PAGE_MAX_HEIGHT);
+  assert.equal(far.inner.length, 16);
+  assert.deepEqual(far.inner[0], {
+    path: [1],
+    top: PLAN_PAGE_MAX_HEIGHT,
+    left: 0,
+  });
+});
 
 test("the host reads a DOM snapshot clamped, refuses an oversized one, and reads the restore and replay acks (#30016)", () => {
   const snapshot = parsePlanBridgeMessage({
@@ -1228,7 +1556,7 @@ test("the host reads a DOM snapshot clamped, refuses an oversized one, and reads
       panel: [],
       details: [],
     },
-    scroll: { x: 0, y: 120, inner: [{ path: [0, 2], top: 40, left: 0 }] },
+    scroll: { x: -5, y: 120, inner: [{ path: [0, 2], top: 40, left: 0 }] },
     width: 390,
     height: 901,
     settled: true,
@@ -1273,6 +1601,9 @@ test("the host reads a DOM snapshot clamped, refuses an oversized one, and reads
       focused: true,
     },
   );
+  assert.deepEqual(parsePlanBridgeMessage({ type: "cp-plan-focus-within" }), {
+    type: "focus-within",
+  });
   assert.deepEqual(
     parsePlanBridgeMessage({ type: "cp-plan-focus", focused: "yes" }),
     {
@@ -1316,11 +1647,12 @@ function runTwinBridge(options = {}) {
   const kitEls = [{ hidden: false }, { hidden: true }];
   const scrolled = [];
   const clicked = [];
-  const target = {
+  // What an element has is its prototype's, as in a browser.
+  const target = Object.create({
     closest: () => null,
     dispatchEvent: (event) => clicked.push(event.type),
     click: () => clicked.push("click"),
-  };
+  });
   const root = {
     getClientRects: () => [1],
     getBoundingClientRect: () => ({ height: 100 }),
@@ -1343,7 +1675,8 @@ function runTwinBridge(options = {}) {
     scrollX: options.scrollX ?? 0,
     scrollY: options.scrollY ?? 0,
     innerHeight: 100,
-    matchMedia: () => ({ matches: false }),
+    matchMedia: () => ({ matches: options.coarse === true }),
+    MutationObserver: options.MutationObserver,
     MouseEvent: class {
       constructor(type) {
         this.type = type;
@@ -1369,7 +1702,7 @@ function runTwinBridge(options = {}) {
     setTimeout: (fn) => timers.push(fn),
     clearTimeout: () => {},
     setInterval: () => 0,
-    Date: { now: () => 0 },
+    Date: { now: options.now ?? (() => 0) },
     Math,
     JSON,
     Number,
@@ -1377,12 +1710,13 @@ function runTwinBridge(options = {}) {
     isFinite,
     getComputedStyle: () => ({}),
     Event: class {},
+    MutationObserver: options.MutationObserver,
   });
   const hear = (data) => {
     for (const fn of listeners.message ?? []) fn({ data, source: parent });
   };
-  const fire = (name) => {
-    for (const fn of listeners[name] ?? []) fn({ type: name });
+  const fire = (name, event = {}) => {
+    for (const fn of listeners[name] ?? []) fn({ type: name, ...event });
   };
   /** Runs the timers set so far, and those they set, in turn. */
   const runTimers = () => {
@@ -1421,6 +1755,64 @@ test("the bridge says its DOM settled once the page has loaded and gone quiet, e
   bridge.fire("load");
   bridge.runTimers();
   assert.equal(snapshots().length, count);
+});
+
+test("a page that changes long after it settled says so once, and its DOM when asked, its animations still checked (#33435)", () => {
+  let now = 0;
+  let mutate;
+  const bridge = runTwinBridge({
+    now: () => now,
+    MutationObserver: class {
+      constructor(changed) {
+        mutate = changed;
+      }
+      observe() {}
+    },
+  });
+  bridge.document.getAnimations = () => [];
+  bridge.hear(planCapture(true));
+  bridge.runTimers();
+  const said = (type) => bridge.posted.filter((m) => m.type === type);
+  assert.equal(said("cp-plan-dom-snapshot").at(-1).settled, true);
+  const before = said("cp-plan-dom-snapshot").length;
+  // A clock: each tick is a change.
+  now = 10_000;
+  const { documentElement } = bridge.document;
+  const clone = documentElement.cloneNode();
+  documentElement.cloneNode = () => ({ ...clone, outerHTML: "<p>9:01</p>" });
+  for (let tick = 0; tick < 5; tick += 1) mutate();
+  bridge.runTimers();
+  assert.equal(said("cp-plan-later").length, 1);
+  assert.deepEqual(parsePlanBridgeMessage(said("cp-plan-later")[0]), {
+    type: "later",
+  });
+  assert.equal(said("cp-plan-dom-snapshot").length, before);
+  bridge.hear(planCapture(true));
+  assert.equal(said("cp-plan-dom-snapshot").length, before + 1);
+  assert.equal(said("cp-plan-dom-snapshot").at(-1).animationFree, true);
+  mutate();
+  assert.equal(said("cp-plan-later").length, 2);
+});
+
+test("the place a page still loading is owed outlives a mouse press, moved a little or not; a key or a touch ends it (#33435)", () => {
+  const PRESS = ["pointerdown", "pointermove", "pointerup", "click"];
+  for (const [names, coarse, top] of [
+    [PRESS, false, 400],
+    [["keydown"], false, 0],
+    [["pointerdown"], true, 0],
+  ]) {
+    // Its window stands at its top, too short to go where it was left.
+    const bridge = runTwinBridge({ readyState: "interactive", coarse });
+    const scroll = { x: 0, y: 400, inner: [] };
+    bridge.hear({ type: "cp-plan-restore", scroll, keep: true });
+    for (const name of names)
+      bridge.fire(name, { isTrusted: true, buttons: 1, pointerType: "mouse" });
+    bridge.hear({ type: "cp-plan-capture" });
+    const said = bridge.posted.findLast(
+      (m) => m.type === "cp-plan-dom-snapshot",
+    );
+    assert.equal(said.place.y, top, `${names} ${coarse}`);
+  }
 });
 
 test("a static return requires the settled frame to confirm there are no applied animations (#32973)", () => {
@@ -1630,6 +2022,142 @@ test("the bridge says its DOM only once the canvas asks, then restores state and
   );
 });
 
+test("a tap made again in a frame that is still 0 by 0 waits for its size, and what the canvas asks after it comes after it (#33435)", () => {
+  let now = 0;
+  const open = () => {
+    const bridge = runTwinBridge({ now: () => now });
+    const { elementFromPoint } = bridge.document;
+    bridge.window.innerWidth = 0;
+    bridge.document.elementFromPoint = (x, y) =>
+      bridge.window.innerWidth === 0 ? null : elementFromPoint(x, y);
+    const tap = (step) =>
+      bridge.hear({ type: "cp-plan-replay-tap", x: 30, y: 40, step });
+    const type = () =>
+      bridge.hear({ type: "cp-plan-proxy-begin", path: [3, 1], id: 5 });
+    const said = () =>
+      bridge.posted.flatMap((m) =>
+        m.type === "cp-plan-replayed"
+          ? [`${m.step} ${m.hit}`]
+          : m.type === "cp-plan-proxy-missing"
+            ? ["typed"]
+            : [],
+      );
+    const clicks = () => bridge.clicked.filter((type) => type === "click");
+    return { ...bridge, tap, type, said, clicks };
+  };
+
+  // Two taps and what is typed: each once, in turn, as soon as it has a size.
+  let bridge = open();
+  bridge.tap(7);
+  bridge.tap(8);
+  bridge.type();
+  assert.deepEqual(bridge.said(), []);
+  bridge.window.innerWidth = 300;
+  bridge.runTimers();
+  assert.deepEqual(bridge.said(), ["7 true", "8 true", "typed"]);
+  assert.equal(bridge.clicks().length, 2);
+  bridge.tap(9);
+  assert.equal(bridge.said().at(-1), "9 true", "at once from then on");
+
+  // The same tap sent again while it waits is one tap, in its first place.
+  bridge = open();
+  bridge.tap(7);
+  bridge.tap(8);
+  bridge.tap(7);
+  bridge.tap(8);
+  bridge.window.innerWidth = 300;
+  bridge.runTimers();
+  assert.deepEqual(bridge.said(), ["7 true", "8 true"]);
+  assert.equal(bridge.clicks().length, 2);
+
+  // Hidden for good: said as a tap that found nothing, and not made once it is
+  // back.
+  bridge = open();
+  bridge.document.elementFromPoint = () => null;
+  bridge.window.innerWidth = 300;
+  bridge.tap(7);
+  const answers = () =>
+    JSON.stringify(bridge.posted.filter((m) => m.type === "cp-plan-replayed"));
+  const nothing = answers();
+  bridge = open();
+  bridge.tap(7);
+  bridge.runTimers();
+  assert.equal(answers(), nothing);
+  bridge.type();
+  assert.deepEqual(bridge.said(), ["7 false", "typed"]);
+  bridge.window.innerWidth = 300;
+  bridge.runTimers();
+  assert.equal(bridge.clicks().length, 0);
+
+  // A hidden page's timers can come seconds late: too old by then.
+  bridge = open();
+  bridge.tap(7);
+  bridge.type();
+  now = 2_000;
+  bridge.window.innerWidth = 300;
+  bridge.runTimers();
+  assert.deepEqual(bridge.said(), ["7 false", "typed"]);
+  assert.equal(bridge.clicks().length, 0);
+});
+
+test("a double click made again is each click its page has yet to get, then the double click, once the tap is answered (#33435)", () => {
+  const CLICK = ["mousedown", "mouseup", "click"];
+  const open = () => {
+    const bridge = runTwinBridge();
+    const heard = [];
+    const { push } = bridge.clicked;
+    bridge.clicked.push = (type) => {
+      heard.push(type);
+      return push.call(bridge.clicked, type);
+    };
+    bridge.posted.push = (message) => {
+      if (message.type === "cp-plan-replayed")
+        heard.push(`${message.step} ${message.hit}`);
+      return push.call(bridge.posted, message);
+    };
+    const { elementFromPoint } = bridge.document;
+    bridge.document.elementFromPoint = (x, y) =>
+      bridge.window.innerWidth === 0 ? null : elementFromPoint(x, y);
+    const tap = (step, double, x = 30) =>
+      bridge.hear({
+        type: "cp-plan-replay-tap",
+        x,
+        y: 40,
+        step,
+        ...(double ? { double } : {}),
+      });
+    return { ...bridge, heard, tap };
+  };
+
+  // The first click never came here.
+  let bridge = open();
+  bridge.tap(8, 2);
+  assert.deepEqual(bridge.heard, [...CLICK, ...CLICK, "8 true", "dblclick"]);
+
+  // It came, and was answered.
+  bridge = open();
+  bridge.tap(7);
+  bridge.tap(8, 1);
+  const both = [...CLICK, "7 true", ...CLICK, "8 true", "dblclick"];
+  assert.deepEqual(bridge.heard, both);
+
+  // It came, and still waits for the frame's size, sent once or again.
+  bridge = open();
+  bridge.window.innerWidth = 0;
+  bridge.tap(7);
+  bridge.tap(8, 1);
+  bridge.tap(8, 1);
+  assert.deepEqual(bridge.heard, []);
+  bridge.window.innerWidth = 300;
+  bridge.runTimers();
+  assert.deepEqual(bridge.heard, both);
+
+  // Where there is nothing, nothing is clicked.
+  bridge = open();
+  bridge.tap(8, 2, 31);
+  assert.deepEqual(bridge.heard, ["8 false"]);
+});
+
 test("the bridge's answers to a proxy carry back the id its begin or end had (#30096)", () => {
   const bridge = runTwinBridge();
   bridge.hear({
@@ -1658,4 +2186,35 @@ test("the bridge's answers to a proxy carry back the id its begin or end had (#3
   assert.ok(ended, "an end with no proxy is still answered");
   assert.equal(ended.ended, true);
   assert.equal(ended.id, 6);
+});
+
+test("a page's scripts may add to it as it opens, unless they plainly only wait for the person (#33435)", () => {
+  const starts = (script, more = "") =>
+    isScriptRenderedHtml(`<body${more}><h1>Shop</h1>${script}</body>`)
+      .runsAtStart;
+  const click = `document.addEventListener("click",function(e){if(e.target.id==="a"){go("}")}},true);`;
+  const waits = `<script>${click}</script>`;
+  for (const script of [
+    waits,
+    "<script>window.addEventListener('submit', function (e) { e.preventDefault(); });</script>",
+    "<script>function pick(el) { el.hidden = true; }</script>",
+    '<script type="application/json">{"a":1}</script>',
+    "",
+  ])
+    assert.equal(starts(script), false, script);
+  for (const script of [
+    "<script>list.innerHTML = rows()</script>",
+    "<script>document.body.classList.add('ready')</script>",
+    '<script src="shop.js"></script>',
+    '<script type="module">go()</script>',
+    "<script>window.addEventListener('load', function () { go(); });</script>",
+    `<script>${click}go()</script>`,
+    `<script>go();${click}</script>`,
+    "<script>document.addEventListener('click', go())</script>",
+    `${waits}<script>go()</script>`,
+    "<script>go()",
+  ])
+    assert.equal(starts(script), true, script);
+  assert.equal(starts(waits, ' onload="go()"'), true);
+  assert.equal(starts(waits, ' onsubmit="return false"'), false);
 });

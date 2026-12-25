@@ -30,6 +30,7 @@ const scratch = mkdtempSync(
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const ENTRY = `
+import { useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { PlanCanvas, usePlanCanvasView } from ${JSON.stringify(join(root, "canvas/src/react.ts"))};
 import { injectPlanBridge } from ${JSON.stringify(join(root, "canvas/src/index.ts"))};
@@ -37,6 +38,10 @@ import { injectPlanBridge } from ${JSON.stringify(join(root, "canvas/src/index.t
 function Host({ config }) {
   const view = usePlanCanvasView();
   window.__view = view;
+  // Runs once the view is on screen, where a test may read a page's place.
+  useLayoutEffect(() => {
+    window.__drawn = view.view;
+  }, [view.view]);
   // No \`html\`: every page in the window is a live frame, as hosts draw
   // them today.
   const pages = config.pages.map(({ source, ...page }) => ({
@@ -134,6 +139,7 @@ async function mount(page, { pointer } = {}) {
     window.__view.update(() => ({ fit: false, scale: 1, x: 0, y: 0 })),
   );
   await page.waitForSelector('[data-testid="plan-canvas"][data-scale="1"]');
+  await page.waitForFunction(() => window.__drawn?.fit === false);
   await page.waitForFunction(
     () =>
       document.querySelectorAll(

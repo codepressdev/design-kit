@@ -3,8 +3,9 @@
  * mixed pages (`.html`, `.jsx`, `.mmd`, `.md`), in Chromium, built from
  * `canvas/viewer` as it is published:
  *
- * - at 1280 × 800 at most 6 pages are live frames (and the Baker's one
- *   hidden frame), never more than 6 documents are read at once, the
+ * - at 1280 × 800 no page is a live frame until the pointer rests on one
+ *   (#33435; the Baker has at most 7 hidden frames), never more than 6
+ *   documents are read at once, the
  *   script-rendered pages (`.jsx`, `.mmd`) are baked into Static Twins, and a
  *   page saved on disk is drawn anew as its twin;
  * - on a phone (390 × 844, touch) at 25% at most 2 pages are live frames,
@@ -23,6 +24,7 @@ import { chromium } from "@playwright/test";
 import { buildRuntimes, buildViewer } from "../../scripts/build-canvas.mjs";
 import { layoutPath, resolveRoots } from "../../src/canvas/discover.mjs";
 import { startCanvasServer } from "../../src/canvas/server.mjs";
+import { reachPage } from "../helpers/reach-page.mjs";
 
 const scratch = mkdtempSync(
   join(process.env.TMPDIR || tmpdir(), "design-kit-canvas-scale-"),
@@ -149,7 +151,7 @@ const twinText = (page, key) =>
   );
 
 test(
-  "1280 × 800: 30 mixed pages hold at most 6 live frames, read 6 documents at a time, bake JSX and Mermaid into twins, and redraw a saved page",
+  "1280 × 800: 30 mixed pages hold no live frame until one is reached for, read 6 documents at a time, bake JSX and Mermaid into twins, and redraw a saved page",
   // slow-test-ok: launches a real browser and bakes eight runtime pages (React, Mermaid) one at a time
   { timeout: 30_000 },
   async () => {
@@ -168,13 +170,11 @@ test(
             .length === 30,
       );
       // Every script-rendered page in view is drawn by its script, as a
-      // twin baked in the hidden frame or as a live frame.
+      // twin baked in the hidden frame.
       await page.waitForFunction(
         () => {
-          // Live (its frame shown over its twin), or a twin of its DOM.
           const drawn = (key, test) => {
             const box = document.querySelector(`[data-page-key^="${key}|"]`);
-            if (box?.dataset.revealed === "true") return true;
             const twin = box?.querySelector('[data-testid="plan-canvas-twin"]');
             return test(twin?.shadowRoot);
           };
@@ -191,39 +191,15 @@ test(
         null,
         { timeout: 20_000 },
       );
-      // At least one of each kind is drawn as a baked twin, not live.
-      const baked = await page.evaluate(() =>
-        [...document.querySelectorAll('[data-testid="plan-canvas-page"]')]
-          .filter((box) => box.dataset.revealed !== "true")
-          .map((box) => {
-            const root = box.querySelector(
-              '[data-testid="plan-canvas-twin"]',
-            )?.shadowRoot;
-            const key = box.dataset.pageKey.split("|")[0];
-            if (
-              key.endsWith(".jsx") &&
-              /Rendered card/.test(root?.textContent ?? "")
-            )
-              return "jsx";
-            if (key.endsWith(".mmd") && root?.querySelector("svg"))
-              return "mmd";
-            return null;
-          })
-          .filter(Boolean),
-      );
-      assert.ok(baked.includes("jsx") && baked.includes("mmd"), baked.join());
-      // The Baker is done: what is left are the live frames.
+      // The Baker is done, and no page is live: nobody reached for one.
       await page.waitForFunction(
-        () =>
-          document.querySelectorAll('[data-testid="canvas-frame"]').length <= 6,
+        () => !document.querySelector('[data-testid="canvas-frame"]'),
         null,
         { timeout: 20_000 },
       );
       assert.equal(docs.keys.size, 30);
       assert.ok(docs.most <= 6, `${docs.most} documents read at once`);
-      const live = await page.locator('[data-testid="canvas-frame"]').count();
-      assert.ok(live >= 1 && live <= 6, `${live} live frames`);
-      // 6 live and the Baker's one hidden frame, never more.
+      // The Baker's one hidden frame and six beside it, never more.
       const most = await page.evaluate(() => window.__mostFrames);
       assert.ok(most <= 7, `${most} iframes at once`);
       assert.equal(await page.locator("[data-tap-to-load]").count(), 0);
@@ -231,9 +207,9 @@ test(
         await page.locator('[data-testid="canvas-page-loading"]').count(),
         0,
       );
-      // More pages are in view than are live: the rest are twins.
+      // Every page in view is its twin.
       const inView = await pagesInView(page);
-      assert.ok(inView.length > live, `${inView.length} in view, ${live} live`);
+      assert.ok(inView.length > 2, inView.join());
       for (const key of inView)
         assert.notEqual(
           await page
@@ -261,6 +237,12 @@ test(
         }
         return null;
       });
+      // The pointer rests on one page after another: two are live at most.
+      for (const key of ["card0.jsx", "card1.jsx", "card2.jsx"]) {
+        await reachPage(page, key);
+        const live = await page.locator('[data-testid="canvas-frame"]').count();
+        assert.ok(live <= 2, `${live} live frames`);
+      }
       const liveHeadings = [];
       for (const frame of await page
         .locator('[data-testid="canvas-frame"]')

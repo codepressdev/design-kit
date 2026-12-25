@@ -238,7 +238,7 @@ export function PageAlone({
           sandbox="allow-scripts"
           srcDoc={doc.html}
           referrerPolicy="no-referrer"
-          style={planPagePaper(doc.html)}
+          style={doc.paper}
           className="cpv-alone-frame"
           data-testid="canvas-page-alone-frame"
         />
@@ -542,7 +542,7 @@ export function App({ config }: { config: ViewerConfig }) {
           // ours: drawn as before, so its card takes the pointer.
           // Its twin is drawn on its frame's paper (#30289).
           ...(page.kind !== "link" && ready
-            ? { html: ready.html, paper: planPagePaper(ready.html) }
+            ? { html: ready.html, paper: ready.paper }
             : {}),
           // In the order of the Designs tab's toolbar: Open, then Copy link.
           actions: (
@@ -607,7 +607,7 @@ export function App({ config }: { config: ViewerConfig }) {
                   style={{
                     ...frame.style,
                     ...frame.reveal,
-                    ...planPagePaper(ready.html),
+                    ...ready.paper,
                   }}
                   onLoad={frame.onLoad}
                   title={page.title}

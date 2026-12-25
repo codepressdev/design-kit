@@ -22,9 +22,11 @@
  *   `body` → `cp-page-body`, CSS nesting too);
  * - viewport units become px of the page's box, and width, height and
  *   orientation `@media` queries are decided against it;
- * - `position: fixed` becomes `absolute`, so a fixed bar stays in its card
- *   and promotes no viewport layer, and animations, transitions and
- *   `will-change` are off while the page is a twin (WebKit's compositor).
+ * - `position: fixed` stays: the twin's host (`contain: paint`) is what it is
+ *   fixed to, as its frame's screen is, so a bar stands where it does live,
+ *   scrolled or not, inside its card (#33435);
+ * - animations, transitions and `will-change` are off while the page is a twin
+ *   (WebKit's compositor).
  *   A flat twin (touch WebKit below 50%) scrolls nothing and has no 3D
  *   transform without depth, for the same reason (`setTwinFlat`, #33476);
  * - scripts, frames, plugins, `<meta>`, `<base>`, handlers and
@@ -253,6 +255,23 @@ export function isRiskyUrl(raw: string): boolean {
   return /^data:(?:text\/html|image\/svg|application\/(?:xhtml|xml)|text\/xml)/.test(
     url,
   );
+}
+
+/**
+ * The one embedded SVG a twin keeps (#33435): an HTML `<img>`'s `src`, where
+ * a browser draws it as a picture, with no script and no outside file. Not
+ * `isRiskyUrl`'s to know: a link, an SVG `<image>`, a `srcset` or any other
+ * attribute with the same URL still loses it.
+ */
+function isEmbeddedSvgPicture(
+  tag: string,
+  attribute: string,
+  raw: string,
+): boolean {
+  if (tag !== "img" || attribute !== "src") return false;
+  const decoded = decodeEntities(raw);
+  if (/&[A-Za-z][A-Za-z0-9]*;/.test(decoded)) return false;
+  return /^data:image\/svg\+xml[;,]/i.test(decoded.trim());
 }
 
 const escapeAttr = (value: string) =>
@@ -560,11 +579,17 @@ export function twinSelector(selector: string): string {
 }
 
 /** A rule's body with its nested rules' selectors (CSS nesting) pointed at
- *  the stand-ins as `twinSelector` points the rule's own. */
-export function twinNestedSelectors(body: string): string {
-  return body.replace(/(?<=^|[{};])([^{};]*)\{/g, (match, prelude: string) =>
-    /^\s*@/.test(prelude) ? match : `${twinSelector(prelude)}{`,
-  );
+ *  the stand-ins as `twinSelector` points the rule's own, and its nested
+ *  `@media` decided against the page's `box` as any other is (#33435). */
+export function twinNestedSelectors(body: string, box?: TwinBox): string {
+  return body.replace(/(?<=^|[{};])([^{};]*)\{/g, (match, prelude: string) => {
+    if (!/^\s*@/.test(prelude)) return `${twinSelector(prelude)}{`;
+    const holds =
+      box && /^\s*@media\b/i.test(prelude)
+        ? twinMediaMatches(prelude.trim(), box.width, box.height)
+        : null;
+    return holds === null ? match : `@media ${holds ? "all" : "not all"}{`;
+  });
 }
 
 function mediaLength(text: string): number | null {
@@ -670,36 +695,6 @@ export function twinMediaMatches(
     any = any || (negated ? !holds : holds);
   }
   return any;
-}
-
-/** `position: fixed` as `absolute` (#30016): a fixed bar stays inside its
- *  page's card, and WebKit promotes no viewport-fixed layer for it. Strings,
- *  comments and url()s are left alone. */
-export function twinFixedToAbsolute(css: string): string {
-  let out = "";
-  let i = 0;
-  while (i < css.length) {
-    const skip = cssSkip(css, i);
-    if (skip >= 0) {
-      out += css.slice(i, skip);
-      i = skip;
-      continue;
-    }
-    const prev = i > 0 ? css[i - 1]! : "";
-    if ((css[i] === "p" || css[i] === "P") && !CSS_IDENT_CHAR.test(prev)) {
-      const match = /^position\s*:\s*fixed(?![A-Za-z0-9_-])/i.exec(
-        css.slice(i, i + 40),
-      );
-      if (match) {
-        out += "position:absolute";
-        i += match[0].length;
-        continue;
-      }
-    }
-    out += css[i];
-    i += 1;
-  }
-  return out;
 }
 
 /** A z offset of nothing: `0`, `0px`, `0.0rem`. */
@@ -892,9 +887,7 @@ export function inertStyleText(css: string): string {
 
 /** One length-preserving inline `style` attribute's value for the twin. */
 export function twinInlineStyle(style: string, box: TwinBox): string {
-  return twinFixedToAbsolute(
-    twinViewportToPixels(quietCss(style), box.width, box.height),
-  );
+  return twinViewportToPixels(quietCss(style), box.width, box.height);
 }
 
 interface CssOut {
@@ -902,14 +895,30 @@ interface CssOut {
   properties: { name: string; value: string; inherits: boolean }[];
 }
 
+/**
+ * An `@property` rule's initial `value` as the browser computes it. A length
+ * may be a bare `0` there, and computes to `0px`; set as it is written, it is
+ * only the text `0`, and `calc(1px + 0)` is no length, so the declaration that
+ * holds it is dropped (Tailwind's rings, #33435).
+ */
+function typedInitial(rule: string, value: string): string {
+  const syntax = /syntax\s*:\s*(["'])(.*?)\1/i.exec(rule)?.[2] ?? "*";
+  return /^[+-]?0+(?:\.0+)?$/.test(value) &&
+    /\blength\b/i.test(syntax) &&
+    !/\b(?:number|integer)\b/i.test(syntax)
+    ? "0px"
+    : value;
+}
+
 function shadowCss(nodes: CssNode[], box: TwinBox, out: CssOut): string[] {
   const lines: string[] = [];
   for (const node of nodes) {
     if (node.type === "rule") {
-      lines.push(
-        twinSelector(node.prelude) +
-          twinNestedSelectors(node.text.slice(node.prelude.length)),
+      const body = twinNestedSelectors(
+        node.text.slice(node.prelude.length),
+        box,
       );
+      lines.push(twinSelector(node.prelude) + body);
     } else if (node.type === "wrapper") {
       const inner = shadowCss(node.children, box, out);
       const media = /^@media\b/i.test(node.head)
@@ -928,11 +937,20 @@ function shadowCss(nodes: CssNode[], box: TwinBox, out: CssOut): string[] {
       );
       if (property) {
         const initial = /initial-value\s*:\s*([^;}]*)/i.exec(property[2]!);
-        if (initial)
+        const inherits = /inherits\s*:\s*true/i.test(property[2]!);
+        // Nor does `inherits: false`: one with no value of its own is unset on
+        // each element (Tailwind's line heights, #33435). Only `"*"` may have
+        // none; the browser ignores any other.
+        const unset =
+          /inherits\s*:\s*false/i.test(property[2]!) &&
+          /syntax\s*:\s*(["'])\s*\*\s*\1/i.test(property[2]!);
+        if (initial || unset)
           out.properties.push({
             name: property[1]!,
-            value: initial[1]!.trim(),
-            inherits: /inherits\s*:\s*true/i.test(property[2]!),
+            value: initial
+              ? typedInitial(property[2]!, initial[1]!.trim())
+              : "initial",
+            inherits,
           });
       }
       lines.push(node.text);
@@ -959,12 +977,10 @@ export function compileTwinCss(
 ): { css: string; fonts: string[] } {
   const quiet = quietCss(css);
   const out: CssOut = { fonts: [], properties: [] };
-  const transformed = twinFixedToAbsolute(
-    twinViewportToPixels(
-      shadowCss(parseCssList(quiet, 0, quiet.length), box, out).join("\n"),
-      box.width,
-      box.height,
-    ),
+  const transformed = twinViewportToPixels(
+    shadowCss(parseCssList(quiet, 0, quiet.length), box, out).join("\n"),
+    box.width,
+    box.height,
   );
   const declarations = (list: CssOut["properties"]) =>
     list.map((p) => `${p.name}:${p.value}`).join(";");
@@ -974,7 +990,7 @@ export function compileTwinCss(
     // A frame's document starts light unless its meta says otherwise, in
     // its scheme's text colour and the browser's own font; a shadow root
     // would take the canvas page's (WebKit's initial font and colour do).
-    `cp-page-html{all:initial;color-scheme:${twinColorScheme(scheme)};color:CanvasText;font-family:-webkit-standard;display:flow-root;position:relative;min-height:100%}`,
+    `cp-page-html{all:initial;color-scheme:${twinColorScheme(scheme)};color:CanvasText;font-family:-webkit-standard;display:flow-root}`,
     "cp-page-body{display:block;margin:8px}",
     inherited.length ? `cp-page-html{${declarations(inherited)}}` : "",
     local.length ? `*,::before,::after,::backdrop{${declarations(local)}}` : "",
@@ -1188,7 +1204,12 @@ function keptAttributes(
     if (!/^[a-z_:][a-z0-9_.:-]*$/.test(name)) continue;
     if (name.startsWith("on") || DROPPED_ATTRS.has(name)) continue;
     const value = attribute.value;
-    if (value !== null && URL_ATTRS.has(name) && isRiskyUrl(value)) {
+    if (
+      value !== null &&
+      URL_ATTRS.has(name) &&
+      isRiskyUrl(value) &&
+      !isEmbeddedSvgPicture(tag.name, name, value)
+    ) {
       if (name === "href") kept.push({ name, value: "#" });
       continue;
     }
@@ -1311,7 +1332,7 @@ function plainCdata(text: string): string {
  * A page's body markup for its twin (#30016): scripts, frames, plugins,
  * `<meta>`, `<base>`, `<link>`, `<style>` (its CSS is the twin's sheet),
  * handlers, `srcdoc`, `autofocus` and script URLs dropped; inline styles'
- * viewport units as px of `box`, and fixed as absolute. Text between tags is
+ * viewport units as px of `box`. Text between tags is
  * kept exactly. The twin sweeps the parsed tree again (`sanitizeTwinTree`),
  * which is what holds against markup this reading takes differently.
  *
@@ -1485,17 +1506,49 @@ const RUN_SCRIPT_TYPES = new Set([
  * falling back for imports, comments, regexps, escapes or templates. */
 function declaresHandlerOnly(code: string): boolean {
   const head = /^function\s+[$\w]+\s*\([\w$,\s]*\)\s*\{/.exec(code);
-  if (!head || /[\\/`]|<!--|-->/.test(code)) return false;
+  return !!head && afterBlock(code, head[0].length) === "";
+}
+
+/** What follows the block of `code` open at `from`, or null: comments,
+ *  regexps, escapes and templates are not read. */
+function afterBlock(code: string, from: number): string | null {
+  if (/[\\/`]|<!--|-->/.test(code)) return null;
   let depth = 1;
-  for (let i = head[0].length; i < code.length; i++) {
+  for (let i = from; i < code.length; i++) {
     const ch = code[i]!;
     if (ch === "'" || ch === '"') {
       i = code.indexOf(ch, i + 1);
-      if (i < 0) return false;
+      if (i < 0) return null;
     } else if (ch === "{") depth++;
-    else if (ch === "}" && --depth === 0) return i === code.length - 1;
+    else if (ch === "}" && --depth === 0) return code.slice(i + 1);
   }
-  return false;
+  return null;
+}
+
+/** What only the person sets off. */
+const PERSON_EVENT =
+  /^(?:click|submit|input|change|key(?:down|up)|(?:pointer|mouse|touch)\w+)$/;
+const LISTENS =
+  /^(?:window|document)\.addEventListener\(\s*(["'])(\w+)\1\s*,\s*function\s*\([\w$,\s]*\)\s*\{/;
+/** #33435: whether a tag has a handler that runs without the person, as its
+ *  page or picture loads or fails to. */
+const runsOnLoad = ({ name: tag, attributes }: HtmlTag): boolean =>
+  attributes.some(
+    ({ name, value }) =>
+      (name === "onload" ||
+        name === "onerror" ||
+        (name === "onpageshow" && tag === "body")) &&
+      !!value?.trim(),
+  );
+/** Whether a script does nothing until the person does something, as far as
+ *  its text shows it plainly (#33435): it only declares a function, or only
+ *  listens for a click, a submit or the like. */
+function waitsForPerson(code: string): boolean {
+  if (!code || declaresHandlerOnly(code)) return true;
+  const head = LISTENS.exec(code);
+  if (!head || !PERSON_EVENT.test(head[2]!)) return false;
+  const rest = afterBlock(code, head[0].length);
+  return !!rest && /^\s*(?:,\s*(?:true|false)\s*)?\)\s*;?$/.test(rest);
 }
 
 export function hasStartupScript(html: string): boolean {
@@ -1527,17 +1580,22 @@ export function hasStartupScript(html: string): boolean {
  * to be baked from the live page's DOM: it names a canvas runtime
  * (`data-cpc-runtime`, a JSX or Mermaid page), or it has a script and its
  * body without scripts draws nothing (a bare `<div id="root"></div>`).
- * `runsScripts`: it has a script a browser would run (inline or `src`), so
- * what it draws may differ from its HTML even when that draws something.
+ * `runsScripts`: it has a script a browser would run (inline, `src`, or a
+ * handler `runsOnLoad`), so what it draws may differ from its HTML even when
+ * that draws something.
+ * `runsAtStart`: one of them may do so before the person does anything.
  */
 export function isScriptRenderedHtml(html: string): {
   scriptOnly: boolean;
   runtime: string | null;
   runsScripts: boolean;
+  runsAtStart: boolean;
 } {
   let runtime: string | null = null;
   let scripts = 0;
   let runs = 0;
+  let starts = false;
+  let code = -1;
   let bodyStart = -1;
   let bodyEnd = -1;
   for (const tag of scanHtmlTags(html)) {
@@ -1545,7 +1603,22 @@ export function isScriptRenderedHtml(html: string): {
       if (!tag.closing && bodyStart < 0) bodyStart = tag.end;
       else if (tag.closing) bodyEnd = tag.start;
     }
+    if (tag.name === "script" && tag.closing && code >= 0) {
+      if (!waitsForPerson(html.slice(code, tag.start).trim())) starts = true;
+      code = -1;
+    }
     if (tag.closing) continue;
+    if (
+      tag.attributes.some(
+        ({ name }) =>
+          name.startsWith("on") && !PERSON_EVENT.test(name.slice(2)),
+      )
+    )
+      starts = true;
+    if (runsOnLoad(tag)) {
+      scripts += 1;
+      runs += 1;
+    }
     if (tag.name === "script") {
       scripts += 1;
       const type = (tag.attributes.find((a) => a.name === "type")?.value ?? "")
@@ -1554,14 +1627,21 @@ export function isScriptRenderedHtml(html: string): {
       const bridge = tag.attributes.some(
         (a) => a.name === "data-codepress-plan-bridge",
       );
-      if (!bridge && RUN_SCRIPT_TYPES.has(type)) runs += 1;
+      if (!bridge && RUN_SCRIPT_TYPES.has(type)) {
+        runs += 1;
+        if (tag.attributes.some(({ name }) => name === "src")) starts = true;
+        else code = tag.end;
+      }
     }
     const named = tag.attributes.find((a) => a.name === "data-cpc-runtime");
     if (named && runtime === null) runtime = named.value?.trim() || "script";
   }
   const runsScripts = runs > 0 || runtime !== null;
-  if (runtime !== null) return { scriptOnly: true, runtime, runsScripts };
-  if (scripts === 0) return { scriptOnly: false, runtime: null, runsScripts };
+  const runsAtStart = runsScripts && (starts || code >= 0 || runtime !== null);
+  if (runtime !== null)
+    return { scriptOnly: true, runtime, runsScripts, runsAtStart };
+  if (scripts === 0)
+    return { scriptOnly: false, runtime: null, runsScripts, runsAtStart };
   const body = html.slice(
     bodyStart >= 0 ? bodyStart : 0,
     bodyEnd > bodyStart ? bodyEnd : html.length,
@@ -1571,20 +1651,26 @@ export function isScriptRenderedHtml(html: string): {
     scriptOnly: !hasVisibleContent(sanitizeTwinMarkup(body, box)),
     runtime: null,
     runsScripts,
+    runsAtStart,
   };
 }
 
+const { imul } = Math;
 /** A short digest of `text` (two FNV-1a passes and its length), for keys. */
 export function twinHash(text: string): string {
   let a = 0x811c9dc5;
   let b = 0x01000193 ^ text.length;
   for (let n = 0; n < text.length; n += 1) {
     const code = text.charCodeAt(n);
-    a = Math.imul(a ^ code, 0x01000193);
-    b = Math.imul(b ^ code, 0x5bd1e995) ^ (b >>> 15);
+    a = imul(a ^ code, 0x01000193);
+    b = imul(b ^ code, 0x5bd1e995) ^ (b >>> 15);
   }
   return `${(a >>> 0).toString(36)}${(b >>> 0).toString(36)}${text.length.toString(36)}`;
 }
+
+/** The last twin compiled with each stylesheet, by the sheet's key, box and
+ *  scheme. Keeps none of them: `ShadowTwinView` does, within its bytes. */
+const lastOfSheet = new Map<string, WeakRef<CompiledTwin>>();
 
 /**
  * A whole page (`<!doctype html>…`, a fragment, or a live page's
@@ -1652,11 +1738,21 @@ export function compileTwin(html: string, box: TwinBox): CompiledTwin {
   const scheme = decodeEntities(
     schemeMeta?.attributes.find((a) => a.name === "content")?.value ?? "",
   );
-  const { css, fonts } = compileTwinCss(styles.join("\n"), box, scheme);
+  const sheet = styles.join("\n");
+  // #33435: designs of one kit carry the same megabyte of CSS. What it became
+  // for the last of them still kept, at this size, is this one's too.
+  const sheetKey = `${sheet.length}:${twinHash(sheet)}@${box.width}x${box.height} ${scheme}`;
+  let same: Pick<CompiledTwin, "css" | "cssKey" | "fonts"> | undefined =
+    lastOfSheet.get(sheetKey)?.deref();
+  if (!same) {
+    const made = compileTwinCss(sheet, box, scheme);
+    same = { ...made, cssKey: twinHash(made.css) };
+  }
+  const { css, cssKey, fonts } = same;
   const { scriptOnly, runtime } = isScriptRenderedHtml(html);
-  return {
+  const twin: CompiledTwin = {
     css,
-    cssKey: twinHash(css),
+    cssKey,
     fonts,
     markup:
       `<cp-page-html${rootAttributes(htmlTag, "cp-page-root")}>` +
@@ -1665,6 +1761,11 @@ export function compileTwin(html: string, box: TwinBox): CompiledTwin {
     scriptOnly,
     runtime,
   };
+  lastOfSheet.delete(sheetKey);
+  lastOfSheet.set(sheetKey, new WeakRef(twin));
+  if (lastOfSheet.size > TWIN_SHEET_CACHE)
+    lastOfSheet.delete(lastOfSheet.keys().next().value as string);
+  return twin;
 }
 
 // ── DOM ────────────────────────────────────────────────────────────────────
@@ -1675,6 +1776,11 @@ const sheets = new Map<string, CSSStyleSheet>();
  * The twin's own frame inside its shadow root: the host is the page's box
  * and clips to it; the box (`[data-cp-twin-box]`, inert) is the page's width
  * and takes no pointer, so nothing in the page hovers, focuses or selects.
+ * Where the page declares its screen's height, the box is that tall
+ * (`ShadowTwin` sets it) and stands for that screen: a height in percent, or
+ * what is placed from its bottom, is of it, and a longer page runs past it
+ * (#33435). It is no part of the page, so it is no `div`: a rule the page has
+ * for those would clip it, or move the page in it. Nor is one for `*` to.
  * The host is a plain box with no more boxes of its own, as a live page has
  * none, and the pointer over it is the card's: `!important` in the first
  * layer, which has no name, is above any of the page's.
@@ -1685,7 +1791,7 @@ export const TWIN_HOST_CSS =
   // On its own: an engine without it drops the rule.
   ":host::scroll-button(*){content:none!important}}" +
   ":host{display:block;overflow:hidden;contain:paint}" +
-  "[data-cp-twin-box]{display:block;width:100%;position:relative;pointer-events:none;user-select:none;-webkit-user-select:none}";
+  "[data-cp-twin-box]{display:block !important;overflow:visible !important;margin:0 !important;border:0 !important;padding:0 !important;width:100%;position:relative;pointer-events:none;user-select:none;-webkit-user-select:none}";
 
 let sharedHostSheet: CSSStyleSheet | null | undefined;
 function hostSheet(): CSSStyleSheet | null {
@@ -2048,7 +2154,12 @@ export function sanitizeTwinTree(root: ParentNode, figure = false): void {
         attr.startsWith("on") ||
         DROPPED_ATTRS.has(attr) ||
         ((URL_ATTRS.has(attr) || attr.endsWith(":href")) &&
-          isRiskyUrl(attribute.value)) ||
+          isRiskyUrl(attribute.value) &&
+          !(
+            readOwn(element, "namespaceURI") ===
+              "http://www.w3.org/1999/xhtml" &&
+            isEmbeddedSvgPicture(name, attr, attribute.value)
+          )) ||
         (SRCSET_ATTRS.has(attr) &&
           attribute.value
             .split(/[\s,]+/)
@@ -2158,7 +2269,7 @@ export function renderTwin(
   // The box is a static, inert picture of the page (nothing in it is pressed,
   // focused or read out), so the UI recorder leaves it out of its layout
   // checks: a scaled-down copy of a 44px button is not an 11px tap target.
-  const box = template.content.ownerDocument.createElement("div");
+  const box = template.content.ownerDocument.createElement("cp-twin-box");
   for (const name of ["data-cp-twin-box", "data-layout-ignore", "inert"])
     box.setAttribute(name, "");
   // Read inside the box, so the page's markup stays in it whatever it closes.
@@ -2179,7 +2290,23 @@ export function renderTwin(
   nodes.push(content);
   root.replaceChildren(...nodes);
   attachTwinFigures(root);
+  passBodyOverflow(root);
   if (flat) flattenInline(root, true);
+}
+
+/** A body's `overflow` is its screen's, not its own, unless its `<html>` sets
+ *  one: drawn as its own, a body `height: 100%` tall would clip the page to its
+ *  first screen (#33435). */
+function passBodyOverflow(root: ShadowRoot): void {
+  const page = root.querySelector("cp-page-html");
+  const body = page?.querySelector<HTMLElement>(":scope > cp-page-body");
+  const view = root.ownerDocument.defaultView;
+  if (!page || !body || !view) return;
+  if (
+    view.getComputedStyle(page).overflow === "visible" &&
+    view.getComputedStyle(body).overflow !== "visible"
+  )
+    body.style.setProperty("overflow", "visible", "important");
 }
 
 /** The shared sheet of `compiled`'s page, flat (`twinFlatLayers`) or not. */
@@ -2334,6 +2461,15 @@ export function elementAtPath(
   return node;
 }
 
+/** By a twin's host: the number of the snapshot it has drawn (#33435). A newer
+ *  one can wait while it is held or covered. */
+const shots = new WeakMap<Element, number>();
+export const twinShot = (host: Element): number | undefined => shots.get(host);
+export function drewShot(host: Element, shot: number | undefined): void {
+  if (shot) shots.set(host, shot);
+  else shots.delete(host);
+}
+
 /** The path (`elementAtPath`'s) of `element` under `body`, or null when it
  *  is not under it or sits in an element a path skips (#30096). */
 export function pathOfElement(
@@ -2353,10 +2489,127 @@ export function pathOfElement(
   return path;
 }
 
+/** An empty `<canvas>` or `<svg>`: nothing until a script draws in it. */
+const EMPTY_DRAWING =
+  /<(canvas|svg)\b[^>]*>(?:\s|<!--[\s\S]*?-->)*<\/\1\s*>|<svg\b[^>]*\/>/gi;
+
+/** Whether a page's own HTML draws anything before its scripts run (#33435):
+ *  one whose body holds only an empty `<canvas>` or `<svg>` for a chart does
+ *  not. */
+export function drawsBeforeScripts(html: string): boolean {
+  return bodyDraws(html, (markup) => markup.replace(EMPTY_DRAWING, ""));
+}
+
+/** Around an SVG style's CSS. */
+const CDATA_MARKS = /<!\[CDATA\[|\]\]>/g;
+const EMBEDS_PAGE = /<(?:iframe|object|embed)[\s>]/i;
+const OPENS_LAYER = /\.\s*show(?:Modal|Popover)\s*\(/;
+const FROZEN_SVG = /\bfill\s*=\s*["']?freeze\b/i;
+const STAYING_ANIMATION =
+  /animation(?:-fill-mode)?\s*:[^;}]*(?:\b(?:forwards|both)\b|\bvar\()/i;
+
+/** Whether a page may show, live, what its still copy cannot (#33435), as far
+ *  as its HTML tells: it embeds a page, has a script that opens a dialog or
+ *  popover, or uses an animation that stays at its end. A rule for a
+ *  class or attribute nothing in the page has does not count: a shared
+ *  stylesheet names many. Too many is fine: its frame says whether it does
+ *  (`PlanDomSnapshot.unlike`). */
+export function mayBeUnlikeCopy(html: string): boolean {
+  if (OPENS_LAYER.test(html)) return true;
+  if (
+    ![EMBEDS_PAGE, FROZEN_SVG, STAYING_ANIMATION].some((one) => one.test(html))
+  )
+    return false;
+  const tags = [...scanHtmlTags(html)];
+  // Its classes as ".name", its attributes as "[name".
+  const used = new Set<string>();
+  const sheets: string[] = [];
+  for (const [n, tag] of tags.entries()) {
+    if (tag.closing) continue;
+    if (["iframe", "object", "embed"].includes(tag.name)) return true;
+    if (tag.name === "style")
+      sheets.push(
+        html.slice(tag.end, tags[n + 1]?.start).replace(CDATA_MARKS, ""),
+      );
+    // A shadow root written out, with sheets and names of its own.
+    if (
+      tag.name === "template" &&
+      isShadowRootMode(
+        tag.attributes.find((a) => a.name === "shadowrootmode")?.value,
+      ) &&
+      mayBeUnlikeCopy(html.slice(tag.end, tags[n + 1]?.start))
+    )
+      return true;
+    for (const { name, value } of tag.attributes) {
+      used.add(`[${name.toLowerCase()}`);
+      if (!value) continue;
+      if (name === "fill" && value === "freeze") return true;
+      if (name === "class")
+        for (const one of decodeEntities(value).split(/\s+/))
+          used.add(`.${one}`);
+      else if (name === "style" && STAYING_ANIMATION.test(value)) return true;
+    }
+  }
+  return sheets.some((css) =>
+    stayingSelectors(css).some((part) => namesUsed(part, used)),
+  );
+}
+
+/** The selectors of each of the last stylesheets' rules whose animation stays
+ *  at its end, by the sheet's key (as `pagePaperRead`'s, #30849): designs of
+ *  one kit carry the same megabyte of CSS. Holds no part of a page's text. */
+const stayingRead = new Map<string, string[]>();
+const MAX_STAYING_READ = 32;
+function stayingSelectors(css: string): string[] {
+  if (!STAYING_ANIMATION.test(css)) return [];
+  const key = `${css.length}:${twinHash(css)}`;
+  let found = stayingRead.get(key);
+  if (!found) {
+    const read = (nodes: CssNode[]): string[] =>
+      nodes.flatMap((node) =>
+        node.type === "wrapper"
+          ? read(node.children)
+          : node.type === "rule" && STAYING_ANIMATION.test(node.text)
+            ? selectorParts(node.prelude)
+            : [],
+      );
+    // Through JSON: a slice of the page's text would keep all of it.
+    found = JSON.parse(
+      JSON.stringify(read(parseCssList(css, 0, css.length))),
+    ) as string[];
+  }
+  stayingRead.delete(key);
+  stayingRead.set(key, found);
+  if (stayingRead.size > MAX_STAYING_READ)
+    stayingRead.delete(stayingRead.keys().next().value as string);
+  return found;
+}
+
+/** Whether every class and attribute a selector names, but for those in a
+ *  `:not()` or the like, is in `used`. */
+function namesUsed(selector: string, used: Set<string>): boolean {
+  let i = 0;
+  while (i < selector.length) {
+    const ch = selector[i];
+    if (ch === "." || ch === "[") {
+      const [name] = readCssIdent(selector, i + 1);
+      if (name && !used.has(ch + (ch === "[" ? name.toLowerCase() : name)))
+        return false;
+    }
+    if (ch === "(" || ch === "[") i = closeBracket(selector, i);
+    else i = Math.max(cssSkip(selector, i), i + 1);
+  }
+  return true;
+}
+
 /** Whether a whole page (a live page's snapshot, say) draws anything in its
  *  body without scripts (#30016): a baked script-rendered page has, once its
  *  runtime has drawn. */
 export function twinDrawsSomething(html: string): boolean {
+  return bodyDraws(html, (markup) => markup);
+}
+
+function bodyDraws(html: string, prepare: (markup: string) => string): boolean {
   let start = -1;
   let end = -1;
   for (const tag of scanHtmlTags(html)) {
@@ -2369,6 +2622,6 @@ export function twinDrawsSomething(html: string): boolean {
     end > start ? end : html.length,
   );
   return hasVisibleContent(
-    sanitizeTwinMarkup(body, { width: 1280, height: 800 }),
+    prepare(sanitizeTwinMarkup(body, { width: 1280, height: 800 })),
   );
 }

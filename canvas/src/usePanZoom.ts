@@ -178,7 +178,7 @@ function isKeyOwner(target: EventTarget | null | undefined): boolean {
  *  a shadow root is retargeted to its host (#25258): an open root still names
  *  the field first in the event's path, and a closed one hides which of its
  *  elements has focus, so a focused custom element keeps its own keys. */
-function ownsKeys(event: KeyboardEvent): boolean {
+export function ownsKeys(event: KeyboardEvent): boolean {
   const path = event.composedPath?.() ?? [];
   if (isKeyOwner(path[0] ?? event.target)) return true;
   const target = event.target;

@@ -33,6 +33,7 @@ import { buildViewer } from "../../scripts/build-canvas.mjs";
 import { canvasCommand } from "../../src/canvas/cli.mjs";
 import { layoutPath, resolveRoots } from "../../src/canvas/discover.mjs";
 import { startCanvasServer } from "../../src/canvas/server.mjs";
+import { reachPage } from "../helpers/reach-page.mjs";
 
 const scratch = mkdtempSync(
   join(process.env.TMPDIR || tmpdir(), "design-kit-canvas-viewer-"),
@@ -182,6 +183,28 @@ for (const [name, engine] of [
           window.addEventListener("message", (event) => {
             if (event.data?.probe) window.__probes.push(event.data.probe);
           });
+          // Each page frame's sandbox, as it is added and whenever it changes:
+          // a design at rest gives its frame up, so one looked for later can
+          // be gone.
+          window.__sandboxes = [];
+          const note = (node) => {
+            if (node.dataset?.testid === "canvas-frame")
+              window.__sandboxes.push(node.getAttribute("sandbox"));
+          };
+          new MutationObserver((records) => {
+            for (const { type, target, addedNodes } of records)
+              if (type === "attributes") note(target);
+              else
+                for (const added of addedNodes) {
+                  note(added);
+                  added.querySelectorAll?.("iframe").forEach(note);
+                }
+          }).observe(document, {
+            attributes: true,
+            attributeFilter: ["sandbox"],
+            childList: true,
+            subtree: true,
+          });
           try {
             localStorage.setItem("viewer-secret", "s3cret");
             document.cookie = "viewer-cookie=s3cret; path=/";
@@ -207,11 +230,9 @@ for (const [name, engine] of [
           write: "blocked",
         });
         // The frame is sandboxed without same-origin, as CodePress's are.
-        const sandbox = await page.getAttribute(
-          "[data-testid=canvas-frame]",
-          "sandbox",
-        );
-        assert.equal(sandbox, "allow-scripts");
+        const sandboxes = await page.evaluate(() => window.__sandboxes);
+        assert.ok(sandboxes.length > 0, "no frame was seen");
+        assert.deepEqual([...new Set(sandboxes)], ["allow-scripts"]);
         assert.equal(
           await page.evaluate(() => localStorage.getItem("viewer-secret")),
           "s3cret",
@@ -257,6 +278,7 @@ test(
         await page.locator("[data-testid=canvas-link-card]").count(),
         1,
       );
+      await reachPage(page, "plan.html");
       const plan = page.frameLocator(
         '[data-testid=canvas-frame][data-key="plan.html"]',
       );
@@ -563,6 +585,7 @@ test(
         await page.locator("[data-testid=canvas-link-card]").count(),
         1,
       );
+      await reachPage(page, "plan.html");
       const plan = page.frameLocator(
         '[data-testid=canvas-frame][data-key="plan.html"]',
       );

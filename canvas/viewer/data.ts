@@ -16,6 +16,7 @@ import {
   planFetchRanks,
   PLAN_FETCH_CONCURRENCY,
 } from "../src/fetchQueue.ts";
+import { planPagePaper, type PlanPagePaper } from "../src/shadowTwin.ts";
 import { withRuntimes } from "./runtimes.ts";
 
 export type Connection = "connecting" | "live" | "lost" | "static";
@@ -66,7 +67,14 @@ export function useViewerState(config: ViewerConfig): {
 
 export type DocLoad =
   | { status: "loading" }
-  | { status: "ready"; html: string; version: number }
+  /** `paper`: what it is drawn on (`planPagePaper`), worked out once as it is
+   *  read. That reads all of it, and each render asks for every page's. */
+  | {
+      status: "ready";
+      html: string;
+      paper: PlanPagePaper;
+      version: number;
+    }
   | { status: "error"; version: number };
 
 /**
@@ -91,12 +99,15 @@ export function usePageDocs(
   const [docs, setDocs] = useState<Record<string, DocLoad>>(() => {
     if (config.mode !== "static") return {};
     const out: Record<string, DocLoad> = {};
-    for (const [key, html] of Object.entries(config.docs ?? {}))
+    for (const [key, text] of Object.entries(config.docs ?? {})) {
+      const html = withRuntimes(text, config.runtimes);
       out[key] = {
         status: "ready",
-        html: withRuntimes(html, config.runtimes),
+        html,
+        paper: planPagePaper(html),
         version: 1,
       };
+    }
     return out;
   });
   const asked = useRef<Record<string, number>>({});
@@ -148,7 +159,9 @@ export function usePageDocs(
               { cache: "no-store" },
             );
             if (!response.ok) throw new Error(String(response.status));
-            settle({ status: "ready", html: await response.text(), version });
+            const html = await response.text();
+            const paper = planPagePaper(html);
+            settle({ status: "ready", html, paper, version });
           } catch {
             settle({ status: "error", version });
           }

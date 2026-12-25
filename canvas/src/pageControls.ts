@@ -55,6 +55,11 @@ export const PAGE_CONTROL_SCRIPT = `
   function own(node, name) {
     return Reflect.get(Object.getPrototypeOf(node), name, node);
   }
+  // node[name](given), as the browser has it; undefined where there is none.
+  function callOwn(node, name, given) {
+    var method = own(node, name);
+    return typeof method === "function" ? method.call(node, given) : undefined;
+  }
   function kidsOf(el) {
     var out = [];
     for (var c = own(el, "firstElementChild"); c; c = own(c, "nextElementSibling"))

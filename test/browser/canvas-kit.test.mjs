@@ -84,36 +84,39 @@ async function buildSite(title) {
   return serveStatic(root);
 }
 
+/** The Static Twin of the card `cardId`: no card is live until it is reached
+ *  for (#33435), so the twin is what the canvas shows. */
+const twinOf = (page, cardId) =>
+  page.locator(
+    `[data-page-key^="${cardId}|"][data-revealed="false"] [data-testid=plan-canvas-twin]`,
+  );
+
 /**
- * Waits until the card `cardId`'s live frame shows exactly `expected` (its
- * `data-kit-state` wrappers not hidden, joined by commas). The frame is
- * sandboxed (an opaque origin), so it is read from inside.
+ * Waits until the card `cardId` shows exactly `expected` (its twin's
+ * `data-kit-state` wrappers not hidden, joined by commas).
  */
 async function waitShown(page, cardId, expected) {
-  const frame = page.locator(
-    `[data-testid=canvas-frame][data-key="${cardId}"]`,
-  );
-  await frame.waitFor({ state: "attached" });
-  const content = await (await frame.elementHandle()).contentFrame();
-  const shown = () =>
-    [...document.querySelectorAll("[data-kit-state]")]
+  const twin = await twinOf(page, cardId).elementHandle();
+  const shown = (host) =>
+    [...host.shadowRoot.querySelectorAll("[data-kit-state]")]
       .filter((each) => !each.hidden)
       .map((each) => each.getAttribute("data-kit-state"))
       .join(",");
-  try {
-    await content.waitForFunction(
-      (expected) =>
-        [...document.querySelectorAll("[data-kit-state]")]
-          .filter((each) => !each.hidden)
-          .map((each) => each.getAttribute("data-kit-state"))
-          .join(",") === expected,
-      expected,
-      { timeout: 10_000 },
-    );
-  } catch (error) {
-    assert.equal(await content.evaluate(shown), expected, String(error));
-  }
+  const until = Date.now() + 10_000;
+  while (Date.now() < until && (await twin.evaluate(shown)) !== expected)
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await twin.evaluate(shown), expected, cardId);
 }
+
+/** Waits until every card on the canvas has a key `matches` accepts. */
+const waitCards = (page, pattern) =>
+  page.waitForFunction((source) => {
+    const cards = [...document.querySelectorAll("[data-page-key]")];
+    return (
+      cards.length > 0 &&
+      cards.every((card) => new RegExp(source).test(card.dataset.pageKey))
+    );
+  }, pattern.source);
 
 test("the static kit site: groups, Global State, Components, widths and search", async () => {
   const url = await buildSite("acme/app");
@@ -122,7 +125,7 @@ test("the static kit site: groups, Global State, Components, widths and search",
   });
   try {
     await page.goto(url);
-    await page.locator("[data-testid=canvas-frame]").first().waitFor();
+    await page.locator("[data-testid=plan-canvas-twin]").first().waitFor();
     assert.equal(
       await page.locator("[data-testid=kit-title]").textContent(),
       "acme/app",
@@ -164,11 +167,7 @@ test("the static kit site: groups, Global State, Components, widths and search",
     await page.locator("[data-testid=kit-search]").fill("settings");
     // (A screen with one state has no state wrappers: nothing to hide.)
     await waitShown(page, "screens/settings@1280", "");
-    const settings = await (
-      await page
-        .locator('[data-testid=canvas-frame][data-key="screens/settings@1280"]')
-        .elementHandle()
-    ).contentFrame();
+    const settings = twinOf(page, "screens/settings@1280");
     assert.equal(await settings.locator("h1").textContent(), "Settings (1280)");
     await page.locator("[data-testid=kit-search]").fill("");
     await states.filter({ hasText: "Error" }).click();
@@ -219,32 +218,19 @@ test("the static kit site: groups, Global State, Components, widths and search",
     await page
       .locator("[data-testid=kit-viewport] button", { hasText: "Phone" })
       .click();
-    await page.waitForFunction(() =>
-      [...document.querySelectorAll("[data-testid=canvas-frame]")].every(
-        (frame) => frame.getAttribute("data-key").endsWith("@390"),
-      ),
-    );
+    await waitCards(page, /@390\|/);
     await page
       .locator("[data-testid=kit-viewport] button", { hasText: "Both" })
       .click();
 
     // Search.
     await page.locator("[data-testid=kit-search]").fill("settings");
-    await page.waitForFunction(() =>
-      [...document.querySelectorAll("[data-testid=canvas-frame]")].every(
-        (frame) =>
-          frame.getAttribute("data-key").startsWith("screens/settings@"),
-      ),
-    );
+    await waitCards(page, /^screens\/settings@/);
     await page.locator("[data-testid=kit-search]").fill("");
 
     // Components: one card per component, its stories its states.
     await surface.filter({ hasText: "Components" }).click();
-    await page
-      .locator(
-        '[data-testid=canvas-frame][data-key="components/primitives-button@1280"]',
-      )
-      .waitFor();
+    await twinOf(page, "components/primitives-button@1280").waitFor();
     assert.deepEqual(await states.allTextContents(), [
       "Default",
       "Loading",
@@ -287,9 +273,7 @@ test("canvas --kit: a newer kit swaps the changed screen in place, zoom and pan 
   });
   try {
     await page.goto(server.url);
-    await page
-      .locator('[data-testid=canvas-frame][data-key="screens/home@1280"]')
-      .waitFor();
+    await twinOf(page, "screens/home@1280").waitFor();
     await page.locator("[data-testid=canvas-zoom-in]").click();
     await page.locator("[data-testid=canvas-zoom-in]").click();
     const zoom = await page
@@ -328,10 +312,9 @@ test("canvas --kit: a newer kit swaps the changed screen in place, zoom and pan 
         document.querySelector("[data-testid=kit-status]")?.textContent ?? "",
       ),
     );
-    const frame = await page
-      .locator('[data-testid=canvas-frame][data-key="screens/home@1280"]')
-      .elementHandle();
-    await (await frame.contentFrame()).waitForSelector("text=Home, redesigned");
+    await twinOf(page, "screens/home@1280")
+      .getByText("Home, redesigned")
+      .waitFor();
     assert.equal(
       await page.locator("[data-testid=canvas-zoom-level]").textContent(),
       zoom,

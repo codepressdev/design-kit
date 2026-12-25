@@ -17,6 +17,7 @@ import {
   twinHash,
   type BuiltTwin,
   type CompiledTwin,
+  drewShot,
 } from "./shadowTwin.ts";
 import { PLAN_TOUCH_TWINS_KEPT } from "./canvasModel.ts";
 import { isPlanPageHtml, readPageHtml, type PlanPageHtml } from "./pageHtml.ts";
@@ -278,9 +279,15 @@ export interface ShadowTwinProps extends Omit<
   height: number;
   /** The viewport height its `vh` lengths and height queries are read at. */
   referenceHeight: number;
+  /** The viewport height it declares, if it does: its screen's, so its box's
+   *  (#33435). Without one its screen is as tall as the page. */
+  screenHeight?: number | null;
   /** Its live frame is shown over it: nothing of it is painted, and a new
    *  `html` waits until it shows again. */
   covered?: boolean;
+  /** #33435: hidden, it has no layer of its own (`cpc-canvas--twin-layers`):
+   *  WebKit on Linux paints one again at each zoom step though it is hidden. */
+  unlayered?: boolean;
   /** #33476: drawn with no layers of its own (`setTwinFlat`), on touch WebKit
    *  below 50%. */
   flat?: boolean;
@@ -288,6 +295,8 @@ export interface ShadowTwinProps extends Omit<
    *  drew stays (a new `html` or scroll waits), so the field keeps its
    *  focus and what is typed in it. */
   hold?: boolean;
+  /** The number of the snapshot `html` is, if it is one (`twinShot`). */
+  shot?: number;
   /** Where the page and its areas were scrolled, from its snapshot. */
   scroll?: PlanScrollState | null;
   /** #30289: the paper its live frame is drawn on (a CSS colour), drawn
@@ -337,9 +346,12 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
       width,
       height,
       referenceHeight,
+      screenHeight,
       covered = false,
+      unlayered = false,
       flat = false,
       hold = false,
+      shot,
       scroll = null,
       paper,
       onSize,
@@ -361,6 +373,7 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
     const appliedScrollRef = useRef<{
       html: string | PlanPageHtml;
       key: string;
+      scrollX: number;
       scrollY: number;
       innerKey: string;
     } | null>(null);
@@ -382,15 +395,31 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
     );
     const boxWidth = Math.max(1, Math.round(width));
     const boxHeight = Math.max(1, Math.round(referenceHeight));
+    const boxKey = `${boxWidth}x${boxHeight}${screenHeight ? "" : "x"}`;
     const measure = useCallback(() => {
       const root = hostRef.current?.shadowRoot;
       const box = root?.querySelector<HTMLElement>("[data-cp-twin-box]");
       if (!box) return;
       const page = root?.querySelector<HTMLElement>("cp-page-html");
+      const body = page?.querySelector("cp-page-body");
+      // As its frame measures it (`cp-plan-size`): the page, and what runs
+      // past its box. Not the box alone, which may be its screen's height.
       const tall = Math.ceil(
-        Math.max(box.offsetHeight, page?.scrollHeight ?? 0),
+        Math.max(
+          page?.offsetHeight ?? 0,
+          page?.scrollHeight ?? 0,
+          // One that is itself fixed is not in the page's.
+          body
+            ? body.scrollHeight +
+                (parseFloat(getComputedStyle(body).marginTop) || 0) +
+                (parseFloat(getComputedStyle(body).marginBottom) || 0)
+            : 0,
+          box.scrollHeight > box.clientHeight ? box.scrollHeight : 0,
+        ),
       );
-      const wide = Math.ceil(Math.max(box.offsetWidth, page?.scrollWidth ?? 0));
+      const wide = Math.ceil(
+        Math.max(box.offsetWidth, box.scrollWidth, page?.scrollWidth ?? 0),
+      );
       if (tall > 0) onSizeRef.current?.({ width: wide, height: tall });
     }, []);
     // #33479: its page left the document, and is kept as it was built. Before
@@ -412,29 +441,46 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
     useLayoutEffect(() => {
       const host = hostRef.current;
       if (!host || typeof host.attachShadow !== "function") return;
-      const key = `${boxWidth}x${boxHeight}`;
       const drawn = drawnRef.current;
-      if (drawn && drawn.html === html && drawn.key === key) return;
+      // The same page said again: its places are the same.
+      if (drawn?.html === html) drewShot(host, shot);
+      if (drawn && drawn.html === html && drawn.key === boxKey) return;
       // Covered by its live frame, a twin already drawn waits: the frame's
       // snapshots come often, and nobody sees the twin until it shows.
       if (drawn && (covered || hold)) return;
       if (isPlanPageHtml(html) && html.read() === null) return;
       const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
-      const as = twinKey(html, boxWidth, boxHeight);
-      const kept = built.get(as);
-      built.delete(as);
+      const pageKey = compiledOf(html);
+      const as = `${pageKey}@${boxWidth}x${boxHeight}`;
+      // Built with its screen's height in it or without (#33435).
+      const builtAs = `${pageKey}@${boxKey}`;
+      const kept = built.get(builtAs);
+      built.delete(builtAs);
       renderTwin(
         root,
         kept?.compiled ?? compileCached(html, boxWidth, boxHeight, as),
         { flat: flatRef.current, built: kept },
       );
-      keptAsRef.current = as;
-      drawnRef.current = { html, key, flat: flatRef.current };
+      keptAsRef.current = builtAs;
+      const screen = root.querySelector<HTMLElement>("[data-cp-twin-box]");
+      if (screen && screenHeight) screen.style.height = `${screenHeight}px`;
+      drawnRef.current = { html, key: boxKey, flat: flatRef.current };
+      drewShot(host, shot);
       appliedScrollRef.current = null;
       paintRootBackground(host, root, paperRef.current);
       onDrawnRef.current?.(html);
       measure();
-    }, [html, boxWidth, boxHeight, covered, hold, measure]);
+    }, [
+      html,
+      shot,
+      boxWidth,
+      boxHeight,
+      screenHeight,
+      boxKey,
+      covered,
+      hold,
+      measure,
+    ]);
     // #33476: made flat, or as its page wrote it again, in place. What it
     // drew can be an older `html` (one waits while it is covered or held).
     useLayoutEffect(() => {
@@ -453,37 +499,54 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
     }, [flat]);
     // Its snapshot's scroll: the page's own (its box moved up, as the frame
     // scrolls its document) and its areas'.
+    const scrollX = scroll?.x ?? 0;
     const scrollY = scroll?.y ?? 0;
     const innerKey = JSON.stringify(scroll?.inner ?? []);
     useLayoutEffect(() => {
       const root = hostRef.current?.shadowRoot;
       const drawn = drawnRef.current;
-      const key = `${boxWidth}x${boxHeight}`;
       if (!root || !drawn || hold) return;
-      if (drawn.html !== html || drawn.key !== key) return;
+      if (drawn.html !== html || drawn.key !== boxKey) return;
       const applied = appliedScrollRef.current;
       if (
         applied &&
         applied.html === html &&
-        applied.key === key &&
+        applied.key === boxKey &&
+        applied.scrollX === scrollX &&
         applied.scrollY === scrollY &&
         applied.innerKey === innerKey
       )
         return;
       const box = root.querySelector<HTMLElement>("[data-cp-twin-box]");
       if (!box) return;
-      box.style.top = scrollY > 0 ? `${-scrollY}px` : "";
+      let top = scrollY;
       const body = root.querySelector("cp-page-body");
-      if (body && innerKey !== "[]") {
+      if (body) {
+        // An area scrolled back to its top since is no longer named.
+        for (const { path } of JSON.parse(
+          applied?.innerKey ?? "[]",
+        ) as PlanScrollState["inner"])
+          elementAtPath(body, path)?.scrollTo?.(0, 0);
         for (const area of JSON.parse(innerKey) as PlanScrollState["inner"]) {
           const element = elementAtPath(body, area.path);
           if (!element) continue;
           element.scrollTop = area.top;
           element.scrollLeft = area.left;
+          // #33435: a body that scrolls in its frame may be drawn in full
+          // here, with nothing to scroll: the box moves up in its place.
+          if (element === body) top += Math.max(0, area.top - body.scrollTop);
         }
       }
-      appliedScrollRef.current = { html, key, scrollY, innerKey };
-    }, [html, boxWidth, boxHeight, scrollY, innerKey, covered, hold]);
+      box.style.top = top > 0 ? `${-top}px` : "";
+      box.style.left = scrollX !== 0 ? `${-scrollX}px` : "";
+      appliedScrollRef.current = {
+        html,
+        key: boxKey,
+        scrollX,
+        scrollY,
+        innerKey,
+      };
+    }, [html, boxKey, scrollX, scrollY, innerKey, covered, hold]);
     // #30019: the canvas page's theme can change under a drawn twin; its
     // backdrop (the frame's own, when their schemes differ) follows.
     useEffect(() => {
@@ -501,17 +564,18 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
         paintRootBackground(host, host.shadowRoot, paper);
     }, [paper]);
     useEffect(() => {
-      const box =
-        hostRef.current?.shadowRoot?.querySelector("[data-cp-twin-box]");
-      if (!box || typeof ResizeObserver === "undefined") return;
+      // The page: its box may be its screen's height, and never grow.
+      const page = hostRef.current?.shadowRoot?.querySelector("cp-page-html");
+      if (!page || typeof ResizeObserver === "undefined") return;
       const observer = new ResizeObserver(() => measure());
-      observer.observe(box);
+      observer.observe(page);
       return () => observer.disconnect();
     }, [html, measure]);
     return (
       // The page's box on the canvas, outside its shadow root: a design at rest
       // stays inside its card.
       <div
+        className="cpc-twin-clip"
         // A click on it is the canvas's, and does nothing by itself.
         onClickCapture={(event) => {
           if (!isFieldsOwnClick(event.nativeEvent, hostRef.current))
@@ -526,6 +590,7 @@ export const ShadowTwin = forwardRef<HTMLDivElement, ShadowTwinProps>(
           overflow: "hidden",
           contain: "paint",
           visibility: covered ? "hidden" : undefined,
+          willChange: unlayered ? "auto" : undefined,
         }}
       >
         <div

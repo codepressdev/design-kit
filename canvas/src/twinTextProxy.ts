@@ -56,7 +56,7 @@ import {
 import type { PageControlTap } from "./pageControls.ts";
 import { callOwn, closestOwn, readOwn } from "./domRead.ts";
 import type { PagePictureField } from "./pagePicture.ts";
-import { pathOfElement } from "./shadowTwin.ts";
+import { pathOfElement, twinShot } from "./shadowTwin.ts";
 
 /** How long the canvas waits for a frame to answer a proxy's begin or end
  *  (ms): an older bridge never does, and the proxy then ends as #30016's
@@ -139,6 +139,20 @@ function isEditableAttr(el: Element): boolean {
     callOwn(el, "getAttribute", "contenteditable") ?? ""
   ).toLowerCase();
   return value === "" || value === "true" || value === "plaintext-only";
+}
+
+/** Whether what is typed after a click on a twin is meant for what it hit
+ *  (#33435): a field or an editable region, as Edit's key tells them, that is
+ *  not disabled. */
+export function takesTyping(hit: Element | null): boolean {
+  if (!hit) return false;
+  const control = closestOwn(
+    hit,
+    "input, textarea, select, [role=textbox], [role=combobox], [role=searchbox]",
+  );
+  if (control) return !callOwn(control, "matches", ":disabled");
+  const region = closestOwn(hit, "[contenteditable]");
+  return !!region && isEditableAttr(region);
 }
 
 /** A field's value. The proxy is a text field: never an element's markup. */
@@ -527,6 +541,8 @@ interface Live {
   host: HTMLElement;
   box: HTMLElement | null;
   path: number[];
+  /** The number of the copy the path is of. */
+  shot?: number;
   /** Where a page's picture showed the field, for one started there. */
   picture: PagePictureField | null;
   /** What is typed goes after what the frame's field held, not known here
@@ -576,7 +592,10 @@ interface PlanTypedStep {
 
 /** What was typed in a proxy that ended before its frame was heard. */
 export interface PlanTypedAhead {
+  /** When it ended. */
+  at: number;
   path: number[];
+  shot?: number;
   picture: PagePictureField | null;
   state: PlanProxyState;
   step: PlanTypedStep | null;
@@ -616,6 +635,11 @@ export interface TwinTextProxy {
   }) => boolean;
   /** Whether a proxy is in use now (for a replayed tap: focus nothing). */
   isActive: () => boolean;
+  /** Whether it is there still taking what is typed: one the person has left,
+   *  which waits for the frame's answer, gives way to the next. */
+  isTaking: () => boolean;
+  /** Whether what was typed in one that ended still waits for its frame. */
+  isWaiting: () => boolean;
   /** Whether an event came from the proxy itself (its own caret moves). */
   owns: (event: Event) => boolean;
   /** The frame's bridge can take messages: the proxy's begin is sent once
@@ -623,8 +647,12 @@ export interface TwinTextProxy {
   bridgeReady: (state: { pendingTap: unknown; replayed: boolean }) => void;
   /** The frame's bridge can take messages: what was typed in a proxy that has
    *  ended goes in. Before a tap is made there, on one of `controls`: that may
-   *  send it. */
-  flush: (controls?: readonly PageControlTap[], tappedAt?: number) => void;
+   *  send it. `until`: only what ended by then, as more taps follow. */
+  flush: (
+    controls?: readonly PageControlTap[],
+    tappedAt?: number,
+    until?: number,
+  ) => void;
   /** A bridge message from the frame; true when it was the proxy's. */
   onMessage: (message: PlanBridgeMessage) => boolean;
   /** The frame went (eviction, a new frame): the proxy it had ends at once. */
@@ -704,7 +732,7 @@ export function useTwinTextProxy({
    *  after a tap (`bridgeReady`). */
   onRestart?: () => void;
   /** What the person typed here is about to go into the frame's fields. */
-  onGive?: () => void;
+  onGive?: (before: boolean) => void;
   /** What takes the focus of a page that is let go while it is typed in: the
    *  frame of the page the person went to, null when that has none for them,
    *  false when they went to no other page. */
@@ -818,7 +846,9 @@ export function useTwinTextProxy({
         const typed = live.step !== null || state.value !== live.startValue;
         if (commit && (typed || key || live.clear !== undefined))
           queueRef.current.push({
+            at: Date.now(),
             path: live.path,
+            shot: live.shot,
             picture: live.picture,
             state,
             step: live.step,
@@ -1079,6 +1109,7 @@ export function useTwinTextProxy({
         host,
         box,
         path,
+        shot: picture ? undefined : twinShot(host),
         picture,
         append: picture !== null,
         startValue: proxyValueOf(control),
@@ -1273,10 +1304,11 @@ export function useTwinTextProxy({
   const sayBegin = (
     {
       path,
+      shot,
       picture,
       step,
       clear,
-    }: Pick<PlanTypedAhead, "path" | "picture" | "step" | "clear">,
+    }: Pick<PlanTypedAhead, "path" | "shot" | "picture" | "step" | "clear">,
     value: string | null,
     state: PlanProxyState,
   ): string | null => {
@@ -1286,6 +1318,7 @@ export function useTwinTextProxy({
         step ? { ...step.before, seq: state.seq } : { ...state, value },
         picture?.control,
         clear,
+        shot,
       ),
     );
     if (!step) return value;
@@ -1297,9 +1330,11 @@ export function useTwinTextProxy({
   };
 
   const flush = useCallback<TwinTextProxy["flush"]>(
-    (controls, tappedAt = 0) => {
-      const typed = queueRef.current.splice(0);
-      if (typed.length > 0) onGiveRef.current();
+    (controls, tappedAt = 0, until = Infinity) => {
+      const later = queueRef.current.findIndex(({ at }) => at > until);
+      const typed = queueRef.current.splice(0, later < 0 ? Infinity : later);
+      if (typed.length > 0)
+        onGiveRef.current(typed[0]!.at <= (tappedAt || Infinity));
       const names = [
         ...(controls ?? []),
         ...[...typed, liveRef.current].flatMap(
@@ -1337,7 +1372,7 @@ export function useTwinTextProxy({
       if (!live.tapSeen || !replayed) return;
       const state = stateOf(live);
       const typed = state.value !== live.startValue;
-      onGiveRef.current();
+      onGiveRef.current(false);
       live.phase = "begun";
       const said = sayBegin(live, typed ? state.value : null, state);
       const stepped = live.step !== null;
@@ -1459,6 +1494,11 @@ export function useTwinTextProxy({
     start,
     startOnPicture,
     isActive: useCallback(() => liveRef.current !== null, []),
+    isWaiting: useCallback(() => queueRef.current.length > 0, []),
+    isTaking: useCallback(
+      () => liveRef.current !== null && liveRef.current.phase !== "ending",
+      [],
+    ),
     owns: useCallback((event: Event) => {
       const live = liveRef.current;
       return live !== null && event.composedPath().includes(live.el);

@@ -26,6 +26,7 @@ import { chromium } from "@playwright/test";
 
 import { buildViewer } from "../../scripts/build-canvas.mjs";
 import { DEFAULT_VIEWER_DIR } from "../../src/canvas/viewer-shell.mjs";
+import { reachPage } from "../helpers/reach-page.mjs";
 
 const BIN = fileURLToPath(new URL("../../bin/design-kit.mjs", import.meta.url));
 const scratch = mkdtempSync(
@@ -97,8 +98,10 @@ test(
       await page.goto(url);
       await page.waitForFunction(
         () =>
-          document.querySelectorAll("[data-testid=canvas-frame]").length === 3,
+          document.querySelectorAll("[data-testid=plan-canvas-twin]").length ===
+          3,
       );
+      await reachPage(page, "plan.html");
       const plan = page.frameLocator(
         '[data-testid=canvas-frame][data-key="plan.html"]',
       );

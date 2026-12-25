@@ -13,6 +13,14 @@ export function isWebKit(): boolean {
 }
 
 /**
+ * WebKit on Linux (WebKitGTK, which the desktop app uses there, and
+ * Playwright's build). Told by the platform: its user agent may say Macintosh.
+ */
+export function isLinuxWebKit(): boolean {
+  return isWebKit() && /^Linux/.test(window.navigator.platform);
+}
+
+/**
  * Whether the page runs in Chromium (#11454): Chrome, Edge, Electron and
  * Android's WebView, not Safari or Terminal's WKWebView (Chrome on iOS is
  * WebKit too, and says `CriOS`). The plan canvas works around a Chromium

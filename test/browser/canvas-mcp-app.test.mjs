@@ -33,6 +33,7 @@ import {
   UI_MIME,
   createMcpHandler,
 } from "../../src/canvas/mcp.mjs";
+import { reachPage } from "../helpers/reach-page.mjs";
 
 const scratch = mkdtempSync(
   join(process.env.TMPDIR || tmpdir(), "design-kit-canvas-mcp-app-"),
@@ -285,6 +286,7 @@ for (const [name, engine] of [
         const frameOf = (key) =>
           app.frameLocator(`[data-testid=canvas-frame][data-key="${key}"]`);
 
+        await reachPage(page, "counter.jsx", app);
         const counter = frameOf("counter.jsx");
         // The page, or the card in its place (an eval the policy refused).
         await counter
@@ -313,6 +315,7 @@ for (const [name, engine] of [
         await counter.locator("#add").click();
         assert.equal(await counter.locator("#count").textContent(), "2");
 
+        await reachPage(page, "broken.jsx", app);
         const syntax = frameOf("broken.jsx").locator(
           "[data-cpc-card=syntax-error] [data-cpc-card-title]",
         );
@@ -320,6 +323,7 @@ for (const [name, engine] of [
           await syntax.textContent({ timeout: 40_000 }),
           /^Syntax error on line 4/,
         );
+        await reachPage(page, "needs-lodash.jsx", app);
         const unsupported = frameOf("needs-lodash.jsx").locator(
           "[data-cpc-card=unsupported-import] [data-cpc-card-title]",
         );
@@ -328,6 +332,7 @@ for (const [name, engine] of [
           "Unsupported import: lodash",
         );
 
+        await reachPage(page, "script-text.jsx", app);
         const text = frameOf("script-text.jsx");
         assert.equal(
           await text.locator("#text").textContent({ timeout: 40_000 }),

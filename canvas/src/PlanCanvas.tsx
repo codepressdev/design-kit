@@ -1,6 +1,8 @@
 import {
   Fragment,
   createContext,
+  memo,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
@@ -9,6 +11,7 @@ import {
   useRef,
   useMemo,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type Dispatch,
   type MutableRefObject,
@@ -21,6 +24,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  ownsKeys,
   useCoarsePointer,
   useNativeScrollPan,
   usePanZoomInput,
@@ -46,6 +50,7 @@ import {
   panBy,
   pageBaseWidth,
   pageInView,
+  rectsOverlap,
   pageSizeKey,
   pageStartSize,
   pinchTo,
@@ -66,11 +71,15 @@ import {
   documentWindow,
   keepWindow,
   pagesNearPointer,
+  PLAN_DESKTOP_LIVE_MOST,
   PLAN_DESKTOP_LIVE_POOL,
   PLAN_DESKTOP_TWIN_CAP,
+  PLAN_TWINS_PER_FRAME,
   PLAN_HOVER_PROMOTE_MS,
   PLAN_POOL_SETTLE_MS,
+  PLAN_TOUCH_HOVER_PROMOTE_MS,
   PLAN_RECENT_USE_MS,
+  PLAN_SCROLL_GIVEN_MS,
   PLAN_NOTE_TAP_MS,
   PLAN_TAP_OPEN_MS,
   PLAN_TAP_REPLAY_MS,
@@ -118,8 +127,9 @@ import {
   readerViewAtScroll,
   type ReaderLayout,
 } from "./readerPosition.ts";
+import { clickedOn, type ClickedOn } from "./clickedOn.ts";
 import { closestOwn } from "./domRead.ts";
-import { isChromium, isWebKit } from "./engine.ts";
+import { isChromium, isLinuxWebKit, isWebKit } from "./engine.ts";
 import { cx, LinkIcon, PlanSkeleton } from "./parts.tsx";
 import {
   PLAN_PAGE_TOUCH_MAX_HEIGHT,
@@ -130,6 +140,8 @@ import {
   planPinchDrawn,
   type PlanPinchScreen,
   planReplayTap,
+  tapKeys,
+  type PlanTapKeys,
   planRestore,
   type PlanDomSnapshot,
   type PlanField,
@@ -156,9 +168,12 @@ import {
 } from "./pageHtml.ts";
 import {
   hasStartupScript,
+  mayBeUnlikeCopy,
+  drawsBeforeScripts,
   isScriptRenderedHtml,
   twinDrawsSomething,
   twinElementAt,
+  twinShot,
   type PlanPagePaper,
 } from "./shadowTwin.ts";
 import {
@@ -191,11 +206,15 @@ import { TypedCheck } from "./typedCheck.ts";
 import {
   planTextProxyWanted,
   pictureFieldAt,
+  takesTyping,
   twinTextControl,
   useTwinTextProxy,
   type PlanTypedAhead,
   type PlanGestureBus,
 } from "./twinTextProxy.ts";
+
+/** A store that never changes: the engine the page runs in. */
+const neverChanges = () => () => {};
 
 export { planHtmlKey };
 
@@ -352,6 +371,9 @@ interface TwinSnapshot extends PlanDomSnapshot {
   useHtml: boolean;
   /** #33478: the person changed the page, so its picture is no longer it. */
   changed?: boolean;
+  /** #33435: its frame has said where it is scrolled to, and no DOM yet: the
+   *  HTML is the page's own, before its scripts. */
+  unsaid?: boolean;
 }
 
 /** #30658: a state chosen in a page's state strip, or Reset (`state` null:
@@ -379,17 +401,25 @@ function lruSet<V>(map: Map<string, V>, key: string, value: V, max: number) {
 /** #30658: the state groups of the last pages' HTML read, by the HTML's key
  *  (`planHtmlKey`, #30849): a page's twin is not read again on each render. */
 const kitGroupsRead = new Map<string, PlanKitGroup[]>();
-const MAX_KIT_GROUPS_READ = 64;
+// Of a canvas with more pages than this (or than `MAX_SCRIPT_INFO`), each
+// render pushes out what the next one asks for, and reads every page again.
+const MAX_KIT_GROUPS_READ = 256;
+/** One list for every page with none: its card is given the same each time. */
+const NO_KIT_GROUPS: PlanKitGroup[] = [];
 function kitGroupsOf(
   html: string | PlanPageHtml | null,
   keyOf: (html: string) => string = planHtmlKey,
 ): PlanKitGroup[] {
-  const text = html ? readPageHtml(html) : "";
-  if (!html || !text.includes("data-kit-state")) return [];
+  if (!html) return NO_KIT_GROUPS;
   const key = isPlanPageHtml(html) ? html.key : keyOf(html);
   const known = lruGet(kitGroupsRead, key);
   if (known) return known;
-  const groups = kitGroupsOfHtml(text);
+  const text = readPageHtml(html);
+  // Let go by its host: nothing was read that says what it has.
+  if (!text) return NO_KIT_GROUPS;
+  const groups = text.includes("data-kit-state")
+    ? kitGroupsOfHtml(text)
+    : NO_KIT_GROUPS;
   lruSet(kitGroupsRead, key, groups, MAX_KIT_GROUPS_READ);
   return groups;
 }
@@ -403,6 +433,20 @@ interface PendingTap {
   controls?: readonly PageControlTap[];
   at: number;
   step: number;
+  /** #33435: the second press of a double click, and the step of the first. */
+  doubles?: number;
+  /** The keys held in it, if any. */
+  keys?: PlanTapKeys;
+  /** #33435: what a mouse's click on its copy was on. */
+  on?: ClickedOn | null;
+  /** The number of the copy it was made on (`PlanDomSnapshot.shot`). */
+  shot?: number;
+  /** #33435: the mouse's clicks on the same page before it that its frame has
+   *  yet to answer, the first one first. Each is made after the one before. */
+  before?: readonly PendingTap[];
+  /** A Tab was pressed after it while it waits: its field is left once it is
+   *  made, and what is typed goes to none. */
+  tabbed?: boolean;
   /** Kept until its page is live (#33479, #33904), however slow that is. */
   opens?: {
     /** The page tapped, and the view: another of either, and the person has
@@ -418,8 +462,57 @@ interface PendingTap {
     again: boolean;
     /** The page did not open in time: the tap is made no more. */
     late: boolean;
+    /** #33435: a mouse's click. One the person moved on from (`left`) is
+     *  still made if its page is live within `PLAN_TAP_REPLAY_MS` of it. */
+    mouse: boolean;
+    left?: boolean;
   };
 }
+
+/** The keys that type, or move in what is typed, beside those of one letter. */
+const TYPING_KEYS = new Set([
+  "Enter",
+  "Backspace",
+  "Delete",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+]);
+
+/** How many clicks wait on a page before one more. */
+const MAX_CLICKS_BEFORE = 10;
+/** #33435: `tap` behind the mouse's clicks that wait on the same page. By
+ *  touch, on a picture or on another page, it takes their place. */
+function tapAfter(current: PendingTap | null, tap: PendingTap): PendingTap {
+  const was = current?.opens;
+  const is = tap.opens;
+  if (
+    !current ||
+    !was?.mouse ||
+    was.late ||
+    !is?.mouse ||
+    current.controls ||
+    tap.controls ||
+    current.id !== tap.id ||
+    was.key !== is.key ||
+    was.contentSha !== is.contentSha ||
+    was.source !== is.source
+  )
+    return tap;
+  const { before = [], ...last } = current;
+  // Full, it takes no more; a double click is never cut in half.
+  return before.length >= MAX_CLICKS_BEFORE && tap.doubles !== last.step
+    ? current
+    : { ...tap, before: [...before, last] };
+}
+/** The person moved on from it. */
+const leftTap = (tap: PendingTap): PendingTap =>
+  tap.opens ? { ...tap, opens: { ...tap.opens, left: true } } : tap;
 
 const EMPTY_KIT_STATES: PlanKitStates = {
   state: [],
@@ -428,26 +521,37 @@ const EMPTY_KIT_STATES: PlanKitStates = {
   details: [],
 };
 
-/** Whether each page's HTML has a script a browser would run (and whether it
- *  is script-only), by the HTML's key (`planHtmlKey`, #30849): read once per
- *  text. */
-const scriptInfoCache = new Map<
-  string,
-  { runsScripts: boolean; scriptOnly: boolean }
->();
-const MAX_SCRIPT_INFO = 64;
+/** Whether each page's HTML has a script a browser would run, whether it is
+ *  script-only, and whether it draws nothing until its script has run
+ *  (#33435), by the HTML's key (`planHtmlKey`, #30849): read once per text. */
+interface ScriptInfo {
+  runsScripts: boolean;
+  scriptOnly: boolean;
+  /** #33435: they may add to what its HTML draws as it opens. */
+  runsAtStart: boolean;
+  blank: boolean;
+  /** #33435: a `<canvas>` in it is empty until its script draws on it. */
+  canvas: boolean;
+  /** #33435: its still copy may miss something, until its page has said. */
+  unlike: boolean;
+}
+const scriptInfoCache = new Map<string, ScriptInfo>();
+const MAX_SCRIPT_INFO = 256;
 function scriptInfoOf(
   html: string | PlanPageHtml,
   keyOf: (html: string) => string = planHtmlKey,
-): {
-  runsScripts: boolean;
-  scriptOnly: boolean;
-} {
+): ScriptInfo {
   const key = isPlanPageHtml(html) ? html.key : keyOf(html);
   const known = lruGet(scriptInfoCache, key);
   if (known !== undefined) return known;
-  const { runsScripts, scriptOnly } = isScriptRenderedHtml(readPageHtml(html));
-  const value = { runsScripts, scriptOnly };
+  const text = readPageHtml(html);
+  const { runsScripts, scriptOnly, runsAtStart } = isScriptRenderedHtml(text);
+  const blank = runsScripts && !drawsBeforeScripts(text);
+  const canvas = /<canvas[\s>]/i.test(text);
+  const unlike = mayBeUnlikeCopy(text);
+  const value = { runsScripts, scriptOnly, runsAtStart, blank, canvas, unlike };
+  // Let go by its host meanwhile: nothing was read.
+  if (isPlanPageHtml(html) && html.read() === null) return value;
   lruSet(scriptInfoCache, key, value, MAX_SCRIPT_INFO);
   return value;
 }
@@ -488,16 +592,152 @@ function scriptOnlyOf(html: string | PlanPageHtml): boolean {
   return scriptInfoOf(html).scriptOnly;
 }
 
-/** #33879: runs `act` on the next animation frame (a timer where there is
- *  none); returns what cancels it, for an effect's cleanup. */
+/** #33435: the drawings a page of this HTML (`of`) went on from by itself, such
+ *  as its loading screen, by their hashes. Not one it came back to
+ *  (`returned`): a tooltip closed, or a carousel went round. */
+interface EarlyDrawings {
+  of: string | null | undefined;
+  early: string[];
+  returned: string[];
+  /** What its frame now has drawn, and gone on from; `early` once it ends. */
+  drawn: string[];
+  left: string[];
+  /** It waited behind its copy as long as it may, and has drawn nothing since. */
+  waited: boolean;
+  /** When its frame began, and how long one took to go on from the last. */
+  began: number;
+  took: number;
+}
+const noDrawings = (of?: string | null): EarlyDrawings => ({
+  of,
+  early: [],
+  returned: [],
+  drawn: [],
+  left: [],
+  waited: false,
+  began: Date.now(),
+  took: 0,
+});
+const MAX_EARLY = 6;
+/** #33435: how long after a settled page changed it is asked for its DOM, at
+ *  first: twice as long each time, to the most. */
+const LATER_MS = 120;
+const LATER_MAX_MS = 10_000;
+/** How long a page that changed under the pointer keeps its frame, where there
+ *  is room, once the pointer left it: to close its tooltip, and say so. */
+const LEAVING_MS = 1_000;
+/** How long a page the pointer rests on may stay behind its finished copy, and
+ *  how much longer than it took the last time. */
+const BEHIND_MAX_MS = 10_000;
+const BEHIND_MORE_MS = 1_000;
+const drawingKeys = new WeakMap<object, string>();
+/** What names a DOM a page said. Read once per DOM. */
+function drawingKey(said: { html: string }): string {
+  let key = drawingKeys.get(said);
+  if (key === undefined) {
+    let hash = 0;
+    for (let n = 0; n < said.html.length; n += 1)
+      hash = (Math.imul(hash, 31) + said.html.charCodeAt(n)) | 0;
+    key = `${said.html.length}:${hash}`;
+    drawingKeys.set(said, key);
+  }
+  return key;
+}
+/** A page drew `key`; `alone`: with nothing of the person's in it. */
+function noteDrawing(drawings: EarlyDrawings, key: string, alone: boolean) {
+  const { drawn, returned } = drawings;
+  const last = drawn.at(-1);
+  if (last === key) return;
+  drawings.waited = false;
+  if (drawn.includes(key)) {
+    if (!returned.includes(key)) returned.push(key);
+  } else if (last !== undefined && alone) {
+    drawings.left.push(last);
+    drawings.took = Date.now() - drawings.began;
+  }
+  drawings.drawn = [...drawn.filter((each) => each !== key), key].slice(-20);
+}
+/** Its frame ended. One that waited in vain rests at what it drew. */
+function endDrawings(drawings: EarlyDrawings) {
+  if (drawings.waited) drawings.returned.push(...drawings.drawn.slice(-1));
+  drawings.waited = false;
+  drawings.returned = drawings.returned.slice(-20);
+  drawings.early = [...new Set([...drawings.early, ...drawings.left])]
+    .filter((key) => !drawings.returned.includes(key))
+    .slice(0, MAX_EARLY);
+  drawings.drawn = [];
+  drawings.left = [];
+  drawings.began = Date.now();
+}
+
+/** #33435: how long the canvas waits for an animation frame. A browser can
+ *  hold them back from a page that is on screen. */
+const FRAME_WAIT_MS = 500;
+
+/** #33879: runs `act` on the next animation frame, or after
+ *  `FRAME_WAIT_MS` when none comes; returns what cancels it, for an effect's
+ *  cleanup. */
 function nextAnimationFrame(act: () => void): () => void {
   if (typeof requestAnimationFrame !== "function") {
     const timer = setTimeout(act, 16);
     return () => clearTimeout(timer);
   }
-  const frame = requestAnimationFrame(act);
-  return () => cancelAnimationFrame(frame);
+  const cancel = () => {
+    cancelAnimationFrame(frame);
+    clearTimeout(timer);
+  };
+  const run = () => {
+    cancel();
+    act();
+  };
+  const frame = requestAnimationFrame(run);
+  const timer = setTimeout(run, FRAME_WAIT_MS);
+  return cancel;
 }
+
+/** #33435: how long the next twin waits at most for React to turn to an update
+ *  that can wait. While a hand zooms or a host draws itself all the time, on a
+ *  slow machine, there can be something more urgent for seconds. */
+const AFTER_UPDATES_MS = 100;
+
+/** #33435: runs what `runRef` is given once React has drawn every update that
+ *  waits. Drawing a page leaves some behind (its size, the host's). A page
+ *  drawn together with them leaves its own, and so on: React counts such a
+ *  chain across animation frames, and throws at the 51st. An update that can
+ *  wait, in a component that draws nothing, comes after all the others. After
+ *  `AFTER_UPDATES_MS` it is made an ordinary one, which is drawn together with
+ *  those that wait: the page itself still comes after them. */
+const AfterUpdates = memo(function AfterUpdates({
+  runRef,
+}: {
+  runRef: { current: ((act: () => void) => void) | null };
+}) {
+  const [turn, setTurn] = useState<{ act: () => void } | null>(null);
+  // As long as the effects that use it: a layout effect is undone while a
+  // host's `<Suspense>` hides the canvas, and theirs are not.
+  useEffect(() => {
+    let last: ReturnType<typeof setTimeout> | undefined;
+    runRef.current = (act) => {
+      // One that a newer has overtaken would be put back in its place.
+      clearTimeout(last);
+      const next = {
+        act: () => {
+          clearTimeout(timer);
+          act();
+        },
+      };
+      const timer = setTimeout(() => setTurn(next), AFTER_UPDATES_MS);
+      last = timer;
+      startTransition(() => setTurn(next));
+    };
+    return () => {
+      clearTimeout(last);
+      runRef.current = null;
+    };
+  }, [runRef]);
+  useEffect(() => turn?.act(), [turn]);
+  return null;
+});
 
 const sameList = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((value, index) => value === b[index]);
@@ -1159,7 +1399,8 @@ export function PlanCanvas({
    *  the controller's mark first. */
   onPressPage?: (id: string | null) => void;
   /** #30016: how many pages with `html` hold a live frame at once with a
-   *  mouse or trackpad (`PLAN_DESKTOP_LIVE_POOL`); the rest are twins. */
+   *  mouse or trackpad (`PLAN_DESKTOP_LIVE_POOL`), beyond the pinned ones;
+   *  the rest are twins. */
   desktopLivePool?: number;
 }) {
   // #31179: the pages drawn: the published pages, then, while the Scratchpad
@@ -1224,6 +1465,19 @@ export function PlanCanvas({
   // #30016: the pages the person used, newest first: a page clicked or
   // tapped in the last ten seconds is never let go for nearness alone.
   const [recent, setRecent] = useState<{ id: string; at: number }[]>([]);
+  // #33435: the pages whose live frame holds what the person typed or changed,
+  // the last used first. Letting such a frame go would lose it.
+  const [changedPages, setChangedPages] = useState<string[]>([]);
+  const onFrameChanged = useCallback(
+    (id: string, changed: boolean) =>
+      setChangedPages((current) => {
+        if (changed && current[0] === id) return current;
+        const rest = current.filter((entry) => entry !== id);
+        if (changed) return [id, ...rest];
+        return rest.length === current.length ? current : rest;
+      }),
+    [],
+  );
   // One automatic frame on touch. The live frame owns eligibility, so
   // using or replacing it invalidates even a still-pending DOM capture.
   const unusedFrame = useRef<string | null>(null);
@@ -1243,6 +1497,12 @@ export function PlanCanvas({
             12,
           ),
     );
+    setChangedPages((current) => {
+      const index = current.indexOf(id);
+      return index <= 0
+        ? current
+        : [current[index]!, ...current.filter((_, each) => each !== index)];
+    });
   }, []);
   // #30718: the last page pressed on a touch screen, so a tight-gap outside
   // toolbar on touch reveals only for the active/tapped page (never carpeting
@@ -1250,16 +1510,29 @@ export function PlanCanvas({
   const [activePageId, setActivePageId] = useState<string | null>(null);
   const [madeTap, setPendingTap] = useState<PendingTap | null>(null);
   /** The person moved on, to page `id` or off the pages: a tap that waits for
-   *  another page to open (#33479) is not made there any more. */
+   *  another page to open (#33479) is not made there any more; a mouse's click
+   *  only for a moment (#33435). */
   const moveOn = useCallback(
     (id: string | null = null) =>
-      setPendingTap((current) =>
-        current?.opens && current.id !== id ? null : current,
-      ),
+      setPendingTap((current) => {
+        if (!current?.opens || current.id === id) return current;
+        const { opens } = current;
+        if (!opens.mouse || Date.now() - current.at > PLAN_TAP_REPLAY_MS)
+          return null;
+        return opens.left
+          ? current
+          : { ...leftTap(current), before: current.before?.map(leftTap) };
+      }),
     [],
   );
+  /** The page whose copy was last tapped, and when. */
+  const lastTap = useRef<{ id: string; at: number } | null>(null);
+  // `at`: when, for a press its page's frame says later. One from before the
+  // last tap on another page counts for nothing: the person is there by now.
   const pressPage = useCallback(
-    (id: string | null) => {
+    (id: string | null, at = Infinity) => {
+      const last = lastTap.current;
+      if (last && last.id !== id && at <= last.at) return;
       moveOn(id);
       if (linkedRef.current !== null && id !== linkedRef.current)
         setLinkedRef.current?.(null);
@@ -1371,7 +1644,9 @@ export function PlanCanvas({
   const coarse = useCoarsePointer();
   const touch = coarsePointer ?? coarse;
   const reader = touch ? controller.reader : undefined;
-  const [webkit] = useState(isWebKit);
+  // Read as an external store, so a server-rendered canvas (which cannot know)
+  // takes the class below once it hydrates.
+  const webkit = useSyncExternalStore(neverChanges, isWebKit, () => false);
   // #33478: a page drawn from a picture is laid out at its size on screen, so
   // the pages' layer then has no scale of its own in any engine.
   const separatePages = touch && (webkit || pages.some((page) => page.picture));
@@ -1499,10 +1774,8 @@ export function PlanCanvas({
   // `PLAN_POOL_SETTLE_MS`, however many designs pass under the pointer.
   const [gesturing, setGesturing] = useState(false);
   const gestureTimer = useRef<number | null>(null);
-  // Where the pointer is over the moved canvas, read again as it settles
-  // (set below): the pages that slid under a still pointer are its hovered
-  // and halo pages for the settled pool, not the ones it was over before.
-  const settlePointerRef = useRef<() => void>(() => {});
+  // Commits the held motion as the gesture settles (set below).
+  const settleMotionRef = useRef<() => void>(() => {});
   // #30096: each gesture that moves the canvas ends a page's proxy field.
   const [gestureBus] = useState<PlanGestureBus>(() => new EventTarget());
   const sayGesture = useCallback(
@@ -1519,15 +1792,19 @@ export function PlanCanvas({
     }
   }, []);
   useEffect(() => cancelHover, [cancelHover]);
+  // The canvas moved since the pointer last did (#33435).
+  const slid = useRef(false);
+  const pointerUnheard = useRef(false);
   const markGesture = useCallback(() => {
     cancelHover();
+    slid.current = true;
     sayGesture();
     setGesturing(true);
     if (gestureTimer.current !== null)
       window.clearTimeout(gestureTimer.current);
     gestureTimer.current = window.setTimeout(() => {
       gestureTimer.current = null;
-      settlePointerRef.current();
+      settleMotionRef.current();
       setGesturing(false);
     }, PLAN_POOL_SETTLE_MS);
   }, [cancelHover, sayGesture]);
@@ -1677,19 +1954,48 @@ export function PlanCanvas({
   // #30096, #30711: a pinch or a drag moving the canvas ends a proxy field
   // and cancels any pending hover-intent promotion.
   useEffect(() => {
-    if (pinching || dragging) {
-      cancelHover();
-      sayGesture();
-    }
-  }, [pinching, dragging, cancelHover, sayGesture]);
+    if (pinching || dragging) sayGesture();
+  }, [pinching, dragging, sayGesture]);
 
   useLayoutEffect(() => {
     if (!panning && !zooming) layerView.current = drawn;
   });
 
-  // A wheel a page's bridge forwarded for the canvas.
+  // #33435: a move no wheel made (WebKit's pinch, a zoom button or key, a
+  // page shown from a menu) slides the pages under a still pointer too. The
+  // start of a gesture ends the pointer's rest, and so does a change at once
+  // (a zoom button); a gesture's end does not, as the pointer may have moved
+  // since.
+  const moving = gesturing || dragging || pinching || zooming || panning;
+  // A page carried to the canvas's edge pans the canvas under it too.
+  const carried = !touch && pageDrag !== null;
+  // In the commit that draws it: later, it could end the rest of a pointer that
+  // has moved onto a page since, and nothing would start that again. A change
+  // nobody asked for (Fit making room for a page that grew) ends none.
+  const lastView = useRef(drawn);
+  const lastAsked = useRef(controller.view);
+  const wasMoving = useRef(false);
+  useLayoutEffect(() => {
+    if (moving) cancelHover();
+  }, [moving, cancelHover]);
+  useLayoutEffect(() => {
+    const settling = moving || wasMoving.current;
+    wasMoving.current = moving;
+    const asked = lastAsked.current !== controller.view;
+    lastAsked.current = controller.view;
+    const last = lastView.current;
+    if (last.x === drawn.x && last.y === drawn.y && last.scale === drawn.scale)
+      return;
+    lastView.current = drawn;
+    slid.current = true;
+    if (!settling && asked) cancelHover();
+  });
+
+  // A wheel a page's bridge forwarded for the canvas. The canvas heard no
+  // pointer move over that page's frame, so it does not know where it is now.
   const panWheel = useCallback(
     (input: Parameters<typeof wheel>[0]) => {
+      pointerUnheard.current = true;
       if (!input.zoom && !touch) markWheeling();
       markGesture();
       wheel(input);
@@ -1809,7 +2115,9 @@ export function PlanCanvas({
   /** The person changed it, or what they typed is kept for it (#33634), which
    *  outlives its DOM. That may be of this HTML until the HTML is read. */
   const changedByPerson = (page: PlanCanvasPage) => {
-    if (snapshotOf(page)?.changed === true) return true;
+    const said = snapshotOf(page);
+    // #33435: or where they scrolled it to.
+    if (said?.changed === true || isScrolled(said?.place)) return true;
     const memory = pageMemory.get(pageSizeKey(page.key, page.viewport));
     return (
       !!memory?.fields &&
@@ -2194,8 +2502,28 @@ export function PlanCanvas({
   // zoom, and has not finished. Written as the hidden frame starts, before it
   // says anything, and kept apart from the snapshots, which a live frame let
   // go early or a chosen state replace: only a settled DOM or a person's use
-  // of the page ends it. Read below 50% (`needsBake`).
+  // of the page ends it. Read below 50% (`needsBake`). #33435: with a mouse,
+  // those of `blankBakes`, which may lose their place before they settle.
   const [bakeBegun, setBakeBegun] = useState<Record<string, string>>({});
+  // #33435: the HTML of the page a frame speaks of, unless it was published
+  // again or let go since. What a frame names it by (`sourceOf`) is no text
+  // where the host only lends it.
+  const htmlOf = useCallback(
+    (key: string, source: string | null | undefined) => {
+      const page = prunePagesRef.current.find((other) => other.key === key);
+      return page && hasPageHtml(page.html) && sourceOf(page) === source
+        ? page.html
+        : null;
+    },
+    [],
+  );
+  const textOf = useCallback(
+    (key: string, source: string | null | undefined) => {
+      const html = htmlOf(key, source);
+      return (html && readPageHtml(html)) || null;
+    },
+    [htmlOf],
+  );
   const onSnapshot = useCallback(
     (
       key: string,
@@ -2203,8 +2531,21 @@ export function PlanCanvas({
       snapshot: PlanDomSnapshot,
       useHtml: boolean,
       bakeDone: boolean,
-      changed: boolean,
+      used: boolean,
+      differs: boolean,
+      saidChanged: boolean,
+      behind: boolean,
     ) => {
+      // #33435: with a mouse, a click or the focus alone is no change of the
+      // person's in a page still loading: only what it says they changed is.
+      const changed = touch
+        ? used && differs
+        : snapshot.settled
+          ? used
+          : saidChanged;
+      const html = htmlOf(key, source);
+      const drawnByScript =
+        !touch && snapshot.settled && html !== null && runsScriptsOf(html);
       if (bakeDone)
         setBakeBegun((current) => {
           if (current[key] === undefined) return current;
@@ -2213,8 +2554,28 @@ export function PlanCanvas({
         });
       setSnapshots((current) => {
         const prev = current[key];
+        // #33435: with a mouse, a frame still loading never takes the place of
+        // a finished copy, unless the person changed something in it. Where
+        // they scrolled it to is kept. A page can go quiet, and say it settled,
+        // before what it waits for has come: it is `behind` its copy then.
+        if (
+          !touch &&
+          prev?.settled &&
+          prev.source === source &&
+          !prev.unsaid &&
+          (snapshot.settled ? behind && !saidChanged : !changed)
+        ) {
+          // (Its scroll can be on the way there still.)
+          const { place } = snapshot;
+          if (!place) return current;
+          const kept = { ...prev, scroll: place, place, useHtml: true };
+          return { ...current, [key]: kept };
+        }
+        // #33435: what a script drew is only in what its page says, also when
+        // it was live before its turn to be baked.
         const keepHtml =
           useHtml ||
+          drawnByScript ||
           (prev !== undefined && prev.source === source && prev.useHtml);
         if (
           prev !== undefined &&
@@ -2222,6 +2583,8 @@ export function PlanCanvas({
           prev.useHtml === keepHtml &&
           prev.html === snapshot.html &&
           prev.settled === snapshot.settled &&
+          prev.unlike ===
+            (snapshot.settled ? !!snapshot.unlike : prev.unlike) &&
           !keepHtml
         )
           return current;
@@ -2231,13 +2594,56 @@ export function PlanCanvas({
             ...snapshot,
             source,
             useHtml: keepHtml,
+            // Only a settled page can tell: a new frame of it keeps the last
+            // word until it has.
+            unlike: snapshot.settled
+              ? !!snapshot.unlike
+              : prev?.source === source
+                ? prev?.unlike
+                : undefined,
             changed:
               changed || (prev?.source === source && prev?.changed === true),
+            // Never where the page merely stands: it may have moved itself.
+            place:
+              snapshot.place ??
+              (prev?.source === source ? prev?.place : undefined),
           },
         };
       });
     },
-    [],
+    [touch, htmlOf],
+  );
+  // #33435: only its scroll moved: its DOM is as it said last, and the person
+  // changed nothing in it.
+  const onScrolled = useCallback(
+    (
+      key: string,
+      source: string | null | undefined,
+      scroll: PlanScrollState,
+    ) => {
+      const html = textOf(key, source);
+      setSnapshots((current) => {
+        const known =
+          current[key]?.source === source ? current[key] : undefined;
+        // A page too large to say its DOM has none: its own HTML stands.
+        const prev =
+          known ??
+          (html !== null
+            ? { ...NOTHING_SAID, html, source, unsaid: true }
+            : null);
+        if (
+          prev === null ||
+          JSON.stringify([prev.scroll, prev.place]) ===
+            JSON.stringify([scroll, scroll])
+        )
+          return current;
+        return {
+          ...current,
+          [key]: { ...prev, scroll, place: scroll, useHtml: true },
+        };
+      });
+    },
+    [textOf],
   );
   const onLeftInUse = useCallback((key: string) => {
     setSnapshots((current) => {
@@ -2354,6 +2760,8 @@ export function PlanCanvas({
             width: prev?.width ?? null,
             height: prev?.height ?? null,
             settled: prev?.settled,
+            unlike: prev?.unlike,
+            place: prev?.place,
             source,
             useHtml: true,
             changed: true,
@@ -2363,14 +2771,60 @@ export function PlanCanvas({
     },
     [pageMemory],
   );
+  // #33435: with a mouse, a page only in view is never live, so one whose bake
+  // gave up and whose HTML draws nothing without its script would stay blank.
+  // It has no twin to show: its frame is its own, as a page's with no copy
+  // (`html: null`), until that frame says a settled DOM that draws. So is one
+  // with a `<canvas>`, which is empty until its script draws on it. Those
+  // frames have places (`ownFrames`): one without waits as "Drawing…".
+  const [{ keys: ownFrames, view: ownFramesView }, setOwnFrames] = useState({
+    keys: [] as string[],
+    view: "",
+  });
+  const gaveUp = (page: PlanCanvasPage) => {
+    if (
+      touch ||
+      !hasPageHtml(page.html) ||
+      bakeFailed[page.key] !== sourceOf(page)
+    )
+      return false;
+    const { blank, canvas } = scriptInfoOf(page.html, keyOfHtml);
+    if (!blank && !canvas) return false;
+    const snapshot = snapshotOf(page);
+    return !(snapshot?.settled && snapshotDraws(snapshot));
+  };
+  const hasOwnFrame = pages.map(
+    (page) => ownFrames.includes(page.key) && gaveUp(page),
+  );
   // Never a lent page's text (`PlanPageHtml`): this outlives the render.
-  const twinHtml = pages.map((page) => {
-    if (page.html === undefined) return null;
+  const twinHtml = pages.map((page, index) => {
+    if (page.html === undefined || hasOwnFrame[index]) return null;
     const snapshot = snapshotOf(page);
     if (page.html === null) return snapshot?.html ?? null;
     return snapshot?.useHtml ? snapshot.html : page.html;
   });
   const twinBacked = twinHtml.map((html) => html !== null);
+  // #33435: a page whose twin draws nothing yet: its script draws it, and it
+  // still waits its turn to be baked. It keeps its "Drawing…" placeholder.
+  const lastUndrawn = useRef(new Map<string, boolean>());
+  const undrawn = pages.map((page) => {
+    if (touch || !hasPageHtml(page.html)) return false;
+    const snapshot = snapshotOf(page);
+    if (!snapshot?.useHtml) return scriptInfoOf(page.html, keyOfHtml).blank;
+    // No new snapshot is read while the canvas moves: the page stays as it
+    // was drawn until then.
+    if (moving && !visibility.has(snapshot))
+      return (
+        lastUndrawn.current.get(page.key) ??
+        scriptInfoOf(page.html, keyOfHtml).blank
+      );
+    return !snapshotDraws(snapshot);
+  });
+  useEffect(() => {
+    lastUndrawn.current = new Map(
+      pages.map((page, index) => [page.key, undrawn[index]!]),
+    );
+  });
   // #33478: the pages drawn from a picture. One whose picture failed while it
   // was on screen keeps it until its HTML has painted.
   const [pictureStore] = useState(createPictureStore);
@@ -2429,7 +2883,7 @@ export function PlanCanvas({
       failed,
       waitsBake:
         hasPageHtml(page.html) &&
-        (!snapshot || bakeBegun[page.key] === sourceOf(page)) &&
+        (!snapshot || (touch && bakeBegun[page.key] === sourceOf(page))) &&
         bakeFailed[page.key] !== sourceOf(page) &&
         runsScriptsOf(page.html, keyOfHtml),
     };
@@ -2624,6 +3078,14 @@ export function PlanCanvas({
   // unmounts at `twinWindow` (#30019).
   const twinLowZoom = touchLowZoom(drawn.scale);
   const [twinsMounted, setTwinsMounted] = useState<Record<string, true>>({});
+  // #33435: with a mouse, the twins the last commit drew. They count as
+  // mounted, so one stays however slowly the canvas draws: also one drawn
+  // beside a frame (live, or being prepared) once that frame goes. A ref: a
+  // state would draw the canvas twice for each new twin.
+  const twinsDrawnRef = useRef<ReadonlySet<string>>(new Set());
+  // The twins `twinsMounted` is to hold from the next animation frame.
+  const twinsNextRef = useRef<{ key: string; cancel: () => void } | null>(null);
+  const afterUpdatesRef = useRef<((act: () => void) => void) | null>(null);
   // #33879: a jump to a page (the Pages menu, a `?node=` link) draws that
   // page first: its twin and its live frame mount in the jump's own commit,
   // while the pages around it (their twins, the rest of the live pool) wait
@@ -2688,6 +3150,19 @@ export function PlanCanvas({
         .map(indexOfId)
         .filter((index) => index >= 0 && twinBacked[index] === true)
     : undefined;
+  const twinDrawn = pages.map(
+    (page, index) =>
+      !touch &&
+      twinBacked[index] === true &&
+      twinsDrawnRef.current.has(idOf(page)),
+  );
+  // No new one until the next animation frame has these in `twinsMounted`.
+  const twinsNew = pages.some(
+    (page, index) =>
+      twinDrawn[index] === true &&
+      (twinWanted[index] === true || twinHeld?.[index] === true) &&
+      twinsMounted[idOf(page)] !== true,
+  );
   // #33479: over pictures the twins mount one at a time, each once the one
   // before it has painted: a zoom in past 50% wants several at once, and
   // building them in one update stops the pinch. Until its own has painted
@@ -2698,7 +3173,8 @@ export function PlanCanvas({
     twinWanted,
     pages.map(
       (page, index) =>
-        twinBacked[index] === true && twinsMounted[idOf(page)] === true,
+        twinDrawn[index] === true ||
+        (twinBacked[index] === true && twinsMounted[idOf(page)] === true),
     ),
     boxes,
     visible,
@@ -2710,7 +3186,7 @@ export function PlanCanvas({
             maxMounted: PLAN_DESKTOP_TWIN_CAP,
           }
         : pacesTwins
-          ? { perFrame: twinPainting ? 0 : 1 }
+          ? {}
           : webkit && lowZoom
             ? {
                 maxMounted: PLAN_TOUCH_TWINS_KEPT,
@@ -2719,7 +3195,14 @@ export function PlanCanvas({
               }
             : {}),
       // #33879: a jump mounts no new twin but its target's this commit.
-      ...(pacingFocus ? { perFrame: 0 } : {}),
+      // #33435: with a mouse one at a time, so a zoom begun as the canvas
+      // opens waits for one twin at most, not for four.
+      perFrame:
+        pacingFocus || twinsNew || (pacesTwins && twinPainting)
+          ? 0
+          : touch && !pacesTwins
+            ? PLAN_TWINS_PER_FRAME
+            : Math.min(1, PLAN_TWINS_PER_FRAME),
     },
   );
   if (
@@ -2763,7 +3246,9 @@ export function PlanCanvas({
     return [...onScreen, ...nearOnly].map((entry) => entry.id).join("\n");
   })();
   const twinsWere = useRef<string[]>([]);
+  // With a mouse the next ones mount as `twinsNextKey` says (#33435).
   useEffect(() => {
+    if (!touch) return;
     const ids = twinSliceKey ? twinSliceKey.split("\n") : [];
     const were = twinsWere.current;
     twinsWere.current = ids;
@@ -2785,7 +3270,7 @@ export function PlanCanvas({
     )
       setTwinPainting(true);
     mount();
-  }, [twinSliceKey, pacesTwins]);
+  }, [touch, twinSliceKey, pacesTwins]);
   useEffect(() => {
     if (!twinPainting) return;
     let second = 0;
@@ -2831,10 +3316,15 @@ export function PlanCanvas({
   // `selectLivePool`'s; while a pan, a wheel or a pinch moves the canvas
   // (or, on a touch screen, until it is still) the pool holds, unless the
   // person reaches for a page (a tap, a click, the pointer on a page).
-  const [pointerPages, setPointerPages] = useState<{
-    hovered: string | null;
-    halo: string[];
-  }>({ hovered: null, halo: [] });
+  const [hoveredPage, setHoveredPage] = useState<string | null>(null);
+  // #33435: the page the pointer has just left, that changed under it.
+  const [leavingPage, setLeavingPage] = useState<{ id: string } | null>(null);
+  useEffect(() => {
+    if (!leavingPage) return;
+    const timer = setTimeout(() => setLeavingPage(null), LEAVING_MS);
+    return () => clearTimeout(timer);
+  }, [leavingPage]);
+  const onPointerLeft = useCallback((id: string) => setLeavingPage({ id }), []);
   // #33478: a mouse resting on a page of a touch layout reaches for it, but
   // not while someone may be typing in another: one page is live. That is the
   // focus in the field that stands in for a page's own, or in a frame, unless
@@ -2907,7 +3397,7 @@ export function PlanCanvas({
   );
   const explicitKey = [
     pages.map((page) => (page.pinnedLive ? idOf(page) : "")).join(","),
-    pointerPages.hovered,
+    hoveredPage,
     recent[0] ? `${recent[0].id}@${recent[0].at}` : "",
     focusedFramePage,
     frameFocus ?? "",
@@ -2917,6 +3407,64 @@ export function PlanCanvas({
   ].join("|");
   const explicitRef = useRef(explicitKey);
   const reached = explicitRef.current !== explicitKey;
+  // #33435: a changed page in a frame of its own holds its place too.
+  const liveMost = Math.max(
+    1,
+    PLAN_DESKTOP_LIVE_MOST -
+      pages.filter(
+        (page, index) =>
+          hasOwnFrame[index] &&
+          !page.pinnedLive &&
+          changedPages.includes(idOf(page)),
+      ).length,
+  );
+  const nearestFirst = (indexes: number[]) => {
+    const fromCentre = (index: number) =>
+      Math.hypot(
+        boxes[index]!.x +
+          boxes[index]!.width / 2 -
+          visible.x -
+          visible.width / 2,
+        boxes[index]!.y +
+          boxes[index]!.height / 2 -
+          visible.y -
+          visible.height / 2,
+      );
+    return indexes.sort((a, b) => fromCentre(a) - fromCentre(b));
+  };
+  // #33435: the pages whose still copy misses something they show live (an
+  // embedded page, a dialog a script opened, a fade-in's end). They take what
+  // the others leave, nearest first, while near the view: past the limit they
+  // rest as their copy. Its bake or its live frame says so; until then its HTML
+  // does, so what it shows does not pop in long after the canvas opened (one
+  // that runs no script is never baked). A page with nothing to
+  // show at all (`gaveUp`) comes before them. None joins while a page is
+  // carried, which can pan the canvas.
+  const unlikeCopy = (page: PlanCanvasPage) =>
+    hasPageHtml(page.html) &&
+    (snapshotOf(page)?.unlike ?? scriptInfoOf(page.html, keyOfHtml).unlike);
+  const unlikePages =
+    !laidOut || desktopLivePool <= 0
+      ? []
+      : nearestFirst(
+          pages.flatMap((page, index) =>
+            twinBacked[index] &&
+            unlikeCopy(page) &&
+            (!carried || keptPoolIds.includes(idOf(page)))
+              ? [index]
+              : [],
+          ),
+        );
+  const ownWanted = unlikePages.length > 0 ? mountWindow(boxes, visible) : [];
+  const unlikeMost = Math.max(
+    0,
+    PLAN_DESKTOP_LIVE_MOST -
+      pages.filter(
+        (page, index) =>
+          !page.pinnedLive &&
+          (hasOwnFrame[index] || (ownWanted[index] && gaveUp(page))),
+      ).length,
+  );
   // #33478: a page its picture stands for is live once the person reaches for
   // it, never for being in view, but for the page in view from 50% (#34790).
   const lookedAt =
@@ -2932,6 +3480,7 @@ export function PlanCanvas({
     laidOut && twinBacked.some(Boolean)
       ? selectLivePool(boxes, visible, {
           size: touch ? PLAN_TOUCH_LIVE_POOL : Math.max(0, desktopLivePool),
+          most: liveMost,
           eligible: pages.map(
             (_, index) =>
               twinBacked[index] === true &&
@@ -2941,15 +3490,17 @@ export function PlanCanvas({
           ),
           pinned: pages.map((page) => page.pinnedLive === true),
           touch,
-          hovered: indexOfId(pointerPages.hovered),
-          halo: pointerPages.halo.map(indexOfId).filter((index) => index >= 0),
+          hovered: indexOfId(hoveredPage),
+          leaving: indexOfId(leavingPage?.id ?? null),
           focused: indexOfId(controller.focused ?? null),
           recent: recentIndexes,
           held: heldPages,
-          previous: keptPoolIds.map(indexOfId),
           cost: touch ? twinFrameCost : undefined,
           budget: touch ? budget : undefined,
           near: twinWanted,
+          changed: changedPages.map((id) => indexOfId(id)),
+          unlike: unlikePages,
+          unlikeMost,
         }).map((index) => idOf(pages[index]!))
       : [];
   const mayTakePool = laidOut && (!frozen || reached);
@@ -3129,13 +3680,16 @@ export function PlanCanvas({
   // is baked: one hidden frame at a time, nearest the view first, draws it
   // until it says its DOM settled (loaded) or gives up, and its twin is
   // drawn from that; until then the twin is its HTML's. A page live, or with
-  // a DOM a frame of it said, is not baked; the page being baked waits for
-  // a settled one. Keyed by the HTML that failed, so a new publish is baked.
+  // a DOM a frame of it said (with a mouse, settled or as the person left it),
+  // is not baked; the page being baked waits for a settled one. Keyed by the HTML that failed, so a new publish is baked.
   const [bakingKey, setBakingKey] = useState<string | null>(null);
   const bakingIndex = pages.findIndex((page) => page.key === bakingKey);
   // #33476: its bake has begun and nothing has finished the page since.
   const unfinished = (page: PlanCanvasPage) =>
     page.html != null && bakeBegun[page.key] === sourceOf(page);
+  // #33435: the pages in view baked beside it (`blankBakes`, the blank ones
+  // first), as last committed.
+  const [keptBlankBakes, setKeptBlankBakes] = useState<string[]>([]);
   // Do not inspect any snapshots while the pool and baker are frozen.
   const needsBake = (page: PlanCanvasPage, index: number) => {
     if (
@@ -3150,8 +3704,12 @@ export function PlanCanvas({
     const snapshot = snapshotOf(page);
     if (
       !snapshot ||
-      (lowZoom && unfinished(page)) ||
-      (index === bakingIndex && !snapshot.settled)
+      snapshot.unsaid ||
+      ((lowZoom || !touch) && unfinished(page)) ||
+      ((index === bakingIndex || keptBlankBakes.includes(page.key)) &&
+        !snapshot.settled) ||
+      // (Its place alone draws nothing more: the bake is given it.)
+      (!touch && !snapshot.settled && !snapshot.changed)
     )
       return true;
     return !snapshotDraws(snapshot);
@@ -3159,30 +3717,149 @@ export function PlanCanvas({
   // #33879: a jump draws its page first: no bake starts in its commit.
   if (
     !frozen &&
+    !carried &&
     !pacingFocus &&
     (bakingIndex < 0 || !needsBake(pages[bakingIndex]!, bakingIndex))
   ) {
-    const centre = {
-      x: visible.x + visible.width / 2,
-      y: visible.y + visible.height / 2,
-    };
-    const next = pages
-      .map((page, index) => ({ on: needsBake(page, index), index }))
-      .filter(({ on }) => on)
-      .sort(
-        (a, b) =>
-          Math.hypot(
-            boxes[a.index]!.x + boxes[a.index]!.width / 2 - centre.x,
-            boxes[a.index]!.y + boxes[a.index]!.height / 2 - centre.y,
-          ) -
-          Math.hypot(
-            boxes[b.index]!.x + boxes[b.index]!.width / 2 - centre.x,
-            boxes[b.index]!.y + boxes[b.index]!.height / 2 - centre.y,
-          ),
-      )[0];
-    const nextKey = next ? pages[next.index]!.key : null;
+    const next = nearestFirst(
+      pages.flatMap((page, index) =>
+        !keptBlankBakes.includes(page.key) && needsBake(page, index)
+          ? [index]
+          : [],
+      ),
+    )[0];
+    const nextKey = next === undefined ? null : pages[next]!.key;
     if (nextKey !== bakingKey) setBakingKey(nextKey);
   }
+  // #33435: the pages with a frame of their own share the live pages' limit
+  // (`PLAN_DESKTOP_LIVE_MOST`), which leaves the bake above its place. The live
+  // pages come first, then those the person changed or is using, then the
+  // nearest. A page keeps its place until the view has moved; none starts while
+  // it moves, nor in a jump's commit (#33879).
+  const beside = (index: number) =>
+    livePool[index] === true && !pages[index]!.pinnedLive;
+  const roomBesideLive = Math.max(
+    0,
+    PLAN_DESKTOP_LIVE_MOST - pages.filter((_, index) => beside(index)).length,
+  );
+  const viewAt = [visible.x, visible.y, visible.width, visible.height]
+    .map(Math.round)
+    .join();
+  // No frame starts, and none changes hands, meanwhile.
+  const held = moving || carried || pacingFocus;
+  const nextOwnFrames = (() => {
+    if (touch) return [];
+    if (!laidOut) return ownFrames;
+    const near = mountWindow(boxes, visible);
+    const holds = (index: number) =>
+      changedPages.includes(idOf(pages[index]!)) || pages[index]!.pinnedLive;
+    // One the person changed that settles while the canvas moves keeps its
+    // frame until the live pages, held meanwhile, take it with the change.
+    const wants = pages.map(
+      (page, index) =>
+        !livePool[index] &&
+        (gaveUp(page) ||
+          (ownFrames.includes(page.key) && changedPages.includes(idOf(page)))),
+    );
+    const kept = ownFrames
+      .map((key) => pages.findIndex((page) => page.key === key))
+      .filter((index) => index >= 0 && wants[index]);
+    const rank = (index: number) =>
+      ownFrames.includes(pages[index]!.key) && holds(index)
+        ? 0
+        : heldPages[index]
+          ? 1
+          : 2;
+    const best = (indexes: number[]) =>
+      nearestFirst(indexes).sort((a, b) => rank(a) - rank(b));
+    const others = pages.flatMap((_, index) =>
+      wants[index] && near[index] && !kept.includes(index) ? [index] : [],
+    );
+    const order = held
+      ? kept
+      : ownFramesView === viewAt
+        ? [...best(kept), ...best(others)]
+        : best([
+            ...kept.filter((index) => near[index] || rank(index) === 0),
+            ...others,
+          ]);
+    const counted = order.filter((index) => !pages[index]!.pinnedLive);
+    const over = new Set(counted.slice(roomBesideLive));
+    return order
+      .filter((index) => !over.has(index))
+      .map((index) => pages[index]!.key);
+  })();
+  const nextOwnKey = JSON.stringify(nextOwnFrames);
+  const nextOwnView = held ? ownFramesView : viewAt;
+  useEffect(() => {
+    const keys = JSON.parse(nextOwnKey) as string[];
+    setOwnFrames((current) =>
+      sameList(current.keys, keys) &&
+      (current.view === nextOwnView || keys.length === 0)
+        ? current
+        : { keys, view: nextOwnView },
+    );
+  }, [nextOwnKey, nextOwnView]);
+  // #33435: with a mouse, two kinds of page in view do not wait their turn:
+  // they are baked beside the one above, as many as those leave room for. First
+  // those with nothing to show but "Drawing…", then those whose script may add
+  // to what they show as they open: they would look finished, and fill in one
+  // by one. The rest wait, as loading many large pages at once stalls the
+  // canvas. A page keeps its place until its
+  // DOM settles or its bake gives up; one that leaves the view before it has
+  // said any gives it back. None starts while the canvas moves, nor in a
+  // jump's commit (#33879).
+  const blankBakes = (() => {
+    if (touch || !laidOut || !active || desktopLivePool <= 0) return [];
+    const room =
+      roomBesideLive -
+      pages.filter(
+        (page) => nextOwnFrames.includes(page.key) && !page.pinnedLive,
+      ).length;
+    const inView = (index: number) =>
+      rectsOverlap(boxes[index]!, visible) && needsBake(pages[index]!, index);
+    const stay = keptBlankBakes.filter((key) => {
+      const index = pages.findIndex((page) => page.key === key);
+      if (index < 0 || index === bakingIndex) return false;
+      if (moving || carried) return !livePool[index];
+      return snapshotOf(pages[index]!)
+        ? needsBake(pages[index]!, index)
+        : inView(index);
+    });
+    const start = held
+      ? []
+      : nearestFirst(
+          pages.flatMap((page, index) =>
+            index !== bakingIndex &&
+            !stay.includes(page.key) &&
+            inView(index) &&
+            (undrawn[index] || scriptInfoOf(page.html!, keyOfHtml).runsAtStart)
+              ? [index]
+              : [],
+          ),
+        )
+          .sort((a, b) => Number(undrawn[b]) - Number(undrawn[a]))
+          .map((index) => pages[index]!.key);
+    return [...stay, ...start].slice(0, Math.max(0, room));
+  })();
+  const blankBakesKey = JSON.stringify(blankBakes);
+  useEffect(() => {
+    const next = JSON.parse(blankBakesKey) as string[];
+    setKeptBlankBakes((current) => (sameList(current, next) ? current : next));
+  }, [blankBakesKey]);
+  const blankBakesNow = useRef<[string, string][]>([]);
+  blankBakesNow.current = blankBakes
+    .filter((key) => !keptBlankBakes.includes(key))
+    .flatMap((key) => {
+      const page = pages.find((other) => other.key === key);
+      const source = page && sourceOf(page);
+      return typeof source === "string" ? [[key, source]] : [];
+    });
+  useLayoutEffect(() => {
+    const begun = blankBakesNow.current;
+    if (begun.length > 0)
+      setBakeBegun((current) => ({ ...current, ...Object.fromEntries(begun) }));
+  }, [blankBakesKey]);
   // #33476: below 50% on a touch screen the hidden frame is let go while the
   // canvas moves (or its page is no longer drawn), and starts again once it
   // is still.
@@ -3191,6 +3868,51 @@ export function PlanCanvas({
     (frozen || !twinWanted[bakingIndex] || pictureStands(bakingIndex))
       ? -1
       : bakingIndex;
+  const bakes = (index: number) =>
+    bakeRuns === index || blankBakes.includes(pages[index]!.key);
+  const drawsTwin = (index: number) =>
+    twinBacked[index] === true &&
+    (twinSlice[index] === true ||
+      (livePool[index] === true && !pictureStands(index)) ||
+      bakes(index));
+  useLayoutEffect(() => {
+    twinsDrawnRef.current = new Set(
+      pages.filter((_, index) => drawsTwin(index)).map(idOf),
+    );
+  });
+  // #33879: the next twins (at most `PLAN_TWINS_PER_FRAME`) mount on the
+  // next animation frame, not in a commit run straight after this one, so a
+  // canvas of cold twins paints between batches. No dependency list: a render
+  // React throws away would take the change of one with it.
+  const twinsNextKey = pages
+    .filter((_, index) => !touch && drawsTwin(index))
+    .map(idOf)
+    .join("\n");
+  useEffect(() => {
+    if (touch || twinsNextRef.current?.key === twinsNextKey) return;
+    twinsNextRef.current?.cancel();
+    const mount = () => {
+      if (twinsNextRef.current !== next) return;
+      const ids = twinsNextKey ? twinsNextKey.split("\n") : [];
+      setTwinsMounted((current) =>
+        sameList(Object.keys(current), ids)
+          ? current
+          : Object.fromEntries(ids.map((id) => [id, true as const])),
+      );
+    };
+    const next = {
+      key: twinsNextKey,
+      cancel: nextAnimationFrame(() => afterUpdatesRef.current?.(mount)),
+    };
+    twinsNextRef.current = next;
+  });
+  useEffect(
+    () => () => {
+      twinsNextRef.current?.cancel();
+      twinsNextRef.current = null;
+    },
+    [],
+  );
   const bakeStarts = touch ? pages[bakeRuns] : undefined;
   const bakeStartsKey = bakeStarts?.key;
   const bakeStartsHtml = pageHtmlSource(bakeStarts?.html);
@@ -3204,16 +3926,34 @@ export function PlanCanvas({
     );
   }, [bakeStartsKey, bakeStartsHtml]);
   // Keyed by the HTML that failed: a new publish is baked again.
-  const onBakeFailed = useCallback((key: string, html: string) => {
-    setSnapshots((current) => {
-      if (current[key]?.source !== html) return current;
-      const { [key]: _failed, ...rest } = current;
-      return rest;
-    });
-    setBakeFailed((current) =>
-      current[key] === html ? current : { ...current, [key]: html },
-    );
-  }, []);
+  const onBakeFailed = useCallback(
+    (key: string, source: string) => {
+      const html = textOf(key, source);
+      setSnapshots((current) => {
+        if (current[key]?.source !== source) return current;
+        const { [key]: failed, ...rest } = current;
+        // Where the person left it is not the bake's to drop (#33435).
+        return failed?.place && html !== null
+          ? {
+              ...rest,
+              [key]: {
+                ...NOTHING_SAID,
+                html,
+                source,
+                scroll: failed.place,
+                place: failed.place,
+                useHtml: true,
+                unsaid: true,
+              },
+            }
+          : rest;
+      });
+      setBakeFailed((current) =>
+        current[key] === source ? current : { ...current, [key]: source },
+      );
+    },
+    [textOf],
+  );
 
   // #30016: a tap on a twin promotes its page and is made again in its
   // frame once that frame is ready.
@@ -3224,6 +3964,9 @@ export function PlanCanvas({
   const shownRef = useRef(active);
   shownRef.current = active;
   const tapToMake = useRef<PendingTap | null>(null);
+  /** #33435: the mouse's last click, if it was on what takes text in a page's
+   *  copy, until the next press or focus move anywhere. */
+  const typingStep = useRef<number | null>(null);
   const leftFor = useCallback((id: string) => {
     if (!shownRef.current || usedId.current === id) return false;
     const tap = tapToMake.current;
@@ -3246,28 +3989,42 @@ export function PlanCanvas({
   const tapTwin = useCallback(
     (
       id: string,
-      point: { x: number; y: number; controls?: readonly PageControlTap[] },
+      {
+        double,
+        mouse = false,
+        typing = false,
+        ...point
+      }: {
+        x: number;
+        y: number;
+        controls?: readonly PageControlTap[];
+        double?: boolean;
+        mouse?: boolean;
+        typing?: boolean;
+        keys?: PlanTapKeys;
+        on?: ClickedOn | null;
+        shot?: number;
+      },
     ) => {
       if (fingersRef.current.most > 1) return;
       cancelHover();
-      if (!touch) {
-        setPointerPages((current) =>
-          current.hovered === id && current.halo.length === 0
-            ? current
-            : { hovered: id, halo: [] },
-        );
-      }
+      if (!touch) setHoveredPage(id);
       if (touch) setPinnedId(id);
       noteUse(id);
+      const doubles = double ? { doubles: tapStep.current } : {};
       tapStep.current += 1;
+      typingStep.current = mouse && typing ? tapStep.current : null;
       setClipTops((current) => ({ ...current, [id]: point.y }));
       const page = pagesRef.current.find((each) => idOf(each) === id);
       page?.onReadAgain?.();
-      setPendingTap({
+      const at = Date.now();
+      lastTap.current = { id, at };
+      const tap: PendingTap = {
         id,
         ...point,
-        at: Date.now(),
+        at,
         step: tapStep.current,
+        ...doubles,
         ...(page
           ? {
               opens: {
@@ -3278,10 +4035,12 @@ export function PlanCanvas({
                 focused: focusedRef.current,
                 again: !!page.onReadAgain,
                 late: false,
+                mouse,
               },
             }
           : {}),
-      });
+      };
+      setPendingTap((current) => tapAfter(current, tap));
     },
     [cancelHover, touch, noteUse],
   );
@@ -3332,20 +4091,38 @@ export function PlanCanvas({
       );
   }, [active]);
   const openingStep = pendingTap?.opens ? pendingTap.step : null;
+  const leftAt = pendingTap?.opens?.left ? pendingTap.at : null;
+  useEffect(() => {
+    if (leftAt === null) return;
+    const timer = window.setTimeout(
+      () =>
+        setPendingTap((current) =>
+          current?.opens?.left && current.at === leftAt ? null : current,
+        ),
+      leftAt + PLAN_TAP_REPLAY_MS - Date.now(),
+    );
+    return () => window.clearTimeout(timer);
+  }, [leftAt]);
   useEffect(() => {
     if (openingStep === null) return;
     const timer = window.setTimeout(
       () =>
         setPendingTap((current) =>
           current?.step === openingStep && current.opens
-            ? { ...current, opens: { ...current.opens, late: true } }
+            ? {
+                ...current,
+                before: undefined,
+                opens: { ...current.opens, late: true },
+              }
             : current,
         ),
       PLAN_TAP_OPEN_MS,
     );
     const leave = () => moveOn();
+    const drop = () =>
+      setPendingTap((current) => (current?.opens ? null : current));
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) leave();
+      if (event.key === "Escape" && !event.isComposing) drop();
     };
     // Around the canvas, as in the composer over it: the page would take the
     // focus back from there.
@@ -3354,21 +4131,78 @@ export function PlanCanvas({
     };
     window.addEventListener("pointerdown", onDown, true);
     gestureBus.addEventListener("gesture", leave);
-    window.addEventListener("popstate", leave);
+    window.addEventListener("popstate", drop);
     window.addEventListener("keydown", onKey, true);
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener("pointerdown", onDown, true);
       gestureBus.removeEventListener("gesture", leave);
-      window.removeEventListener("popstate", leave);
+      window.removeEventListener("popstate", drop);
       window.removeEventListener("keydown", onKey, true);
     };
   }, [openingStep, gestureBus, moveOn]);
-  const onTapDone = useCallback(
-    (step: number) =>
-      setPendingTap((current) => (current?.step === step ? null : current)),
-    [],
-  );
+  // #33435: what is typed while such a click waits is meant for the page: it
+  // is no key of the canvas, nor of what the canvas is in (Edit's E).
+  useEffect(() => {
+    const onLeave = () => {
+      typingStep.current = null;
+    };
+    const onKey = (event: KeyboardEvent) => {
+      const tap = tapToMake.current;
+      const viewport = viewportRef.current;
+      const tab = event.key === "Tab";
+      if (
+        !tap?.opens ||
+        tap.opens.late ||
+        // A click more than the canvas keeps (`tapAfter`) is a later step.
+        tap.step > (typingStep.current ?? -1) ||
+        !shownRef.current ||
+        !viewport ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        (!tab &&
+          ((event.key.length !== 1 && !TYPING_KEYS.has(event.key)) ||
+            ownsKeys(event)))
+      )
+        return;
+      // Not what the person has gone to beside the canvas.
+      const at = event.target;
+      if (
+        at instanceof Node &&
+        !viewport.contains(at) &&
+        !at.contains(viewport)
+      )
+        return;
+      if (tab)
+        setPendingTap((current) =>
+          current?.step === tap.step ? { ...current, tabbed: true } : current,
+        );
+      // The field the canvas types in goes on from there itself.
+      if (tab && ownsKeys(event)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    window.addEventListener("pointerdown", onLeave, true);
+    window.addEventListener("focusin", onLeave, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("pointerdown", onLeave, true);
+      window.removeEventListener("focusin", onLeave, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, []);
+  // Made, or given up: the next one's turn. `all`: the ones after it go too.
+  const onTapDone = useCallback((step: number, all = false) => {
+    // At once: a key pressed before the next render is not kept for it.
+    if (tapToMake.current?.step === step) tapToMake.current = null;
+    setPendingTap((current) => {
+      if (current?.step === step) return null;
+      const at = current?.before?.findIndex((each) => each.step === step);
+      if (!current?.before || at === undefined || at < 0) return current;
+      return all ? null : { ...current, before: current.before.slice(at + 1) };
+    });
+  }, []);
   const tapAllowed = useCallback(() => fingersRef.current.most <= 1, []);
   // #33479: a tap on a page's note makes it smaller, or ends it. The second
   // tap of a double tap would be on what it covered, which the person has not
@@ -3403,12 +4237,11 @@ export function PlanCanvas({
     const timer = window.setTimeout(() => setNoteBox(null), PLAN_NOTE_TAP_MS);
     return () => window.clearTimeout(timer);
   }, [noteBox]);
-  // On a fine pointer, the page under the pointer and those within its halo
-  // (`PLAN_HOVER_HALO_PX` screen px of their edge): their frames start
-  // before the pointer reaches them. Not while a gesture moves the canvas.
+  // On a fine pointer, the page the pointer rests on. #33435: only a pointer
+  // that moves reaches for a page: one that a pan or a zoom slid under a
+  // still pointer stays a twin until the pointer moves.
   const pointerRef = useRef({ boxes, drawn, pages, frozen });
-  pointerRef.current = { boxes, drawn, pages, frozen };
-  const lastPointer = useRef<{ x: number; y: number } | null>(null);
+  pointerRef.current = { boxes, drawn, pages, frozen: frozen || moving };
   const pointAt = useCallback((clientX: number, clientY: number) => {
     const { boxes: laid, drawn: view, pages: list } = pointerRef.current;
     const rect = viewportRef.current?.getBoundingClientRect();
@@ -3416,48 +4249,68 @@ export function PlanCanvas({
       x: (clientX - (rect?.left ?? 0) - view.x) / (view.scale || 1),
       y: (clientY - (rect?.top ?? 0) - view.y) / (view.scale || 1),
     };
-    const near = pagesNearPointer(laid, point, view.scale);
-    const over = near.find((entry) => entry.distance === 0);
-    const hovered = over
-      ? (list[over.index]?.id ?? list[over.index]?.key)
-      : null;
-    const halo = near
-      .filter((entry) => entry.distance > 0)
-      .map((entry) => list[entry.index]!.id ?? list[entry.index]!.key);
-    setPointerPages((current) =>
-      current.hovered === (hovered ?? null) && sameList(current.halo, halo)
-        ? current
-        : { hovered: hovered ?? null, halo },
-    );
+    const over =
+      list[pagesNearPointer(laid, point, view.scale, 0)[0]?.index ?? -1];
+    setHoveredPage(over ? (over.id ?? over.key) : null);
   }, []);
-  const notePointer = useCallback((clientX: number, clientY: number) => {
-    lastPointer.current = { x: clientX, y: clientY };
-  }, []);
-  settlePointerRef.current = () => {
-    // The pool timer can fire before the transform settles. Hit-test the
-    // page under the pointer in the final view.
-    commitMotion(true);
-    const at = lastPointer.current;
-    if (at) pointAt(at.x, at.y);
-  };
-  const onCanvasPointerMove = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.pointerType === "touch") return;
-      const clientX = event.clientX;
-      const clientY = event.clientY;
-      lastPointer.current = { x: clientX, y: clientY };
-      if (pointerRef.current.frozen || event.buttons !== 0) {
-        cancelHover();
-        return;
-      }
-      cancelHover();
+  const restPointer = useCallback(
+    (clientX: number, clientY: number) => {
       hoverTimer.current = window.setTimeout(() => {
         hoverTimer.current = null;
         if (pointerRef.current.frozen) return;
         pointAt(clientX, clientY);
       }, PLAN_HOVER_PROMOTE_MS);
     },
-    [pointAt, cancelHover],
+    [pointAt],
+  );
+  settleMotionRef.current = () => commitMotion(true);
+  const lastMove = useRef<{ x: number; y: number } | null>(null);
+  // It went into a frame since, which hears its moves.
+  const inFrame = useRef(false);
+  const onCanvasPointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.pointerType === "touch") return;
+      const clientX = event.clientX;
+      const clientY = event.clientY;
+      // A browser can send the pointer's place again when the canvas slid
+      // under it: that is not a move. Nor is the first place it sends after a
+      // wheel over a frame, where the canvas had not heard the pointer.
+      const last = lastMove.current;
+      const same = last?.x === clientX && last.y === clientY;
+      lastMove.current = { x: clientX, y: clientY };
+      if (!same) inFrame.current = false;
+      if (pointerUnheard.current) {
+        pointerUnheard.current = false;
+        return;
+      }
+      if (slid.current && same) return;
+      slid.current = false;
+      // The rest starts over, also while a pan or a zoom settles: the next
+      // step of one cancels it (`markGesture`).
+      cancelHover();
+      if (event.buttons !== 0) return;
+      restPointer(clientX, clientY);
+    },
+    [restPointer, cancelHover],
+  );
+  // A pointer that comes to rest in a live page's frame, which hears its
+  // moves from then on, points at that page (#33435): a page live as the
+  // canvas opens is not let go under it. Not one the canvas slid under it.
+  const onCanvasPointerOver = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!(event.target instanceof HTMLIFrameElement)) return;
+      const wasInFrame = inFrame.current;
+      inFrame.current = true;
+      cancelHover();
+      const { clientX, clientY } = event;
+      const last = lastMove.current;
+      // Not heard since it went into another: where it was is not known.
+      const same = wasInFrame || (last?.x === clientX && last.y === clientY);
+      if (pointerUnheard.current || (slid.current && same)) return;
+      if (event.pointerType === "touch" || event.buttons !== 0) return;
+      restPointer(clientX, clientY);
+    },
+    [cancelHover, restPointer],
   );
   // #33478: the pages far from the view that this render leaves out of the
   // document (`leavesFarOut`), at any zoom, so that crossing 50% mounts none.
@@ -3484,7 +4337,8 @@ export function PlanCanvas({
         !leavable(page) ||
         page.pinnedLive === true ||
         livePool[index] ||
-        bakeRuns === index ||
+        bakes(index) ||
+        nextOwnFrames.includes(page.key) ||
         near[index] ||
         pageDrag?.index === index ||
         memoryOf(page).toolbarHeld ||
@@ -4034,6 +4888,7 @@ export function PlanCanvas({
     <div
       ref={viewportRef}
       data-testid="plan-canvas"
+      data-plan-canvas
       // Its sideways drags pan it: a closed phone drawer does not open from
       // one (useRailSwipe); the drawer's edge still does.
       data-rail-swipe-ignore
@@ -4055,6 +4910,17 @@ export function PlanCanvas({
               onCanvasPointerMove(event);
             }
       }
+      // #33435: a pointer that left the canvas, or went into a page's frame,
+      // rests on no page it passed.
+      onPointerLeave={
+        touch
+          ? undefined
+          : () => {
+              inFrame.current = false;
+              cancelHover();
+            }
+      }
+      onPointerOver={touch ? undefined : onCanvasPointerOver}
       onPointerUp={touch ? undefined : endDrag}
       onPointerCancel={touch ? undefined : endDrag}
       onDoubleClick={onDoubleClick}
@@ -4121,6 +4987,8 @@ export function PlanCanvas({
         // taking the next one, as the grab sheet does off a touch screen: a
         // second finger over a page is then the canvas's, and the two pinch.
         touch ? "cpc-canvas--touch" : "cpc-canvas--mouse",
+        // #33435: twins as layers of their own, only in WebKit (`canvas.css`).
+        !touch && webkit && "cpc-canvas--twin-layers",
         !touch &&
           (dragging ? "cpc-grabbing" : spaceHeld ? "cpc-grab" : undefined),
       )}
@@ -4142,6 +5010,7 @@ export function PlanCanvas({
             }
       }
     >
+      <AfterUpdates runRef={afterUpdatesRef} />
       <div
         ref={contentRef}
         data-testid="plan-canvas-content"
@@ -4191,8 +5060,10 @@ export function PlanCanvas({
               // a page being edited, whose edits live in it.
               mounted={
                 (active || page.pinnedLive === true) &&
-                (twinBacked[index]
-                  ? livePool[index] === true || bakeRuns === index
+                (twinBacked[index] || hasOwnFrame[index]
+                  ? livePool[index] === true ||
+                    bakes(index) ||
+                    nextOwnFrames.includes(page.key)
                   : waitsForHtml(page, index)
                     ? false
                     : (pageDrag?.index === index && !lowZoom) ||
@@ -4257,16 +5128,17 @@ export function PlanCanvas({
               // animation in the scaled content makes WebKit draw all of it
               // at full device resolution.
               fadeTwin={!reducedMotion && !touch}
+              undrawn={undrawn[index]}
               twin={
-                twinBacked[index] &&
-                (twinSlice[index] ||
-                  (livePool[index] && !pictureStands(index)) ||
-                  bakeRuns === index)
+                drawsTwin(index)
                   ? {
                       html: twinHtml[index]!,
                       scroll: snapshotOf(page)?.useHtml
                         ? (snapshotOf(page)?.scroll ?? null)
                         : null,
+                      shot: snapshotOf(page)?.useHtml
+                        ? snapshotOf(page)?.shot
+                        : undefined,
                     }
                   : null
               }
@@ -4287,12 +5159,19 @@ export function PlanCanvas({
               // #33476: below 50% on a touch screen, a read page with no twin
               // is a box of its paper.
               boxed={lowZoom && twinBacked[index] === true}
-              baking={twinBacked[index] === true && bakeRuns === index}
-              unfinished={unfinished(page)}
+              baking={twinBacked[index] === true && bakes(index)}
+              unfinished={touch && unfinished(page)}
+              kept={
+                touch ||
+                snapshotOf(page)?.settled === true ||
+                snapshotOf(page)?.changed === true
+              }
               // While frozen even a completed bake stays mounted. Let the
               // baker inspect its snapshot before restarting the deadline.
-              onBakeFailed={frozen ? undefined : onBakeFailed}
+              onBakeFailed={frozen || carried ? undefined : onBakeFailed}
+              moving={moving}
               onSnapshot={onSnapshot}
+              onScrolled={onScrolled}
               onLeftInUse={onLeftInUse}
               unusedFrame={touch && webkit ? unusedFrame : undefined}
               pendingTap={
@@ -4305,9 +5184,10 @@ export function PlanCanvas({
               leftFor={leftFor}
               onNoteTap={onNoteTap}
               onTwinReach={noteUse}
+              onPointerLeft={onPointerLeft}
               onTwinHover={onTwinHover}
               onFrameFocus={onFrameFocus}
-              onPointerAt={notePointer}
+              onFrameChanged={onFrameChanged}
               tapAllowed={tapAllowed}
               gestures={gestureBus}
               frameClip={(() => {
@@ -4675,6 +5555,7 @@ interface PageMemory {
   typedCheck: TypedCheck;
   /** What the person typed on its picture and no frame has had yet. */
   typedAhead: PlanTypedAhead[];
+  drawings: EarlyDrawings;
 }
 
 const newPageMemory = (
@@ -4696,6 +5577,7 @@ const newPageMemory = (
   fieldsLost: false,
   typedCheck: new TypedCheck(),
   typedAhead: [],
+  drawings: noDrawings(),
 });
 
 /** Whether a page may be out of the document: one whose HTML the canvas has,
@@ -4835,13 +5717,29 @@ function sizeFromPicture(
   );
 }
 
+/** What stands for the snapshot of a page that has said none (#33435). */
+const NOTHING_SAID: Omit<PlanDomSnapshot, "html"> = {
+  kitStates: { state: [], tab: [], panel: [], details: [] },
+  scroll: { x: 0, y: 0, inner: [] },
+  width: null,
+  height: null,
+};
+
+/** Whether a page is anywhere but at its top: drawn there, not as its picture
+ *  or its HTML has it (#33435). */
+const isScrolled = (scroll: PlanScrollState | undefined): boolean =>
+  scroll !== undefined &&
+  (scroll.x !== 0 ||
+    scroll.y !== 0 ||
+    scroll.inner.some(({ top, left }) => top !== 0 || left !== 0));
+
 /**
  * One page: its label, and its frame at the page's own size. The frame
  * takes the canvas's width until the page says it is wider, then widens to
  * that once. A page with a declared viewport (#11392) is exactly its width,
  * never widened, and exactly its height when it gives one.
  */
-function CanvasPage({
+function CanvasPageCard({
   page,
   position,
   pageScale,
@@ -4886,6 +5784,7 @@ function CanvasPage({
   toolbarKept = true,
   engine = false,
   fadeTwin = true,
+  undrawn = false,
   twin = null,
   restore = null,
   kitGroups = null,
@@ -4901,8 +5800,11 @@ function CanvasPage({
   boxed = false,
   baking = false,
   unfinished = false,
+  kept = true,
   onBakeFailed,
+  moving,
   onSnapshot,
+  onScrolled,
   onLeftInUse,
   unusedFrame,
   pendingTap = null,
@@ -4911,9 +5813,10 @@ function CanvasPage({
   leftFor = () => false,
   onNoteTap,
   onTwinReach,
+  onPointerLeft,
   onTwinHover,
   onFrameFocus,
-  onPointerAt,
+  onFrameChanged,
   tapAllowed,
   frameClip = null,
   gestures = null,
@@ -4929,15 +5832,23 @@ function CanvasPage({
   /** #30586: a twin that mounts where its "Drawing…" placeholder was fades
    *  in over it; false (reduced motion), it is drawn at once. */
   fadeTwin?: boolean;
+  /** #33435: its twin draws nothing yet (its script draws it): it shows its
+   *  placeholder until the twin, or its own frame, draws. */
+  undrawn?: boolean;
   /** #30016: its Static Twin, drawn under its frame (and in its place when
-   *  it has none): the HTML or snapshot, and the snapshot's scroll. */
+   *  it has none): the HTML or snapshot, and the snapshot's scroll and
+   *  number. */
   twin?: {
     html: string | PlanPageHtml;
     scroll: PlanScrollState | null;
+    shot?: number;
   } | null;
   /** #30016: what a new frame of this page is given back: the kit's parts,
    *  the scroll and the changed fields (#33634) its last frame had. */
-  restore?: Pick<PlanDomSnapshot, "kitStates" | "scroll" | "fields"> | null;
+  restore?: Pick<
+    PlanDomSnapshot,
+    "html" | "settled" | "look" | "kitStates" | "scroll" | "fields" | "place"
+  > | null;
   /** #30658: its state groups as its twin's HTML shows them: its strip's,
    *  until its frame says its own. */
   kitGroups?: PlanKitGroup[] | null;
@@ -4949,6 +5860,9 @@ function CanvasPage({
   /** #33476: on a touch screen, no frame of it has settled, nor been used,
    *  since its bake began. */
   unfinished?: boolean;
+  /** #33435: with a mouse, what is held of it is finished, or holds a change
+   *  of the person's: a document that takes its place is not started again. */
+  kept?: boolean;
   /** #33476: its twin asks touch WebKit for no layers (`setTwinFlat`). */
   flatTwin?: boolean;
   /** #33478: the picture it is drawn from now, or null. */
@@ -4966,6 +5880,8 @@ function CanvasPage({
    *  view, or past the cap. */
   boxed?: boolean;
   onBakeFailed?: (key: string, html: string) => void;
+  /** A pan, a zoom or a drag is moving the canvas. */
+  moving: boolean;
   unusedFrame?: MutableRefObject<string | null>;
   /** #33479: its frame went so soon after it was used that what changed in it
    *  may not have been said (`PLAN_USE_UNSAID_MS`). */
@@ -4976,16 +5892,41 @@ function CanvasPage({
     snapshot: PlanDomSnapshot,
     useHtml: boolean,
     bakeDone: boolean,
-    changed: boolean,
+    /** The person pressed, focused or changed something in its frame. */
+    used: boolean,
+    /** Its DOM, scroll or fields are not as its frame said first. */
+    differs: boolean,
+    /** Its frame says they changed something in it. */
+    saidChanged: boolean,
+    /** It draws what the page went on from before its finished copy. */
+    behind: boolean,
+  ) => void;
+  /** #33435: where the person scrolled its page to. */
+  onScrolled?: (
+    key: string,
+    source: string | null | undefined,
+    scroll: PlanScrollState,
   ) => void;
   /** #30016: a tap on its twin for its frame to make again. */
   pendingTap?: PendingTap | null;
-  onTapDone?: (step: number) => void;
+  onTapDone?: (step: number, all?: boolean) => void;
   /** #30016: its twin was tapped (one finger, not a swipe), at a point in
-   *  the page (CSS px from its top-left). */
+   *  the page (CSS px from its top-left). `double`: the second press of a
+   *  double click. `mouse`: a mouse's click. `typing`: on what takes text.
+   *  `keys`: those held in it. */
   onTwinTap?: (
     id: string,
-    point: { x: number; y: number; controls?: readonly PageControlTap[] },
+    point: {
+      x: number;
+      y: number;
+      controls?: readonly PageControlTap[];
+      double?: boolean;
+      mouse?: boolean;
+      typing?: boolean;
+      keys?: PlanTapKeys;
+      on?: ClickedOn | null;
+      shot?: number;
+    },
   ) => void;
   /** What takes the focus of its text proxy when it is let go. */
   leftFor?: (id: string) => HTMLIFrameElement | null | false;
@@ -4994,6 +5935,8 @@ function CanvasPage({
   /** #30016: its twin was reached for without a point: focused (Tab, a
    *  screen reader) or pressed with Enter or Space. */
   onTwinReach?: (id: string) => void;
+  /** #33435: the pointer left its frame, whose page had changed under it. */
+  onPointerLeft?: (id: string) => void;
   onTwinHover?: (id: string) => void;
   /** #30016: its frame's page said its window gained the focus (`true`), or
    *  its frame went (`false`). Null: that window lost it, maybe to another
@@ -5004,10 +5947,9 @@ function CanvasPage({
     focused: boolean | null,
     typing?: boolean,
   ) => void;
-  /** #30016: where the pointer is (client px of the canvas's window), from a
-   *  wheel or gesture its frame's page forwarded: the canvas hears no
-   *  pointermove of its own while the pointer is over a frame. */
-  onPointerAt?: (clientX: number, clientY: number) => void;
+  /** #33435: its frame holds what the person typed or changed
+   *  (`true`), or that frame went or has a new document (`false`). */
+  onFrameChanged?: (id: string, changed: boolean) => void;
   /** Whether a tap now is one (no second finger down on the canvas). */
   tapAllowed?: () => boolean;
   /** #30016: on a touch screen below 50%, the part of a tall page its frame
@@ -5091,8 +6033,9 @@ function CanvasPage({
   coarse?: boolean;
   /** #30590: its toolbar's height, in screen px, as drawn. */
   onToolbarSize?: (id: string, height: number) => void;
-  /** #25494: the page was clicked: its box, its label, or inside its frame. */
-  onPress?: (id: string) => void;
+  /** #25494: the page was clicked: its box, its label, or inside its frame
+   *  (then `at` is when, as its frame says it later). */
+  onPress?: (id: string, at?: number) => void;
   wheelOrigin?: MutableRefObject<WheelOrigin | null>;
   onWheel: (input: {
     deltaX: number;
@@ -5202,6 +6145,7 @@ function CanvasPage({
   // `floor` is that height; `ownHeight` the page's own last size.
   const floor = useRef<number | null>(null);
   const ownHeight = useRef<number | null>(null);
+  const ownWidth = useRef<number | null>(null);
   /** The frame is the page now, at its own size. */
   const releaseFloor = useCallback(() => {
     if (floor.current === null) return;
@@ -5280,8 +6224,22 @@ function CanvasPage({
     fallbackMs,
   ]);
   const loadReady = !backed || frameLoaded || loadFallback;
+  // #33435: with a mouse, a page the pointer only rests on stays behind its
+  // finished copy while it draws what it went on from before (its loading
+  // screen), for `BEHIND_MAX_MS` at most. One the person reaches for, or edits,
+  // does not.
+  const [behind, setBehind] = useState(false);
+  if (behind && !(mounted && twinShown)) setBehind(false);
   const showing =
-    revealed && loadReady && !awaitRestore && awaitTap === null && !baking;
+    revealed &&
+    loadReady &&
+    !awaitRestore &&
+    awaitTap === null &&
+    // Shown between two of the clicks that wait, the next one the person makes
+    // would come before the rest.
+    !(pendingTap?.before && !pendingTap.opens?.late) &&
+    !baking &&
+    (!behind || page.pinnedLive === true);
   const shownRef = useRef(showing);
   shownRef.current = showing;
   // A twin that is the page as its picture shows it.
@@ -5306,8 +6264,12 @@ function CanvasPage({
   // #30586: a page in the engine with neither twin nor frame draws its
   // title, "Drawing…" and skeleton rows on a paper a step off the canvas's
   // background, never a bare box. Its twin, once it mounts, fades in over
-  // that placeholder (`fading`), which goes once the fade is done.
-  const pending = engine && !mounted && !backed && !tapToLoad && !boxed;
+  // that placeholder (`fading`), which goes once the fade is done. #33435: so
+  // does a page whose twin draws nothing yet, under its unseen twin, which
+  // still takes a click.
+  const blankTwin = twinShown && undrawn && !showing;
+  const pending =
+    engine && !tapToLoad && (blankTwin || (!mounted && !backed && !boxed));
   const [wasPending, setWasPending] = useState(pending);
   const [fading, setFading] = useState(false);
   if (pending !== wasPending) {
@@ -5322,6 +6284,14 @@ function CanvasPage({
   }, [fading]);
   const bridgeSent = useRef(false);
   const sentTap = useRef<number | null>(null);
+  const sentTapAt = useRef(0);
+  /** #33435: its page was sent a click since it was last shown: what a click on
+   *  its copy was on may be elsewhere in it by now. */
+  const sentUnseen = useRef(false);
+  /** The last one sent, if it is made only where that is still there. */
+  const sentOn = useRef<number | null>(null);
+  /** The last click the page did not make: a second press goes with it. */
+  const missedTap = useRef<number | null>(null);
   // #30711: whether the live frame was interacted with (or mutated after its
   // first snapshot): un-interacted non-script-only pages keep `page.html` on
   // `ShadowTwin` so live→twin eviction avoids a cache miss and DOM teardown.
@@ -5330,6 +6300,70 @@ function CanvasPage({
    *  `interactedRef`, never set by what a snapshot says, nor by a click or a
    *  focus a script makes in a frame not shown. */
   const usedRef = useRef(false);
+  /** #33435: the person reached for the page in this frame, or was shown it:
+   *  it waits behind its copy no more. */
+  const wantedRef = useRef(false);
+  const wanted = useCallback(() => {
+    wantedRef.current = true;
+    setBehind(false);
+  }, []);
+  useEffect(() => {
+    if (!behind) return;
+    const timer = setTimeout(
+      () => {
+        memory.drawings.waited = true;
+        wanted();
+      },
+      Math.min(BEHIND_MAX_MS, memory.drawings.took + BEHIND_MORE_MS),
+    );
+    return () => clearTimeout(timer);
+  }, [behind, wanted, memory]);
+  // #33435: a page that changed after it settled is asked for its DOM, once
+  // the canvas holds still: a copy made in a pan or a zoom would hold it up.
+  const [later, setLater] = useState<number | null>(null);
+  const laterWait = useRef(LATER_MS);
+  // Not while the pointer is in its frame: what it draws then can be a hover's.
+  const pointed = useRef(false);
+  const laterHeld = useRef(false);
+  const stirred = useRef(false);
+  const leftAt = useRef(-Infinity);
+  const onPointerLeftRef = useRef(onPointerLeft);
+  onPointerLeftRef.current = onPointerLeft;
+  // Its page changed under the pointer, or right after it left.
+  const stir = useCallback(() => {
+    if (pointed.current) stirred.current = true;
+    else if (Date.now() - leftAt.current < LEAVING_MS)
+      onPointerLeftRef.current?.(pressIdRef.current);
+  }, []);
+  const onFramePointer = useCallback(
+    (event: PointerEvent) => {
+      pointed.current = event.type === "pointerenter";
+      if (pointed.current) return;
+      leftAt.current = Date.now();
+      laterWait.current = LATER_MS;
+      if (laterHeld.current) setLater(LATER_MS);
+      if (stirred.current) stir();
+      laterHeld.current = stirred.current = false;
+    },
+    [stir],
+  );
+  useEffect(() => {
+    if (later === null || moving) return;
+    const timer = setTimeout(() => {
+      setLater(null);
+      const target = frameRef.current?.contentWindow;
+      target?.postMessage(
+        planCapture(!!unusedFrame && !bakingRef.current, !coarse),
+        "*",
+      );
+    }, later);
+    return () => clearTimeout(timer);
+  }, [later, moving, unusedFrame, coarse]);
+  /** #33435: the person pressed in this frame: what it draws from then on may
+   *  be its answer, however late. */
+  const pressed = useRef(false);
+  /** #33435: the page in this frame says the person changed something in it. */
+  const changedRef = useRef(false);
   /** #33479: when it was last used live, unless it has said since what the
    *  use changed. */
   const lastUseRef = useRef(0);
@@ -5340,6 +6374,18 @@ function CanvasPage({
   engineRef.current = engine;
   const restoreRef = useRef(restore);
   restoreRef.current = restore;
+  // #33435: the page's early drawings, if its copy is finished: none of them.
+  const earlyOfCopy = useCallback(() => {
+    const { of, early } = memory.drawings;
+    const copy = restoreRef.current;
+    return !coarse &&
+      early.length > 0 &&
+      of === sizedHtmlKey(htmlRef.current) &&
+      copy?.settled &&
+      !early.includes(drawingKey(copy))
+      ? early
+      : [];
+  }, [memory, coarse]);
   const clipRef = useRef(frameClip);
   clipRef.current = frameClip;
   // #30016: whose scroll the frame's window holds. While its page is
@@ -5372,14 +6418,40 @@ function CanvasPage({
   onTapDoneRef.current = onTapDone;
   const onSnapshotRef = useRef(onSnapshot);
   onSnapshotRef.current = onSnapshot;
+  // #33435: where its page said the person scrolled it to, given to the canvas
+  // once it stops, or as its frame goes: not at every step of a scroll.
+  const onScrolledRef = useRef(onScrolled);
+  onScrolledRef.current = onScrolled;
+  const scrolledPage = useRef<{
+    key: string;
+    source: string | null | undefined;
+    scroll: PlanScrollState;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+  const giveScroll = useCallback((give = true) => {
+    const said = scrolledPage.current;
+    if (!said) return;
+    scrolledPage.current = null;
+    clearTimeout(said.timer);
+    // Not that of the HTML it had before it was published again.
+    if (give && said.source === pageHtmlSource(htmlRef.current))
+      onScrolledRef.current?.(said.key, said.source, said.scroll);
+  }, []);
   const onLeftInUseRef = useRef(onLeftInUse);
   onLeftInUseRef.current = onLeftInUse;
   const onFrameFocusRef = useRef(onFrameFocus);
   onFrameFocusRef.current = onFrameFocus;
-  const onPointerAtRef = useRef(onPointerAt);
-  onPointerAtRef.current = onPointerAt;
+  const onFrameChangedRef = useRef(onFrameChanged);
+  onFrameChangedRef.current = onFrameChanged;
   const bakingRef = useRef(baking);
   bakingRef.current = baking;
+  /** The documents heard starting in this frame. The first may be heard after
+   *  the frame's own load, once it was started. */
+  const documentsRef = useRef(0);
+  /** This frame's page loaded itself again and was started again. */
+  const againRef = useRef(false);
+  const keptRef = useRef(kept);
+  keptRef.current = kept;
   const unfinishedRef = useRef(unfinished);
   unfinishedRef.current = unfinished;
   // Invalidate a due deadline in the message handler itself, before React
@@ -5389,6 +6461,8 @@ function CanvasPage({
   const [bakeHeard, setBakeHeard] = useState(0);
   const pressIdRef = useRef(pressId);
   pressIdRef.current = pressId;
+  const undrawnRef = useRef(undrawn);
+  undrawnRef.current = undrawn;
   const htmlRef = useRef(page.html);
   const sourceRef = useRef(source);
   // The canvas width at which a frame of this page's HTML last said its
@@ -5402,6 +6476,7 @@ function CanvasPage({
     frameSizedAt.current = frameSizeHeld(memory, page.html);
     interactedRef.current = false;
     usedRef.current = false;
+    changedRef.current = false;
     firstSnapshotRef.current = null;
   }
   const twinStandsInRef = useRef(false);
@@ -5434,7 +6509,11 @@ function CanvasPage({
     // A Tab moved it to another field: said to the frame as after a tap.
     onRestart: () => readyProxy(),
     // The person types on: the frame's fields are no longer what it held.
-    onGive: () => memory.typedCheck.cancel(),
+    onGive: (before) => {
+      memory.typedCheck.cancel();
+      // Typed after a click that was given up: the page answers it unseen.
+      if (before && !showing) sentUnseen.current = true;
+    },
     leftFor: () => leftFor(pressIdRef.current),
   });
   const proxyRef = useRef(proxy);
@@ -5459,21 +6538,47 @@ function CanvasPage({
   const readyProxy = useCallback(() => {
     if (!bridgeSent.current || !frameRef.current?.contentWindow) return;
     const tap = pendingTapRef.current;
+    // What was typed between two clicks goes in between them (`sendTap`).
+    if (tap?.before?.length) return;
     proxyRef.current.bridgeReady({
       pendingTap: tap,
       replayed: tap === null || sentTap.current === tap.step,
     });
   }, []);
+  // The person has gone on from its field, by a Tab or a click after it that is
+  // not made: the page leaves it, before the click after it is let go.
+  const endTap = useCallback((step: number, all: boolean) => {
+    const last = pendingTapRef.current;
+    if (
+      (last?.step === step && last.tabbed) ||
+      last?.before?.some((tap) => tap.step === step && (all || tap.tabbed))
+    )
+      frameRef.current?.contentWindow?.postMessage(
+        { type: "cp-plan-leave-field" },
+        "*",
+      );
+    onTapDoneRef.current?.(step, all);
+  }, []);
   const sendTap = useCallback(() => {
     const target = frameRef.current?.contentWindow;
-    const tap = pendingTapRef.current;
-    if (!target || !bridgeSent.current || !tap || sentTap.current === tap.step)
+    const newest = pendingTapRef.current;
+    if (!target || !bridgeSent.current || !newest) return;
+    const [first = newest, second = newest] = newest.before ?? [];
+    // The first press of a double click goes with the second, if it can.
+    const tap =
+      second.doubles === first.step && sentTap.current !== first.step
+        ? second
+        : first;
+    if (sentTap.current === tap.step) return;
+    if (tap.doubles !== undefined && tap.doubles === missedTap.current) {
+      onTapDoneRef.current?.(tap.step);
       return;
+    }
     const waited = Date.now() - tap.at;
     // Of several taps on a picture one is made: none after one just sent.
     const lost = tap.opens
       ? tap.opens.late ||
-        waited > PLAN_TAP_OPEN_MS ||
+        waited > (tap.opens.left ? PLAN_TAP_REPLAY_MS : PLAN_TAP_OPEN_MS) ||
         (!!tap.controls && awaitTapRef.current !== null)
       : waited > PLAN_TAP_REPLAY_MS;
     if (lost) {
@@ -5481,18 +6586,94 @@ function CanvasPage({
       onTapDoneRef.current?.(tap.step);
       return;
     }
+    // The first click of a double click is made with it, unless this frame
+    // was sent it already.
+    const clicks =
+      tap.doubles === undefined
+        ? undefined
+        : sentTap.current === tap.doubles
+          ? 1
+          : 2;
     sentTap.current = tap.step;
+    sentTapAt.current = tap.at;
     // What was typed goes in before the press, which may send it.
-    proxyRef.current.flush(tap.controls, tap.at);
+    proxyRef.current.flush(
+      tap.controls,
+      tap.at,
+      tap === newest ? undefined : tap.at,
+    );
+    // Nor does a mouse's click take the focus back from around the canvas,
+    // as from the composer the person types in by now (#33435). (What the
+    // canvas is in, as a dialog, is not around it.)
+    const focused = document.activeElement;
+    const typesElsewhere =
+      !!tap.opens?.mouse &&
+      !!focused &&
+      !focused.contains(frameRef.current) &&
+      !focused.closest("[data-plan-canvas]");
+    // The second press of a double click goes where the first went, as in a
+    // page that is shown.
+    const { on, ...at } = tap;
+    const checked = sentUnseen.current && !!tap.opens?.mouse && clicks !== 1;
+    sentUnseen.current = true;
+    sentOn.current = checked ? tap.step : null;
     target.postMessage(
-      planReplayTap(tap, tap.step, !proxyRef.current.isActive()),
+      planReplayTap(
+        checked
+          ? {
+              ...at,
+              on: on ?? {
+                own: "",
+                off: false,
+                ticked: false,
+                around: "",
+                which: "",
+                among: "",
+              },
+            }
+          : at,
+        tap.step,
+        !proxyRef.current.isActive() && !typesElsewhere,
+        clicks,
+      ),
       "*",
     );
     interactedRef.current = true;
     usedRef.current = true;
     memory.typedCheck.cancel();
+    pressed.current = true;
+    wanted();
     setAwaitTap(tap.step);
-  }, [memory]);
+  }, [memory, wanted]);
+  // The document its clicks were sent to is gone: none is made in the next one,
+  // neither again nor for the first time (#33435).
+  const dropSentTaps = () => {
+    sentUnseen.current = false;
+    missedTap.current = sentTap.current;
+    const tap = pendingTapRef.current;
+    if (
+      tap?.opens?.mouse &&
+      sentTap.current !== null &&
+      (tap.before || sentTap.current === tap.step)
+    )
+      onTapDoneRef.current?.(tap.step);
+  };
+  // The HTML what the frame says is of: a `srcdoc` frame's is the one its bridge
+  // was started with, until the one published since has loaded in it.
+  const saidOf = () =>
+    frameRef.current?.hasAttribute("srcdoc")
+      ? bridgedHtml.current
+      : htmlRef.current;
+  // Published again in the same frame: a new page, asked anew (#33435).
+  const startAnew = useCallback(() => {
+    if (
+      !frameRef.current?.hasAttribute("srcdoc") ||
+      pageHtmlSource(bridgedHtml.current) === pageHtmlSource(htmlRef.current)
+    )
+      return;
+    bridgeSent.current = false;
+    restoresOut.current = 0;
+  }, []);
   // Once its bridge is heard (its first size, or its load), the frame is
   // asked for its DOM, given back its state, then its tap.
   const startBridge = useCallback(() => {
@@ -5508,7 +6689,8 @@ function CanvasPage({
     // Before it is asked for its DOM: the first one it says would otherwise be
     // that of a page nobody used, and replace all this (#33634).
     if (saved || clip || fields) {
-      const scroll = saved?.scroll ?? { x: 0, y: 0, inner: [] };
+      const scroll = (!clip && saved?.place) ||
+        saved?.scroll || { x: 0, y: 0, inner: [] };
       if (clip) clipOwnsScroll.current = true;
       restoresOut.current += 1;
       target.postMessage(
@@ -5516,16 +6698,23 @@ function CanvasPage({
           kitStates: saved?.kitStates ?? EMPTY_KIT_STATES,
           scroll: clip ? { ...scroll, y: clip.top } : scroll,
           fields,
+          keep: !clip && !!saved?.place,
         }),
         "*",
       );
       if (fields) memory.typedCheck.gaveBack();
       setAwaitRestore(true);
     }
-    target.postMessage(planCapture(!!unusedFrame && !bakingRef.current), "*");
+    // Until it says what it draws.
+    if (!bakingRef.current && !wantedRef.current && earlyOfCopy().length > 0)
+      setBehind(true);
+    target.postMessage(
+      planCapture(!!unusedFrame && !bakingRef.current, !coarse),
+      "*",
+    );
     sendTap();
     readyProxy();
-  }, [sendTap, readyProxy, unusedFrame, memory]);
+  }, [sendTap, readyProxy, unusedFrame, memory, earlyOfCopy, coarse]);
   // A clipped frame moved to the part of the page tapped scrolls there; a
   // frame no longer clipped (zoomed past the clip, or a larger budget) has
   // its page scrolled back, at once, to where it was before it went live.
@@ -5552,14 +6741,17 @@ function CanvasPage({
     readyProxy();
   }, [pendingTap, sendTap, readyProxy]);
   useEffect(() => {
+    if (showing && !pendingTap) sentUnseen.current = false;
+  }, [showing, pendingTap]);
+  useEffect(() => {
     if (!awaitRestore && awaitTap === null) return;
     const timer = setTimeout(() => {
       setAwaitRestore(false);
       setAwaitTap(null);
-      if (awaitTap !== null) onTapDoneRef.current?.(awaitTap);
+      if (awaitTap !== null) endTap(awaitTap, true);
     }, PLAN_TAP_REPLAY_MS);
     return () => clearTimeout(timer);
-  }, [awaitRestore, awaitTap]);
+  }, [awaitRestore, awaitTap, endTap]);
   // #33479: what a page says of itself: that a tap on it is opening it, or
   // that it could not be opened. One drawn from its HTML is mostly live before
   // that could be read (#33904), and once slow has its own note.
@@ -5676,6 +6868,32 @@ function CanvasPage({
         proxyRef.current.frameUsed();
         return;
       }
+      if (message.type === "changed") {
+        // Each document says it is not, as it starts.
+        if (!message.changed) {
+          // The first one's word can come after its frame loaded, and the taps
+          // sent then are its own.
+          if (documentsRef.current > 0) dropSentTaps();
+          startAnew();
+          // One that loads itself again before it ever finished is started
+          // again, or it would never say it has (#33435). Once: one that goes
+          // on doing so would hold up the others' preparing.
+          documentsRef.current += 1;
+          if (
+            documentsRef.current > 1 &&
+            bridgeSent.current &&
+            !keptRef.current &&
+            !againRef.current
+          ) {
+            againRef.current = true;
+            bridgeSent.current = false;
+            restoresOut.current = 0;
+          }
+        }
+        changedRef.current = message.changed;
+        onFrameChangedRef.current?.(pressId, message.changed);
+        return;
+      }
       if (message.type === "focus-page") {
         onFocusPage(message.page);
         return;
@@ -5692,8 +6910,16 @@ function CanvasPage({
       ) {
         interactedRef.current = true;
         lastUseRef.current = Date.now();
+        pressed.current = true;
         proxyRef.current.frameUsed();
-        if (message.type === "press") onPressRef.current?.(pressId);
+        if (message.type === "press") {
+          setKeyRing(null);
+          // The click of a tap made again there is as old as that tap.
+          onPressRef.current?.(
+            pressId,
+            awaitTapRef.current === null ? message.at : sentTapAt.current,
+          );
+        }
         // Used, in a frame the person sees: the frame is the page now, at
         // its own size. (A replayed tap's press comes before its frame is
         // shown: the floor stays until the frame's own size reaches it.)
@@ -5704,22 +6930,60 @@ function CanvasPage({
         }
         return;
       }
+      if (message.type === "later") {
+        if (coarse) return;
+        stir();
+        if (pointed.current) {
+          laterHeld.current = true;
+          return;
+        }
+        setLater(laterWait.current);
+        laterWait.current = Math.min(laterWait.current * 2, LATER_MAX_MS);
+        return;
+      }
       if (message.type === "fields-lost") {
+        setBehind(false);
         memory.fields = null;
         memory.fieldsLost = true;
         memory.typedCheck.cannotSay();
         return;
       }
+      if (message.type === "scrolled") {
+        if (!engineRef.current || bakingRef.current) return;
+        giveScroll(false);
+        if (unusedFrame) unusedFrame.current = null;
+        const y = clipOwnsScroll.current ? ownScroll().y : message.scroll.y;
+        scrolledPage.current = {
+          key: page.key,
+          source: pageHtmlSource(saidOf()),
+          // No further than the page it said the size of is wide or tall.
+          scroll: {
+            ...message.scroll,
+            x: Math.max(
+              -(ownWidth.current ?? Infinity),
+              Math.min(message.scroll.x, ownWidth.current ?? Infinity),
+            ),
+            y: Math.min(y, ownHeight.current ?? Infinity),
+          },
+          timer: setTimeout(() => giveScroll(), PLAN_SCROLL_GIVEN_MS),
+        };
+        return;
+      }
       if (message.type === "dom-snapshot") {
+        // The page before this one, in the frame it was published again in.
+        if (pageHtmlSource(saidOf()) !== pageHtmlSource(htmlRef.current))
+          return;
+        // It says the scroll too: the person's, when one was still to be given.
+        const scrolledByThem =
+          scrolledPage.current?.source === pageHtmlSource(htmlRef.current);
+        giveScroll(false);
         // Said while the clip owns the frame's scroll (above): the twin
         // around it, and the frame once let go, keep the page's own scroll.
         if (engineRef.current) {
           const effectiveScroll = clipOwnsScroll.current
             ? { ...message.scroll, y: ownScroll().y }
             : message.scroll;
-          const fieldsOf = frameRef.current?.hasAttribute("srcdoc")
-            ? bridgedHtml.current
-            : htmlRef.current;
+          const fieldsOf = saidOf();
           const { fields, ...said } = message;
           const snapshot = {
             ...said,
@@ -5728,6 +6992,10 @@ function CanvasPage({
               pageHtmlSource(fieldsOf) === pageHtmlSource(htmlRef.current) && {
                 fields,
               }),
+            // A clipped frame's place is the clip's: the page keeps its own.
+            place:
+              (clipOwnsScroll.current ? undefined : said.place) ??
+              (scrolledByThem ? effectiveScroll : undefined),
           };
           const kitKey = JSON.stringify(message.kitStates);
           const first = firstSnapshotRef.current;
@@ -5738,13 +7006,30 @@ function CanvasPage({
               kitStates: kitKey,
               html: message.html,
             };
-          const hasScroll =
-            effectiveScroll.x !== 0 ||
-            effectiveScroll.y !== 0 ||
-            effectiveScroll.inner.length > 0;
-          if (kitChanged || hasScroll || snapshot.fields)
-            interactedRef.current = true;
+          const hasScroll = isScrolled(effectiveScroll);
+          if (kitChanged || snapshot.fields) interactedRef.current = true;
           const sourceHtml = htmlRef.current;
+          let isBehind = false;
+          if (!coarse) {
+            const drawing = drawingKey(message);
+            const of = sizedHtmlKey(sourceHtml);
+            if (memory.drawings.of !== of) memory.drawings = noDrawings(of);
+            else if (first === null) endDrawings(memory.drawings);
+            // One that looks like its copy is not behind it: a tooltip that
+            // was closed can leave something hidden there.
+            isBehind =
+              earlyOfCopy().includes(drawing) &&
+              (message.look === undefined ||
+                message.look !== restoreRef.current?.look);
+            if ((memory.drawings.drawn.at(-1) ?? drawing) !== drawing) stir();
+            noteDrawing(
+              memory.drawings,
+              drawing,
+              !changedRef.current && !kitChanged && !pressed.current,
+            );
+          }
+          if (shownRef.current) wantedRef.current = true;
+          if (!wantedRef.current && !bakingRef.current) setBehind(isBehind);
           memory.fieldsLost = false;
           memory.fields =
             fields && hasPageHtml(fieldsOf)
@@ -5756,17 +7041,22 @@ function CanvasPage({
           });
           const scriptOnly =
             hasPageHtml(sourceHtml) && scriptOnlyOf(sourceHtml);
+          // #33435: nor does its HTML stand for a page still not drawn (an
+          // empty chart): what its frame says does.
           const useHtml =
             sourceHtml === null ||
             scriptOnly ||
+            undrawnRef.current ||
             bakingRef.current ||
             interactedRef.current ||
+            hasScroll ||
             htmlChanged;
           if (unusedFrame && !bakingRef.current) {
             unusedFrame.current =
               snapshot.settled &&
               snapshot.animationFree &&
               !interactedRef.current &&
+              !hasScroll &&
               !htmlChanged
                 ? pageSizeKey(page.key, pageRef.current.viewport)
                 : null;
@@ -5777,15 +7067,16 @@ function CanvasPage({
             snapshot,
             useHtml,
             snapshot.settled || usedRef.current,
-            // Used, and not as it was before: a page only looked at goes
-            // back to its picture (#33479). One given back what was typed in
-            // it says that from the start.
-            !bakingRef.current &&
-              interactedRef.current &&
-              (kitChanged ||
-                htmlChanged ||
-                hasScroll ||
-                snapshot.fields !== undefined),
+            !bakingRef.current && interactedRef.current,
+            // Not as it was before: a page only looked at goes back to its
+            // picture (#33479). One given back what was typed in it says that
+            // from the start.
+            kitChanged ||
+              htmlChanged ||
+              hasScroll ||
+              snapshot.fields !== undefined,
+            !bakingRef.current && changedRef.current,
+            isBehind,
           );
           // #33476: the size an unfinished page's box is held at may be one
           // said while it was loading, by a frame let go since. Once a frame
@@ -5814,7 +7105,13 @@ function CanvasPage({
           });
         return;
       }
+      if (message.type === "focus-within") {
+        setKeyRing(null);
+        return;
+      }
       if (message.type === "focus") {
+        const here = message.focused;
+        setKeyRing((ring) => ring && (here ? "on" : "away"));
         if (message.focused) {
           interactedRef.current = true;
           if (shownRef.current) {
@@ -5833,7 +7130,9 @@ function CanvasPage({
         // pages tapped one after another are not left in doubt.
         lastUseRef.current = 0;
         setAwaitTap((current) => (current === message.step ? null : current));
-        onTapDoneRef.current?.(message.step);
+        if (!message.hit) missedTap.current = message.step;
+        // Nothing the person saw is there: the clicks after it go too.
+        endTap(message.step, !message.hit && sentOn.current === message.step);
         return;
       }
       if (message.type === "size") {
@@ -5850,6 +7149,7 @@ function CanvasPage({
         memory.sizedBy = "frame";
         startBridge();
         ownHeight.current = message.height;
+        ownWidth.current = message.width;
         if (floor.current !== null && message.height >= floor.current)
           floor.current = null;
         const least = floor.current;
@@ -5887,11 +7187,6 @@ function CanvasPage({
           y: start.y + ((at.y - now.y) * start.scale) / now.scale,
         };
       }
-      if (message.type !== "pinch")
-        onPointerAtRef.current?.(
-          clientX + point.x - at.x,
-          clientY + point.y - at.y,
-        );
       if (message.type === "pinch") {
         // The page measured this step in the frame as it is drawn now: it
         // says no step until it hears the last was drawn (below). A late one
@@ -5964,8 +7259,12 @@ function CanvasPage({
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, [
+    endTap,
     wheelOrigin,
     onWheel,
+    earlyOfCopy,
+    stir,
+    coarse,
     onGesture,
     onPinch,
     viewportPoint,
@@ -5975,6 +7274,7 @@ function CanvasPage({
     unusedFrame,
     startBridge,
     memory,
+    giveScroll,
   ]);
 
   // #30016: the Baker's frame gives up once its page has had `fallbackMs`
@@ -6045,15 +7345,18 @@ function CanvasPage({
       if (frame !== frameRef.current) {
         if (frame && unusedFrame && !bakingRef.current)
           unusedFrame.current = null;
+        giveScroll();
         latchedPress.current = null;
         bridgeSent.current = false;
         if (frame && engineRef.current)
           memory.typedCheck.frameStarts(() => sizedHtmlKey(htmlRef.current));
         else memory.typedCheck.cancel();
+        dropSentTaps();
         sentTap.current = null;
         clipOwnsScroll.current = false;
         restoresOut.current = 0;
         ownHeight.current = null;
+        ownWidth.current = null;
         if (
           !bakingRef.current &&
           interactedRef.current &&
@@ -6062,6 +7365,18 @@ function CanvasPage({
           onLeftInUseRef.current?.(pageRef.current.key);
         interactedRef.current = false;
         usedRef.current = false;
+        changedRef.current = false;
+        if (!frame) wantedRef.current = false;
+        endDrawings(memory.drawings);
+        for (const type of ["pointerenter", "pointerleave"] as const)
+          frame?.addEventListener(type, onFramePointer);
+        pointed.current = laterHeld.current = stirred.current = false;
+        leftAt.current = -Infinity;
+        pressed.current = false;
+        laterWait.current = LATER_MS;
+        setLater(null);
+        documentsRef.current = 0;
+        againRef.current = false;
         firstSnapshotRef.current = null;
         const current = stateRef.current;
         floor.current =
@@ -6070,7 +7385,9 @@ function CanvasPage({
             : null;
         // A frame that goes holds no focus, and ends its proxy.
         if (frameRef.current) {
+          setKeyRing(null);
           onFrameFocusRef.current?.(pressIdRef.current, false);
+          onFrameChangedRef.current?.(pressIdRef.current, false);
           proxyRef.current.frameGone();
         }
       }
@@ -6082,12 +7399,13 @@ function CanvasPage({
         setFrameKitGroups(null);
       }
     },
-    [unusedFrame, memory],
+    [unusedFrame, giveScroll, memory, onFramePointer],
   );
   const onFrameLoad = useCallback(() => {
     latchedPress.current = null;
     setRevealed(true);
     setFrameLoaded(true);
+    startAnew();
     startBridge();
     // A page loaded anew has a bridge of its own to hear from (#14205).
     // (What was taken stays: its wheel's message may still be on its way.)
@@ -6171,7 +7489,13 @@ function CanvasPage({
     top: number;
     left: number;
     spoiled: boolean;
+    mouse: boolean;
+    /** What a mouse went down on, where it was read then. */
+    on?: ClickedOn | null;
   } | null>(null);
+  // #33435: where the box was when a mouse last clicked on the twin: a second
+  // press there may be a double click.
+  const twinClicked = useRef<{ top: number; left: number } | null>(null);
   const onTwinTapRef = useRef(onTwinTap);
   onTwinTapRef.current = onTwinTap;
   // When a pointer last went down or up on the twin: the focus a press
@@ -6222,9 +7546,77 @@ function CanvasPage({
         top: box.top,
         left: box.left,
         spoiled: false,
+        mouse: event.pointerType === "mouse",
+        // Read now (#33435): the press takes the focus from a field in the
+        // copy, which may then be drawn again before the button is up. Only
+        // after a click or typing the page answers unseen: it takes a while on
+        // a large page, and each pan begins with a press.
+        on:
+          event.pointerType === "mouse" &&
+          (sentUnseen.current ||
+            !!pendingTapRef.current ||
+            proxyRef.current.isActive() ||
+            proxyRef.current.isWaiting()) &&
+          event.currentTarget !== pictureHostRef.current
+            ? clickedOn(
+                twinElementAt(
+                  event.currentTarget,
+                  event.clientX,
+                  event.clientY,
+                ),
+              )
+            : undefined,
       };
     },
+    // Scrolled between its two presses, it is no double click.
+    onWheelCapture: () => {
+      twinClicked.current = null;
+    },
+    // The second press of a double click, as the browser counts them (the
+    // person's own setting), is sent as one, at the press: the frame can be
+    // shown before the button is up, and the page then gets neither its click
+    // nor its double click (#33435). A field, a link to another page and a
+    // picture take it as two taps.
+    onMouseDown: (event: ReactMouseEvent<HTMLDivElement>) => {
+      const first = twinClicked.current;
+      twinClicked.current = null;
+      const down = twinTap.current;
+      if (
+        !first ||
+        !down?.mouse ||
+        down.spoiled ||
+        event.button !== 0 ||
+        event.detail !== 2 ||
+        Math.abs(down.top - first.top) > 4 ||
+        Math.abs(down.left - first.left) > 4 ||
+        proxyRef.current.isActive() ||
+        tapAllowed?.() === false
+      )
+        return;
+      const host = event.currentTarget;
+      const hit = twinElementAt(host, event.clientX, event.clientY);
+      const href = hit && closestOwn(hit, "a[href]")?.getAttribute("href");
+      if (twinTextControl(hit) || href?.startsWith("#cp-page:")) return;
+      twinTap.current = null;
+      const box = host.getBoundingClientRect();
+      const ratio =
+        box.width > 0 && host.offsetWidth > 0
+          ? box.width / host.offsetWidth
+          : scale || 1;
+      setReachedFor(true);
+      onTwinTapRef.current?.(pressId, {
+        x: (event.clientX - box.left) / ratio + (twin?.scroll?.x ?? 0),
+        y: (event.clientY - box.top) / ratio + (twin?.scroll?.y ?? 0),
+        double: true,
+        mouse: true,
+        typing: takesTyping(hit),
+        keys: tapKeys(event),
+        on: clickedOn(hit),
+        shot: twinShot(host),
+      });
+    },
     onPointerUp: (event: ReactPointerEvent<HTMLDivElement>) => {
+      const pressed = twinTap.current?.on;
       const box = tapEnds(event);
       if (!box) return;
       const host = event.currentTarget;
@@ -6248,7 +7640,7 @@ function CanvasPage({
         box.width > 0 && laidWidth > 0 ? box.width / laidWidth : scale || 1;
       // #30096: a text field takes the focus here, inside the tap, so the
       // keyboard opens; the page is promoted as for any tap.
-      const control = proxyRef.current.isActive() ? null : twinTextControl(hit);
+      const control = proxyRef.current.isTaking() ? null : twinTextControl(hit);
       if (control)
         proxyRef.current.start(control, event.clientX, pendingTapRef.current);
       const point = {
@@ -6293,11 +7685,23 @@ function CanvasPage({
           layer.style.transform = "";
       }
       setReachedFor(true);
+      if (event.pointerType === "mouse" && !onPicture)
+        twinClicked.current = { top: box.top, left: box.left };
       onTwinTapRef.current?.(pressId, {
-        x: point.x,
+        x: point.x + (onPicture ? 0 : (twin?.scroll?.x ?? 0)),
         y: point.y + (onPicture ? 0 : (twin?.scroll?.y ?? 0)),
         // The live page may be laid out differently: found there by name.
-        ...(onPicture ? { controls } : {}),
+        ...(onPicture ? { controls } : { shot: twinShot(host) }),
+        mouse: event.pointerType === "mouse",
+        typing: onPicture ? field !== null : takesTyping(hit),
+        ...(event.pointerType === "mouse"
+          ? {
+              keys: tapKeys(event),
+              ...(onPicture
+                ? {}
+                : { on: pressed === undefined ? clickedOn(hit) : pressed }),
+            }
+          : {}),
       });
     },
     onPointerCancel: () => {
@@ -6314,6 +7718,7 @@ function CanvasPage({
   const noteRefusedAt = useRef(-Infinity);
   const noteHandlers = {
     ...twinHandlers,
+    onMouseDown: undefined,
     onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
       noteRefusedAt.current = -Infinity;
       twinHandlers.onPointerDown(event);
@@ -6363,7 +7768,7 @@ function CanvasPage({
               if (Math.abs(box.top - top) + Math.abs(box.left - left) > 1)
                 wait(box.top, box.left);
               else onTwinHoverRef.current?.(pressIdRef.current);
-            }, PLAN_HOVER_PROMOTE_MS);
+            }, PLAN_TOUCH_HOVER_PROMOTE_MS);
           };
           const box = host.getBoundingClientRect();
           wait(box.top, box.left);
@@ -6397,6 +7802,20 @@ function CanvasPage({
   const hiddenClip =
     textProxyWanted && twinStandsIn && !lifted ? "inset(50%)" : undefined;
   const twinHostRef = useRef<HTMLDivElement | null>(null);
+  // #33435: the keyboard's focus went from its twin to its frame, where
+  // nothing has it yet: the box keeps the ring until something does, and
+  // drops it while the focus is away from the frame.
+  const [keyRing, setKeyRing] = useState<"on" | "away" | null>(null);
+  // Seen here too: a page need not say that the focus left it.
+  useEffect(() => {
+    if (keyRing === null) return;
+    const onFocusIn = (event: FocusEvent) => {
+      const here = event.target === frameRef.current;
+      setKeyRing((ring) => ring && (here ? "on" : "away"));
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, [keyRing]);
   // #33476: the colour its twin last painted behind the page, for the box
   // that stands in for it (`boxed`).
   const paperSeen = useRef(memory.paper);
@@ -6415,6 +7834,7 @@ function CanvasPage({
   const reachTwin = () => {
     tapLost.current = false;
     setReachedFor(true);
+    wanted();
     onTwinReachRef.current?.(pressId);
   };
   const twinAccess = twinStandsIn
@@ -6454,8 +7874,10 @@ function CanvasPage({
       document.activeElement === host &&
       !tapLost.current &&
       !proxyRef.current.isActive()
-    )
+    ) {
+      setKeyRing(host.matches(":focus-visible") ? "on" : null);
       frameRef.current?.focus();
+    }
   }, [showing, mounted]);
 
   const frame = (
@@ -6522,6 +7944,14 @@ function CanvasPage({
   const twinCovered =
     wantTwinCovered &&
     (typeof requestAnimationFrame !== "function" || twinCoveredReady);
+  // #33435: on Linux, hidden, it also gives up its layer (`unlayered`), but
+  // never while the canvas moves: a page that went live just before a zoom
+  // keeps it to the zoom's end. Not on macOS, where the hidden layer costs a
+  // zoom nothing and dropping it makes the page pause as it goes live.
+  const [twinUnlayered, setTwinUnlayered] = useState(false);
+  const unlayered =
+    twinCovered && (twinUnlayered || (!moving && isLinuxWebKit()));
+  if (unlayered !== twinUnlayered) setTwinUnlayered(unlayered);
 
   // #34790: a page about to go live is drawn from the size under its largest
   // until its frame covers it, and under the frame too. One already drawn from
@@ -6647,6 +8077,7 @@ function CanvasPage({
         );
       }}
       data-linked={linked || undefined}
+      data-key-ring={(keyRing === "on" && showing) || undefined}
       // `cpc-bg-background`: the box is drawn in the canvas's background
       // colour (`--cpc-background`), under its frame until that draws.
       className={cx(
@@ -6744,19 +8175,24 @@ function CanvasPage({
           // a frame swapped over it later is not faded (as before).
           data-fade-in={fading || undefined}
           style={
-            fading
-              ? { animation: `cpc-fade-in ${PLAN_TWIN_FADE_MS}ms ease-out` }
-              : undefined
+            blankTwin
+              ? { opacity: 0 }
+              : fading
+                ? { animation: `cpc-fade-in ${PLAN_TWIN_FADE_MS}ms ease-out` }
+                : undefined
           }
           paper={page.paper?.backgroundColor}
           width={width}
           height={height}
           referenceHeight={viewport?.height ?? twinReference}
+          screenHeight={viewport?.height}
           // Hidden only where its shown frame covers all of it: not while
           // its proxy field shows through the frame's hole (#30096).
           covered={twinCovered}
+          unlayered={unlayered}
           flat={flatTwin}
           hold={proxy.active}
+          shot={twin.shot}
           scroll={twin.scroll}
           onSize={onTwinSize}
           onDrawn={onTwinDrawn}
@@ -7018,6 +8454,44 @@ function CanvasPage({
     </div>
   );
 }
+
+/** What the canvas makes anew for a card each time it renders: compared by
+ *  what they hold. */
+const MADE_EACH_RENDER: ReadonlySet<string> = new Set([
+  "position",
+  "shown",
+  "clear",
+  "twin",
+  "picture",
+  "listedSize",
+  "frameClip",
+  "lifted",
+]);
+
+function sameProps(was: object, now: object, inside = false): boolean {
+  const before = was as Record<string, unknown>;
+  const after = now as Record<string, unknown>;
+  const names = Object.keys(after);
+  return (
+    names.length === Object.keys(before).length &&
+    names.every((name) => {
+      const [a, b] = [before[name], after[name]];
+      if (Object.is(a, b)) return true;
+      return (
+        !inside &&
+        MADE_EACH_RENDER.has(name) &&
+        !!a &&
+        !!b &&
+        sameProps(a, b, true)
+      );
+    })
+  );
+}
+
+/** #33435: a page's card, drawn again only when something it is given has
+ *  changed. The canvas renders a few times for each still copy it mounts, and
+ *  a card may read all of its page's text to draw its frame. */
+const CanvasPage = memo(CanvasPageCard, (was, now) => sameProps(was, now));
 
 /** #33479: how long after a use a page's change may still be unsaid, in ms: the
  *  bridge waits for the page to be still, up to a second while it is not

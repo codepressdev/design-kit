@@ -182,13 +182,21 @@ test("click-to-live: Static Twins at rest, a live tile over one, input, theme an
     await page.locator("[data-testid=ios-live-tile][data-streaming]").waitFor();
 
     // Stop: the card's Static Twin again, from the simulator's last picture.
+    // The server also tells every window, and each reads it again. Refused
+    // here, so this checks what Stop's own answer draws.
+    await page.route(/\/_canvas\/ios-live\/twin\?/, (route) => route.abort());
     await page.locator("[data-testid=ios-live-stop]").click();
     await tile.waitFor({ state: "detached" });
     // (Snapped back in Loading and Dark, it shows while those are chosen.)
-    await page
+    const snapback = page
       .locator("[data-testid=canvas-frame][data-snapback]")
-      .first()
-      .waitFor({ state: "attached" });
+      .first();
+    await snapback.waitFor({ state: "attached" });
+    // On a dark page's paper (`planPagePaper`), not none and not white.
+    assert.equal(
+      await snapback.evaluate((frame) => frame.style.backgroundColor),
+      "var(--cpc-background, transparent)",
+    );
     assert.equal(pool.state.sessions.size, 0);
     await page.waitForFunction(
       () =>

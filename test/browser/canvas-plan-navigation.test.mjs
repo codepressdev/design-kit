@@ -28,6 +28,7 @@ import { chromium } from "@playwright/test";
 
 import { compose, loadKit } from "../../src/kit.mjs";
 import { loadCanvas } from "../helpers/canvas.mjs";
+import { reachPage } from "../helpers/reach-page.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const scratch = mkdtempSync(
@@ -69,12 +70,17 @@ const DENIED = JSON.stringify({
 });
 
 const ENTRY = `
+import { useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { PlanCanvas, usePlanCanvasView } from ${JSON.stringify(join(root, "canvas/src/react.ts"))};
 
 function Host({ config }) {
   const view = usePlanCanvasView();
   window.__view = view;
+  // Runs once the view is on screen, where a test may read a page's place.
+  useLayoutEffect(() => {
+    window.__drawn = view.view;
+  }, [view.view]);
   const pages = config.pages.map((page) => ({
     ...page,
     render: (frame) => (
@@ -188,6 +194,7 @@ async function mount(page, config) {
     window.__view.update(() => ({ fit: false, scale: 1, x: 0, y: 0 })),
   );
   await page.waitForSelector('[data-testid="plan-canvas"][data-scale="1"]');
+  await page.waitForFunction(() => window.__drawn?.fit === false);
 }
 
 // The page's HTML is what its twin is drawn from; its frame loads the route.
@@ -255,7 +262,7 @@ test("Chromium: a click on a live plan frame's /dashboard link keeps the frame o
       viewport: { width: 1280, height: 800 },
     });
     await mount(page, { pool: 2, pages: [page300("plan", 0)] });
-    await page.waitForSelector('[data-page-key="plan"][data-revealed="true"]');
+    await reachPage(page, "plan");
     const frame = await frameOf(page, "plan");
     await frame.locator("#nav").click();
     await stillOnPlan(page, "plan", requests, responses);
@@ -293,7 +300,7 @@ test("Chromium: a wheel latch delivers one click to a scrolled live page before 
       pool: 2,
       pages: [page300("plan", 0), page300("other", 1000)],
     });
-    await page.waitForSelector('[data-page-key="plan"][data-revealed="true"]');
+    await reachPage(page, "plan");
     const frame = await frameOf(page, "plan");
     // Hold both the scroll snapshot debounce and the wheel latch.
     await page.clock.install({ time: new Date("2026-06-01T00:00:00Z") });

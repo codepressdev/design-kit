@@ -889,7 +889,7 @@ const overlap = (a: CanvasRect, b: CanvasRect) =>
   Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) *
   Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
 
-const touches = (a: CanvasRect, b: CanvasRect) =>
+export const rectsOverlap = (a: CanvasRect, b: CanvasRect) =>
   a.x <= b.x + b.width &&
   b.x <= a.x + a.width &&
   a.y <= b.y + b.height &&
@@ -910,7 +910,7 @@ export function mountWindow(
     width: visible.width * 3,
     height: visible.height * 3,
   };
-  return boxes.map((box) => touches(box, near));
+  return boxes.map((box) => rectsOverlap(box, near));
 }
 
 /**
@@ -928,7 +928,7 @@ export function keepWindow(
     width: visible.width * 5,
     height: visible.height * 5,
   };
-  return boxes.map((box) => touches(box, keep));
+  return boxes.map((box) => rectsOverlap(box, keep));
 }
 
 /**
@@ -950,7 +950,7 @@ export function documentWindow(
     width: visible.width * (1 + 2 * reach),
     height: visible.height * (1 + 2 * reach),
   };
-  return boxes.map((box) => touches(box, near));
+  return boxes.map((box) => rectsOverlap(box, near));
 }
 
 /**
@@ -1282,9 +1282,17 @@ export function pageInView(
 /**
  * How many pages hold a live frame at once with a mouse or trackpad
  * (#30016): the rest of a plan with HTML draws as Static Twins
- * (`shadowTwin.ts`).
+ * (`shadowTwin.ts`). #33435: two, not six: the page being used and the one
+ * used before it. A frame of a real design loads about 1 MB of HTML.
  */
-export const PLAN_DESKTOP_LIVE_POOL = 6;
+export const PLAN_DESKTOP_LIVE_POOL = 2;
+
+/**
+ * #33435: how many pages at most hold a live frame at once with a mouse or
+ * trackpad, pinned ones aside, counting those the person changed: a page let
+ * go loads again from its own HTML, and what was typed in it is gone.
+ */
+export const PLAN_DESKTOP_LIVE_MOST = 6;
 
 /** How many live frames a touch screen holds for pages with twins, at most
  *  (#30016): the last-tapped page, or else the page in view. #30019: one,
@@ -1294,7 +1302,8 @@ export const PLAN_DESKTOP_LIVE_POOL = 6;
  *  another page still makes that page live. */
 export const PLAN_TOUCH_LIVE_POOL = 1;
 
-/** How many twins mount in one animation frame (#30016), nearest first. */
+/** How many twins mount in one animation frame (#30016), nearest first; with
+ *  a mouse one does (#33435). */
 export const PLAN_TWINS_PER_FRAME = 4;
 
 /** Maximum number of already-mounted twins retained on desktop via LRU
@@ -1333,14 +1342,18 @@ export const PLAN_TOUCH_TWINS_KEPT = 12;
  *  not what it paints. The twelve pages measured have 6.6 million. */
 export const PLAN_TOUCH_TWINS_KEPT_CHARS = 8_000_000;
 
-/** How near the pointer (screen px from a card's edge) starts a page's
- *  frame before the pointer reaches it (#30016). */
+/** How near a page's edge (screen px) `pagesNearPointer` counts a pointer as
+ *  near it, by default (#30016). */
 export const PLAN_HOVER_HALO_PX = 140;
 
-/** How long a mouse pointer must dwell before hover/halo promotes a twin
- *  to a live frame (#30711), in ms; clicks, taps, focus, Pages menu and
+/** How long a mouse pointer must rest on a twin before hover promotes it to
+ *  a live frame (#30711, #33435), in ms; clicks, taps, focus, Pages menu and
  *  pinnedLive remain immediate. */
-export const PLAN_HOVER_PROMOTE_MS = 120;
+export const PLAN_HOVER_PROMOTE_MS = 400;
+
+/** #33478: how long a mouse pointer must rest on a page of a touch layout to
+ *  make it live, in ms. */
+export const PLAN_TOUCH_HOVER_PROMOTE_MS = 120;
 
 /** How long a page the person used is never let go by nearness alone
  *  (#30016), in ms. */
@@ -1349,6 +1362,10 @@ export const PLAN_RECENT_USE_MS = 10_000;
 /** How long after a pan, wheel or pinch ends the live pool moves again
  *  (#30016), in ms. */
 export const PLAN_POOL_SETTLE_MS = 150;
+
+/** How long after a live page last said it scrolled the canvas keeps where to
+ *  (#33435), in ms. */
+export const PLAN_SCROLL_GIVEN_MS = 150;
 
 /** How long a tap made on a twin waits for its frame to replay it (#30016),
  *  in ms; an older one is dropped. */
@@ -1381,7 +1398,7 @@ export function twinWindow(
     width: visible.width * (1 + 2 * grow),
     height: visible.height * (1 + 2 * grow),
   };
-  return boxes.map((box) => touches(box, near));
+  return boxes.map((box) => rectsOverlap(box, near));
 }
 
 /** Which pages have any of their box in the view (#33476). */
@@ -1571,19 +1588,24 @@ export function pagesNearPointer(
 /** What `selectLivePool` ranks pages by (#30016). Every list holds page
  *  indexes; a page not `eligible` (no twin) is never in the pool. */
 export interface LivePoolInput {
-  /** How many frames at most; on a touch screen, beyond the pinned pages,
-   *  whose cost the budget does not count either. */
+  /** How many frames at most, beyond the pinned pages, whose cost the budget
+   *  does not count either. */
   size: number;
   /** The pages drawn as twins, which this pool decides. */
   eligible: readonly boolean[];
   /** Pages kept live whatever else (`PlanCanvasPage.pinnedLive`). */
   pinned?: readonly boolean[];
-  /** A touch screen: the last tap and the page in view, nothing nearer. */
+  /** A touch screen: the last tap and the page in view. */
   touch?: boolean;
   /** The page under the pointer, or -1. */
   hovered?: number;
-  /** Pages near the pointer, nearest first (`pagesNearPointer`). */
+  /** @deprecated Ignored since #33435: a page the pointer is only near is
+   *  not live. */
   halo?: readonly number[];
+  /** Desktop (#33435): the page the pointer has just left, which may still
+   *  answer that (a tooltip that closes), or -1. It comes after every page
+   *  the person reached for. */
+  leaving?: number;
   /** The page shown from the Pages menu or a `#cp-page:` link, or -1. */
   focused?: number;
   /** Pages the person clicked or tapped, newest first (the last tap first
@@ -1592,29 +1614,40 @@ export interface LivePoolInput {
   /** Pages used in the last `PLAN_RECENT_USE_MS`, or whose frame has focus,
    *  a selection or an open input: never let go for nearness alone. */
   held?: readonly boolean[];
-  /** The pool before, for ties: a page already live stays before an equal
-   *  one. */
+  /** @deprecated Ignored since #33435: it broke ties between pages that were
+   *  only in view. */
   previous?: readonly number[];
   /** Touch: what each page's frame costs, and the budget they share. The
    *  first page is live whatever it costs. */
   cost?: (index: number) => number;
   budget?: number;
-  /** Desktop: the pages a recent click or the centre may still start, the
-   *  twin window (`twinWindow`); absent, every page. */
+  /** Desktop: the pages a recent click or the Pages menu may still start,
+   *  the twin window (`twinWindow`); absent, every page. */
   near?: readonly boolean[];
+  /** Desktop (#33435): the pages whose live frame holds what the person typed
+   *  or changed, the last used first: they stay beyond `size`, up to
+   *  `PLAN_DESKTOP_LIVE_MOST` in all, wherever the view is. */
+  changed?: readonly number[];
+  /** Desktop (#33435): how many that is, when other frames hold some of it. */
+  most?: number;
+  /** Desktop (#33435): the pages that show, live, what their still copy cannot,
+   *  the nearest first. They come last, while `near`, up to `unlikeMost` live
+   *  in all (`most`, when absent). */
+  unlike?: readonly number[];
+  unlikeMost?: number;
 }
 
 /**
- * The pages that hold a live frame (#30016), best first, at most `size`.
+ * The pages that hold a live frame (#30016), best first, at most `size`
+ * beyond the pinned ones.
  *
  * With a mouse or trackpad: pages kept live (`pinned`), then the page under
  * the pointer, then the pages the person used in the last ten seconds or
- * whose frame holds focus (`held`, newest first), then the pages within the
- * pointer's halo, so a frame starts before the pointer arrives, then the
- * page shown from the Pages menu, then the other pages clicked (newest
- * first), then the pages on screen nearest its centre. A held page is let go
- * only for a page the person reached for since (the pointer on it, or a
- * newer click), never for one merely nearer.
+ * whose frame holds focus (`held`, newest first), then the page shown from
+ * the Pages menu, then the other pages clicked (newest first). A held page
+ * is let go only for a page the person reached for since (the pointer on it,
+ * or a newer click). #33435: a page nobody reached for is never live, however
+ * near the pointer or the view's centre it is: its twin draws the same.
  *
  * On a touch screen: pages kept live, then the last-tapped page, then a held
  * page, then the page with the most of it in view; the first is live
@@ -1632,14 +1665,17 @@ export function selectLivePool(
     pinned = [],
     touch = false,
     hovered = -1,
-    halo = [],
+    leaving = -1,
     focused = -1,
     recent = [],
     held = [],
-    previous = [],
     cost,
     budget = Infinity,
     near,
+    changed = [],
+    most = PLAN_DESKTOP_LIVE_MOST,
+    unlike = [],
+    unlikeMost = most,
   } = input;
   const ok = (index: number) =>
     index >= 0 && index < boxes.length && eligible[index] === true;
@@ -1648,6 +1684,8 @@ export function selectLivePool(
   const add = (index: number) => {
     if (ok(index) && !order.includes(index)) order.push(index);
   };
+  // Where the pages there only for an older click begin.
+  let older = Infinity;
   pinned.forEach((on, index) => on && add(index));
   const heldByUse = recent.filter((index) => held[index] === true);
   const heldOther = held
@@ -1662,41 +1700,47 @@ export function selectLivePool(
     add(hovered);
     heldByUse.forEach(add);
     heldOther.forEach(add);
-    halo.forEach(add);
     if (nearOk(focused)) add(focused);
+    older = order.length;
     recent.filter(nearOk).forEach(add);
-    const centre = {
-      x: visible.x + visible.width / 2,
-      y: visible.y + visible.height / 2,
-    };
-    boxes
-      .map((box, index) => ({
-        index,
-        distance: distanceTo(box, centre),
-        was: previous.includes(index) ? 0 : 1,
-      }))
-      .filter(({ index }) => overlap(boxes[index]!, visible) > 0)
-      .sort(
-        (a, b) => a.distance - b.distance || a.was - b.was || a.index - b.index,
-      )
-      .forEach(({ index }) => add(index));
+    add(leaving);
   }
-  // #30019: on touch a pinned page is beyond the pool, in number and in
-  // cost, so the last-tapped page still goes live beside the page being
-  // edited: like the first page of any pool, whatever it costs.
-  const beyond = touch ? order.filter((index) => pinned[index] === true) : [];
+  // #30019, #33435: a pinned page is beyond the pool, in number and in cost,
+  // so the page tapped, clicked or focused last still goes live beside the
+  // page being edited: like the first page of any pool, whatever it costs.
+  const beyond = order.filter((index) => pinned[index] === true);
   const pool: number[] = [...beyond];
   let taken = 0;
   let spent = 0;
-  for (const index of order) {
+  for (const [at, index] of order.entries()) {
     if (beyond.includes(index)) continue;
-    if (taken >= size) break;
+    if (taken >= Math.min(size, most)) break;
+    // #33435: an older click never takes the place of a page the person
+    // changed, whose frame holds what they did.
+    if (at >= older && !changed.includes(index)) {
+      const owed = changed.filter((each) => ok(each) && !pool.includes(each));
+      if (taken + owed.length >= most) continue;
+    }
     const each = cost ? cost(index) : 0;
     if (taken > 0 && spent + each > budget) continue;
     pool.push(index);
     taken += 1;
     spent += each;
   }
+  if (!touch)
+    for (const index of changed) {
+      if (taken >= most) break;
+      if (!ok(index) || pool.includes(index)) continue;
+      pool.push(index);
+      taken += 1;
+    }
+  if (!touch)
+    for (const index of unlike) {
+      if (taken >= Math.min(most, unlikeMost)) break;
+      if (!ok(index) || !nearOk(index) || pool.includes(index)) continue;
+      pool.push(index);
+      taken += 1;
+    }
   return pool;
 }
 

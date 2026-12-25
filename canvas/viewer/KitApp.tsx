@@ -40,6 +40,7 @@ import { applyKitStatesToHtml } from "../src/kitStates.ts";
 import { injectPlanBridge } from "../src/planBridge.ts";
 import { planPagePaper } from "../src/shadowTwin.ts";
 import { PageAlone } from "./App.tsx";
+import type { DocLoad } from "./data.ts";
 import { ShareControl } from "./Bar.tsx";
 import {
   AlertIcon,
@@ -239,7 +240,7 @@ export function KitApp({ config }: { config: ViewerConfig }) {
         // A snap-back is this card's newest picture in its theme and state.
         const snapped =
           twin && twin.theme === theme && twin.state === shown ? twin : null;
-        const html = snapped?.html ?? ready?.html;
+        const { html, paper } = snapped ?? ready ?? {};
         const tile = screenIos ? ios.tiles[card.id] : undefined;
         const meta = [
           card.group,
@@ -293,7 +294,7 @@ export function KitApp({ config }: { config: ViewerConfig }) {
           viewport: item.viewports[String(card.width)] ?? {
             width: card.width,
           },
-          ...(html ? { html, paper: planPagePaper(html) } : {}),
+          ...(html ? { html, paper } : {}),
           ...(tile ? { pinnedLive: true } : {}),
           kitState: index ? { [index.state_group]: shown } : null,
           actions: (
@@ -333,7 +334,7 @@ export function KitApp({ config }: { config: ViewerConfig }) {
                   style={{
                     ...frame.style,
                     ...frame.reveal,
-                    ...planPagePaper(html),
+                    ...paper,
                   }}
                   onLoad={frame.onLoad}
                   title={item.title}
@@ -439,6 +440,21 @@ export function KitApp({ config }: { config: ViewerConfig }) {
     ? cards.find((card) => card.id === alone)
     : undefined;
   const aloneDoc = aloneCard ? docs[aloneCard.id] : undefined;
+  // Opened alone in the state the canvas shows it in.
+  const aloneState = !aloneCard
+    ? ""
+    : state in (aloneCard.item.rows[String(aloneCard.width)] ?? {})
+      ? state
+      : (aloneCard.item.main[String(aloneCard.width)] ?? "");
+  const stateGroup = index?.state_group;
+  const aloneLoad = useMemo((): DocLoad => {
+    if (aloneDoc?.status !== "ready" || stateGroup === undefined)
+      return { status: "loading" };
+    const html = applyKitStatesToHtml(aloneDoc.html, {
+      [stateGroup]: aloneState,
+    });
+    return { status: "ready", html, paper: planPagePaper(html), version: 1 };
+  }, [aloneDoc, stateGroup, aloneState]);
   const count =
     surface === "screens"
       ? (index?.counts.screens ?? 0)
@@ -728,22 +744,7 @@ export function KitApp({ config }: { config: ViewerConfig }) {
             updatedAt: null,
             version: 1,
           }}
-          doc={
-            aloneDoc?.status === "ready" && index
-              ? {
-                  status: "ready",
-                  // Opened alone in the state the canvas shows it in.
-                  html: applyKitStatesToHtml(aloneDoc.html, {
-                    [index.state_group]:
-                      state in
-                      (aloneCard.item.rows[String(aloneCard.width)] ?? {})
-                        ? state
-                        : (aloneCard.item.main[String(aloneCard.width)] ?? ""),
-                  }),
-                  version: 1,
-                }
-              : { status: "loading" }
-          }
+          doc={aloneLoad}
           onClose={() => setAlone(null)}
         />
       ) : null}

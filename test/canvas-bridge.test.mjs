@@ -281,7 +281,8 @@ test("on any pointer the page root's scrollbar is hidden, and nothing else's (#1
     // Under every pointer: a touch screen's root scrollbar took 8px on the
     // frame's right and bottom, a strip of its paper at the swap (#30324).
     // The root's only, so the page's own scroll areas keep theirs.
-    "html::-webkit-scrollbar{display:none!important}" +
+    // The body's too: WebKit draws it as the root's (#33435).
+    "html::-webkit-scrollbar,body::-webkit-scrollbar{display:none!important}" +
       // Never in WebKit, where it would hand the scrollbar to the <iframe>.
       "@supports not selector(::-webkit-scrollbar){" +
       "html{scrollbar-width:none!important}}",
@@ -1077,10 +1078,16 @@ function runBridge({
   }
   const registered = [];
   const posted = [];
+  // Each document says as it starts that nobody changed it yet (#33435).
+  const started = [];
   const timers = [];
   const parent = {
     // Copied out of the script's realm, as a real post is.
-    postMessage: (message) => posted.push(JSON.parse(JSON.stringify(message))),
+    postMessage: (message) =>
+      (message.type === "cp-plan-changed" && message.changed === false
+        ? started
+        : posted
+      ).push(JSON.parse(JSON.stringify(message))),
   };
   // The listeners added for the capture phase, for a click run in order.
   const capturing = new WeakSet();
@@ -1195,6 +1202,7 @@ function runBridge({
   };
   return {
     posted,
+    started,
     fire,
     hear,
     dispatch,
@@ -1335,13 +1343,15 @@ test("a double-click is said to the host from a view frame only, never the edit 
   // The parsed shape is not the wire's.
   assert.equal(parsePlanBridgeMessage({ type: "dblclick" }), null);
 
-  /** An element the double-click lands on: a field, or a link or button. */
-  const element = (field = false) => ({
-    nodeType: 1,
-    isContentEditable: false,
-    closest: (selector) =>
-      field && selector.startsWith("input, textarea") ? {} : null,
-  });
+  /** An element the double-click lands on: a field, or a link or button. (What
+   *  an element has is its prototype's, as in a browser.) */
+  const element = (field = false) =>
+    Object.create({
+      nodeType: 1,
+      isContentEditable: false,
+      closest: (selector) =>
+        field && selector.startsWith("input, textarea") ? {} : null,
+    });
   const dblclick = (target, extra = {}) => ({
     type: "dblclick",
     target,
@@ -2157,12 +2167,49 @@ test("a nested frame's wheel is said again with its owner, and only a real owner
   );
 });
 
+test("a paste, a drag and a drop count as the person's change; a script's do not (#33435)", () => {
+  for (const type of ["paste", "dragstart", "drop"])
+    for (const isTrusted of [true, false]) {
+      const { dispatch, posted } = runBridge({ coarse: false });
+      dispatch(type, { type, isTrusted, target: {} });
+      assert.deepEqual(
+        posted,
+        isTrusted ? [{ type: "cp-plan-changed", changed: true }] : [],
+        type,
+      );
+    }
+});
+
+test("a press in a nested frame of a changed page says the change again, as the canvas hears no press there (#33435)", () => {
+  const changed = { type: "cp-plan-changed", changed: true };
+  const button = { matches: () => true, getAttribute: () => null };
+  const click = { type: "click", isTrusted: true, target: button };
+  const said = (posted) => posted.filter((m) => m.type === changed.type);
+
+  const inner = runBridge({ nested: true, script: "x" });
+  inner.dispatch("click", click);
+  assert.deepEqual(said(inner.posted), [changed]);
+  inner.dispatch("click", click);
+  assert.deepEqual(said(inner.posted), [changed, changed]);
+
+  const child = fakeFrame({ rect: { left: 0, top: 0, width: 9, height: 9 } });
+  const page = runBridge({ frames: [child] });
+  // Not changed: a press there holds nothing.
+  page.hear({ ...changed, changed: false }, child.contentWindow);
+  assert.deepEqual(said(page.posted), []);
+  page.hear(changed, child.contentWindow);
+  page.hear({ ...changed, changed: false }, child.contentWindow);
+  assert.deepEqual(said(page.posted), [changed, changed]);
+});
+
 test("a page that rewrites itself with document.open() gets its listeners back at once, and a tick finds them gone otherwise (#14205)", () => {
-  const { dispatch, posted, document, timers, erase } = runBridge({
+  const { dispatch, posted, started, document, timers, erase } = runBridge({
     coarse: false,
   });
   fireWheel(dispatch);
   assert.equal(posted.length, 1);
+  const unchanged = { type: "cp-plan-changed", changed: false };
+  assert.deepEqual(started, [unchanged]);
 
   // The page opens its document: every listener goes; the bridge's wrapper
   // puts them back before the page writes anything.
@@ -2170,6 +2217,8 @@ test("a page that rewrites itself with document.open() gets its listeners back a
   posted.length = 0;
   assert.equal(fireWheel(dispatch, { ctrlKey: true }).prevented, true);
   assert.equal(posted.length, 1);
+  // The window is the same one, with what the person did in it (#33435).
+  assert.deepEqual(started, [unchanged]);
 
   // Gone some other way: the next tick binds them again...
   erase();
@@ -2495,10 +2544,10 @@ const XLINK = "http://www.w3.org/1999/xlink";
  * enough of `closest` for the selectors it asks (`tag[attr]` lists), and
  * attributes kept as a browser keeps them: `attrs` in no namespace, and each
  * of `namespaced` (`{ ns, qualified, local, value }`) in its namespace, which
- * `[attr]` never matches and `[*|attr]` does.
+ * `[attr]` never matches and `[*|attr]` does. All of it is its prototype's.
  */
 function node(tag, attrs = {}, parent = null, namespaced = []) {
-  const element = {
+  const element = Object.create({
     nodeType: 1,
     tagName: tag.toUpperCase(),
     parentElement: parent,
@@ -2523,7 +2572,7 @@ function node(tag, attrs = {}, parent = null, namespaced = []) {
         if (at.matches(selector)) return at;
       return null;
     },
-  };
+  });
   return element;
 }
 
@@ -2616,6 +2665,9 @@ test("a link that would take the frame off the plan is held; a #cp-page: link fo
   // A #cp-page: link focuses its page in the host and navigates nowhere.
   const design = clickOn(bridge, node("a", { href: "#cp-page:design" }));
   assert.equal(design.defaultPrevented, true);
+  // It says when it was pressed.
+  assert.ok(Number.isFinite(bridge.posted[0].at));
+  delete bridge.posted[0].at;
   assert.deepEqual(bridge.posted.splice(0), [
     { type: "cp-plan-press" },
     { type: "cp-plan-focus-page", page: "design" },
@@ -2625,6 +2677,9 @@ test("a link that would take the frame off the plan is held; a #cp-page: link fo
     textIn(node("a", { href: "#cp-page:next%20one" })),
   );
   assert.equal(encoded.defaultPrevented, true);
+  // It says when it was pressed.
+  assert.ok(Number.isFinite(bridge.posted[0].at));
+  delete bridge.posted[0].at;
   assert.deepEqual(bridge.posted.splice(0), [
     { type: "cp-plan-press" },
     { type: "cp-plan-focus-page", page: "next one" },
@@ -2675,6 +2730,9 @@ test("a #anchor scrolls its element into view in the page itself, never loading 
   // #cp-page: is still the host's, never an anchor.
   bridge.posted.length = 0;
   clickOn(bridge, node("a", { href: "#cp-page:design" }));
+  // It says when it was pressed.
+  assert.ok(Number.isFinite(bridge.posted[0].at));
+  delete bridge.posted[0].at;
   assert.deepEqual(bridge.posted.splice(0), [
     { type: "cp-plan-press" },
     { type: "cp-plan-focus-page", page: "design" },

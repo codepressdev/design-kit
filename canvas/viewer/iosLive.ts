@@ -10,6 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { planPagePaper, type PlanPagePaper } from "../src/shadowTwin.ts";
 import type { KitIndex, KitScreen, KitTheme } from "./kit.ts";
 import type { ViewerConfig } from "./model.ts";
 
@@ -93,7 +94,12 @@ export interface IosTwin {
   state: string;
   rev: string;
   html: string;
+  /** What it is drawn on, worked out once as it is read. */
+  paper: PlanPagePaper;
 }
+
+/** As the server says it. */
+type SaidTwin = Omit<IosTwin, "paper">;
 
 /** What a card that can go live gives `start`. */
 export interface IosCardRef {
@@ -283,20 +289,25 @@ export function useIosLive({
     }
   }, [config, takeStatus]);
 
+  // Every snap-back is kept here, so none is without its paper.
+  const keepTwin = useCallback((cardId: string, said: SaidTwin) => {
+    const twin = { ...said, paper: planPagePaper(said.html) };
+    setTwins((held) => ({ ...held, [cardId]: twin }));
+  }, []);
+
   const readTwin = useCallback(
     async (cardId: string) => {
       try {
-        const answer = await api<IosTwin>(
+        const answer = await api<SaidTwin>(
           config,
           `twin?card=${encodeURIComponent(cardId)}`,
         );
-        if (answer.ok && answer.body.html)
-          setTwins((held) => ({ ...held, [cardId]: answer.body }));
+        if (answer.ok && answer.body.html) keepTwin(cardId, answer.body);
       } catch {
         // Its kit document stays.
       }
     },
-    [config],
+    [config, keepTwin],
   );
 
   // Read at once, then while the page is shown.
@@ -421,7 +432,7 @@ export function useIosLive({
       put(cardId, { ...held, phase: "stopping" });
       void (async () => {
         try {
-          const answer = await api<{ detached?: boolean; twin?: IosTwin }>(
+          const answer = await api<{ detached?: boolean; twin?: SaidTwin }>(
             config,
             "detach",
             { cardId, snapBack: true },
@@ -429,7 +440,7 @@ export function useIosLive({
           const twin = answer.body.twin;
           // The snap-back and the tile's end in one render: the last frame
           // stays until the card's new Static Twin is under it.
-          if (twin) setTwins((before) => ({ ...before, [cardId]: twin }));
+          if (twin) keepTwin(cardId, twin);
         } catch {
           // Its Static Twin from the kit stays.
         }
@@ -437,7 +448,7 @@ export function useIosLive({
         void readStatus();
       })();
     },
-    [config, put, readStatus],
+    [config, keepTwin, put, readStatus],
   );
 
   const stopAll = useCallback(() => {

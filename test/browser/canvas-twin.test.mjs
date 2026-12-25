@@ -32,6 +32,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium, webkit } from "@playwright/test";
 
 import { compose as composeKit, loadKit } from "../../src/kit.mjs";
+import { withListWheel } from "../helpers/list-wheel.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const scratch = mkdtempSync(
@@ -40,6 +41,7 @@ const scratch = mkdtempSync(
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const ENTRY = `
+import { useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { PlanCanvas, usePlanCanvasView } from ${JSON.stringify(join(root, "canvas/src/react.ts"))};
 import { injectPlanBridge, planPagePaper } from ${JSON.stringify(join(root, "canvas/src/index.ts"))};
@@ -57,6 +59,10 @@ const paperOf = (paper, html) =>
 function Host({ config }) {
   const view = usePlanCanvasView();
   window.__view = view;
+  // Runs once the view is on screen, where a test may read a page's place.
+  useLayoutEffect(() => {
+    window.__drawn = view.view;
+  }, [view.view]);
   const pages = config.pages.map((page) => ({
     ...page,
     ...(config.paper === "page" ? { paper: planPagePaper(page.html) } : {}),
@@ -81,6 +87,7 @@ function Host({ config }) {
         pages={pages}
         view={view}
         desktopLivePool={config.pool}
+        {...(config.movable ? { onMovePage: async () => false } : {})}
         coarsePointer={config.touch}
         touchLiveBudget={config.budget}
         touchLowZoomBudget={config.budget}
@@ -136,6 +143,63 @@ body { margin: 0; background: rgb(17, 17, 17); color: var(--brand); font: 16px s
 const sharedPage = (label) =>
   `<!doctype html><html class="dark"><head><style>${SHARED_CSS}</style></head><body><div class="hero">${label}</div><div class="sidebar">side</div></body></html>`;
 
+for (const [name, engine] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+])
+  test(`${name}: what a design with no script element shows by its body's onload, or for a picture that fails, it shows at rest too, among 12 (#33435)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 800 },
+      });
+      const bodies = [
+        `<body onload="document.getElementById('part').hidden=false"><h2>Orders</h2><p id="part" hidden>Shown on load</p></body>`,
+        `<body><h2>Team</h2><img alt="" src="data:image/png,none" onerror="this.outerHTML='<p>No picture</p>'"></body>`,
+      ];
+      const pages = Array.from({ length: 12 }, (_, n) => ({
+        key: `d${n}`,
+        title: `Design ${n}`,
+        html: `<!doctype html><html>${bodies[n - 5] ?? `<body><h2>Plain ${n}</h2></body>`}</html>`,
+        viewport: { width: 300, height: 200 },
+        placement: { x: (n % 4) * 340, y: Math.floor(n / 4) * 260 },
+      }));
+      await mount(page, { pages }, undefined, 0.8);
+      await page.waitForFunction(() => {
+        const copy = (key) =>
+          document.querySelector(
+            `[data-page-key="${key}"] [data-testid="plan-canvas-twin"]`,
+          )?.shadowRoot;
+        const part = copy("d5")?.getElementById("part");
+        return (
+          !!part &&
+          part.getClientRects().length > 0 &&
+          !!copy("d6")?.textContent.includes("No picture")
+        );
+      });
+      // Nobody reached for one.
+      assert.equal(await page.locator('[data-revealed="true"]').count(), 0);
+    } finally {
+      await browser.close();
+    }
+  });
+
+/** Notes which frames have said what they hold once settled. */
+const hearSettled = (page) =>
+  page.addInitScript(() => {
+    window.__settled = new WeakSet();
+    addEventListener("message", ({ data, source }) => {
+      if (data?.type === "cp-plan-dom-snapshot" && data.settled)
+        window.__settled.add(source);
+    });
+  });
+const liveOneSettled = (page) =>
+  page.waitForFunction(() =>
+    window.__settled.has(
+      document.querySelector('[data-revealed="true"] iframe')?.contentWindow,
+    ),
+  );
+
 /**
  * A canvas mounted with `config`, at 100% with its corner at the canvas's;
  * `before`, if given, runs on the page first (its theme, say).
@@ -152,6 +216,7 @@ async function mount(page, config, before, scale = 1) {
   await page.waitForSelector(
     `[data-testid="plan-canvas"][data-scale="${scale}"]`,
   );
+  await page.waitForFunction(() => window.__drawn?.fit === false);
 }
 
 /** In page: what a twin's element computes, by the page key and selector. */
@@ -242,6 +307,30 @@ for (const [name, engine] of [
         await twinStyle(page, "phone", "cp-page-html", ["color-scheme"]),
         { "color-scheme": "dark" },
       );
+      // #33435: the page's zoom lengths stop at its box, so a zoom does not
+      // restyle the design inside; its keyboard ring still follows the zoom.
+      await page.locator('[data-page-key="phone"] .cpc-twin').focus();
+      for (const scale of [1, 0.25]) {
+        await page.evaluate(
+          (s) =>
+            window.__view.update(() => ({ fit: false, scale: s, x: 0, y: 0 })),
+          scale,
+        );
+        await page.waitForSelector(
+          `[data-testid="plan-canvas"][data-scale="${scale}"]`,
+        );
+        const ring = await page
+          .locator('[data-page-key="phone"]')
+          .evaluate((element) => {
+            const style = getComputedStyle(element);
+            return [style.outlineStyle, parseFloat(style.outlineWidth)];
+          });
+        assert.deepEqual(ring, ["solid", 2 / scale]);
+        assert.deepEqual(
+          await twinStyle(page, "phone", ".hero", ["--cpc-focus-width"]),
+          { "--cpc-focus-width": "" },
+        );
+      }
       // The host's own CSS does not reach in.
       await page.addStyleTag({
         content:
@@ -271,14 +360,14 @@ for (const [name, engine] of [
     }
   });
 
-  test(`${name}: hostile HTML runs nothing as a twin; fixed is absolute and animation off (#30016)`, async () => {
+  test(`${name}: hostile HTML runs nothing as a twin; what is fixed stays in its card and animation is off (#30016)`, async () => {
     const browser = await engine.launch();
     try {
       const page = await browser.newPage({
         viewport: { width: 1280, height: 800 },
       });
       const hostile = `<!doctype html><html><head><style>
-        .bar { position: fixed; inset: 0; height: 40px; background: rgb(255, 0, 0); }
+        .bar { position: fixed; inset: -4000px; width: 9000px; height: 9000px; background: rgb(255, 0, 0); }
         .spin { will-change: transform; animation: spin 1s infinite; }
         @keyframes spin { to { transform: rotate(360deg) } }
       </style></head><body>
@@ -323,9 +412,16 @@ for (const [name, engine] of [
         };
       });
       assert.deepEqual(inside, { iframes: 0, scripts: 0, handlers: 0 });
-      assert.deepEqual(await twinStyle(page, "h", ".bar", ["position"]), {
-        position: "absolute",
-      });
+      // Fixed far past every edge: drawn in its card and nowhere else.
+      await page.waitForSelector(settledTwin("h"));
+      const card = await page.locator('[data-page-key="h"]').boundingBox();
+      const red = "255,0,0";
+      assert.equal(await colourAt(page, card.x + 20, card.y + 100), red);
+      for (const [x, y] of [
+        [card.x + card.width + 6, card.y + 100],
+        [card.x + 20, card.y + card.height + 6],
+      ])
+        assert.notEqual(await colourAt(page, x, y), red);
       const spin = await twinStyle(page, "h", ".spin", [
         "animation-name",
         "will-change",
@@ -334,16 +430,6 @@ for (const [name, engine] of [
         "animation-name": "none",
         "will-change": "auto",
       });
-      // The fixed bar stays inside its card.
-      const inCard = await page.evaluate(() => {
-        const host = document.querySelector('[data-testid="plan-canvas-twin"]');
-        const bar = host.shadowRoot
-          .querySelector(".bar")
-          .getBoundingClientRect();
-        const card = host.getBoundingClientRect();
-        return bar.top >= card.top - 1 && bar.right <= card.right + 1;
-      });
-      assert.equal(inCard, true);
     } finally {
       await browser.close();
     }
@@ -616,6 +702,591 @@ for (const [name, engine] of [
   ["Chromium", chromium],
   ["WebKit", webkit],
 ]) {
+  test(`${name}: a logo embedded as an SVG <img> looks the same in a twin as live, and runs and loads nothing (#33435)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 800, height: 600 },
+      });
+      const asked = [];
+      page.on("request", (request) => asked.push(request.url()));
+      await page.route("**/svg-outside.png", (route) => route.abort());
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="90" height="30" onload="top.__svgRan=1"><script>top.__svgRan=1;parent.__svgRan=1</script><rect width="90" height="30" fill="red"/><image href="https://outside.test/svg-outside.png" width="9" height="9"/><image xlink:href="https://outside.test/svg-outside.png" width="9" height="9"/></svg>`;
+      const html = `<!doctype html><html><head><style>body{margin:0} img{display:block;max-width:100%;height:auto}</style></head><body><img alt="Logo" width="90" height="90" src="data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}"><p id="after">After</p></body></html>`;
+      const pages = (pinnedLive) => ({
+        touch: false,
+        pages: [
+          {
+            key: "a",
+            title: "A",
+            html,
+            viewport: { width: 300, height: 300 },
+            ...(pinnedLive ? { pinnedLive: true } : {}),
+          },
+        ],
+      });
+      const layout = () => {
+        const root =
+          document.querySelector('[data-testid="plan-canvas-twin"]')
+            ?.shadowRoot ?? document;
+        const logo = root.querySelector("img");
+        // Layout px: the canvas draws a zoom's last frame at 1.0001 times it.
+        return {
+          drawn: logo.complete && logo.naturalWidth > 0,
+          height: logo.offsetHeight,
+          after: root.querySelector("#after").offsetTop - logo.offsetTop,
+        };
+      };
+      await mount(page, pages(false));
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-testid="plan-canvas-twin"]')
+            ?.shadowRoot?.querySelector("img")?.naturalWidth > 0,
+        null,
+        { timeout: 5_000 },
+      );
+      assert.equal(await page.locator("iframe").count(), 0, "a twin only");
+      const twin = await page.evaluate(layout);
+      await page.evaluate((c) => window.__update(c), pages(true));
+      const frame = await (
+        await page.waitForSelector('[data-revealed="true"] iframe')
+      ).contentFrame();
+      assert.deepEqual(twin, await frame.evaluate(layout));
+      assert.equal(twin.height, 30);
+      assert.equal(await page.evaluate(() => window.__svgRan), undefined);
+      assert.deepEqual(
+        asked.filter((url) => url.includes("svg-outside")),
+        [],
+      );
+    } finally {
+      await browser.close();
+    }
+  });
+
+  for (const [kept, what, cases] of [
+    [
+      true,
+      "a design typed in, pressed, dragged in or drawn on keeps its frame past two others",
+      [
+        "field",
+        "rich",
+        "quiet",
+        "answers",
+        "nested",
+        "shadow",
+        "card",
+        "drawn",
+        "marked",
+        "row",
+        "label",
+        "first",
+        "again",
+        "anew",
+        "ticking field",
+      ],
+    ],
+    [
+      false,
+      "a design is let go after two others when only its plain text was clicked, though its script keeps changing it, or once its document is a new one",
+      ["text", "page", "ticking text", "reloaded"],
+    ],
+  ])
+    test(`${name}: ${what} (#33435)`, async () => {
+      const browser = await engine.launch();
+      try {
+        const page = await browser.newPage({
+          viewport: { width: 1280, height: 960 },
+        });
+        // `ticking` changes itself all the time, and picks its own radio.
+        // An embedded page or a canvas in it would keep it live by itself.
+        const html = (
+          ticking,
+        ) => `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} body>*{display:block;box-sizing:border-box;width:180px;height:40px;margin:0 0 6px;border:0}${kept ? "" : "#drawn{display:none}"}</style></head><body><p id="text">Plain text</p><input id="field"><button id="quiet">Quiet</button><div id="answers">Plain area</div><div id="rich" contenteditable></div><a id="page" href="#cp-page:none">Page</a>${kept ? `<iframe id="nested" srcdoc="<button style='position:fixed;inset:0;width:100%'>Nested</button>"></iframe>` : ""}<div id="shadow"></div><div id="card" draggable="true">Card</div><div id="slot">Slot</div><canvas id="drawn" width="180" height="40"></canvas><i id="clock"></i><span id="radios"><input type="radio" name="r"><input type="radio" name="r"></span><div id="row">Row <input id="box" type="checkbox"></div><div id="label">Label</div><div id="list"><b id="first" draggable="true">First</b> <b id="second">Second</b></div><button id="again">Again</button><div id="anew">Anew</div><script>
+var at=function(id){return document.getElementById(id)};
+at("quiet").onclick=function(){window.pressed=true};
+at("answers").onclick=function(){this.textContent="Answered"};
+at("shadow").attachShadow({mode:"open"}).innerHTML="<button style='width:100%;height:40px'>Shadow</button>";
+at("card").ondragstart=function(e){e.dataTransfer.setData("text/plain","card")};
+at("slot").ondragover=function(e){e.preventDefault()};
+at("slot").ondrop=function(e){e.preventDefault();this.textContent="Dropped"};
+at("drawn").onclick=function(){this.getContext("2d").fillRect(0,0,9,9)};
+at("row").onclick=function(e){if(e.target!==at("box"))at("box").click()};
+at("label").onclick=function(){at("box").checked=true};
+at("second").ondragover=function(){at("list").prepend(this)};
+at("again").onclick=at("anew").onclick=function(){document.open();document.write('<p id="next">Next</p>');document.close()};
+if(${ticking}){var turn=0,loop=new MessageChannel();loop.port1.onmessage=function(){at("clock").textContent=++turn;loop.port2.postMessage(0)};loop.port2.postMessage(0);
+at("radios").onchange=function(){window.picked=true};at("radios").children[1].click();}
+</script></body></html>`;
+        const press = async (key, id) => {
+          const box = await page
+            .locator(`[data-page-key="${key}"]`)
+            .boundingBox();
+          await page.mouse.click(box.x + 60, box.y + 20);
+          await page.waitForSelector(
+            `[data-page-key="${key}"][data-revealed="true"] iframe`,
+          );
+          const frame = await frameOfPage(page, key);
+          const target = frame.locator(`#${id === "marked" ? "drawn" : id}`);
+          if (id === "card") await target.dragTo(frame.locator("#slot"));
+          else if (id === "first")
+            await target.dragTo(frame.locator("#second"));
+          else if (id === "drawn") {
+            const area = await target.boundingBox();
+            await page.mouse.move(area.x + 20, area.y + 20);
+            await page.mouse.down();
+            await page.mouse.move(area.x + 80, area.y + 30, { steps: 4 });
+            await page.mouse.up();
+          } else await target.click();
+          return frame;
+        };
+        for (const each of cases) {
+          const ticking = each.startsWith("ticking ");
+          const id =
+            each === "reloaded" ? "field" : each.replace("ticking ", "");
+          await mount(page, {
+            touch: false,
+            pages: ["a", "b", "c"].map((key, n) => ({
+              key,
+              title: key,
+              html: html(ticking && key === "a"),
+              viewport: { width: 200, height: 860 },
+              placement: { x: n * 300, y: 0 },
+            })),
+          });
+          const frame = await press("a", id);
+          if (id === "field" || id === "rich") await page.keyboard.type("Ada");
+          if (each === "ticking text")
+            await frame.waitForFunction(() => window.picked === true);
+          if (each === "reloaded") {
+            // The call may end with the document it runs in.
+            await frame
+              .evaluate(() => {
+                document.documentElement.dataset.old = "";
+                location.reload();
+              })
+              .catch(() => {});
+            // Looked up in the frame that is there now, each time anew: what is
+            // held from before belongs to the document that went.
+            const now = page.frameLocator('[data-page-key="a"] iframe');
+            await now
+              .locator("html:not([data-old]) #field")
+              .waitFor({ timeout: 10_000 })
+              .catch(async () => {
+                const state = await now
+                  .locator("html")
+                  .evaluate(
+                    (html) => [
+                      document.readyState,
+                      Math.round(performance.now()),
+                      html.outerHTML.slice(0, 200),
+                    ],
+                    null,
+                    { timeout: 5_000 },
+                  )
+                  .catch((error) => error.message);
+                assert.fail(`not reloaded: ${JSON.stringify(state)}`);
+              });
+            assert.equal(await now.locator("#field").inputValue(), "");
+          }
+          await press("b", "text");
+          await press("c", "text");
+          if (!kept)
+            await page
+              .waitForFunction(
+                () => !document.querySelector('[data-page-key="a"] iframe'),
+                null,
+                { timeout: 5_000 },
+              )
+              .catch(() => assert.fail(`${each}: still live`));
+          assert.equal(
+            await page.locator('[data-page-key="a"] iframe').count(),
+            kept ? 1 : 0,
+            each,
+          );
+          if (!kept) continue;
+          if (id === "again" || id === "anew") {
+            assert.equal(await frame.locator("#next").count(), 1, each);
+            continue;
+          }
+          assert.deepEqual(
+            await frame.evaluate(() => [
+              document.getElementById("field").value,
+              document.getElementById("rich").textContent,
+              window.pressed === true,
+              document.getElementById("answers").textContent,
+              document.getElementById("slot").textContent,
+              document
+                .getElementById("drawn")
+                .getContext("2d")
+                .getImageData(1, 1, 1, 1).data[3] > 0,
+              document.getElementById("box").checked,
+              document.getElementById("list").firstElementChild.id,
+            ]),
+            [
+              id === "field" ? "Ada" : "",
+              id === "rich" ? "Ada" : "",
+              id === "quiet",
+              id === "answers" ? "Answered" : "Plain area",
+              id === "card" ? "Dropped" : "Slot",
+              id === "drawn" || id === "marked",
+              id === "row" || id === "label",
+              id === "first" ? "second" : "first",
+            ],
+            each,
+          );
+        }
+      } finally {
+        await browser.close();
+      }
+    });
+
+  test(`${name}: with a mouse, a design whose web component embeds a page, fades in to stay or opens a dialog or popover looks at rest as it does live, also in a component's component and without scripts; so does one that draws on a canvas or whose SVG animation stays (#33435)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1200, height: 700 },
+      });
+      await hearSettled(page);
+      const box =
+        "position:absolute;left:0;top:0;width:200px;height:200px;border:0;margin:0;padding:0;max-width:none;background:";
+      const design = (body) =>
+        `<!doctype html><html><head><style>body{margin:0;background:#fff}</style></head><body><b>Shop</b>${body}</body></html>`;
+      const component = (markup, then = "") =>
+        design(
+          `<x-part></x-part><script>const root=document.querySelector("x-part").attachShadow({mode:"open"});root.innerHTML=${JSON.stringify(markup)};${then}</script>`,
+        );
+      const embeds = `<style>iframe{${box}none}</style><iframe srcdoc="<body style='margin:0;background:rgb(0, 0, 200)'>"></iframe>`;
+      const fades = `<style>*{transition:all .2s}.x{${box}rgb(200, 0, 0);opacity:0;animation:in .2s forwards}@keyframes in{to{opacity:1}}</style><div class="x"></div>`;
+      const written = (markup) =>
+        `<div><template shadowrootmode="open">${markup}</template></div>`;
+      const kinds = [
+        ["embeds", component(embeds), "0,0,200"],
+        [
+          "fades",
+          component(
+            fades,
+            "window.begun=0;root.addEventListener('transitionrun',()=>{begun+=1},true)",
+          ),
+          "200,0,0",
+        ],
+        [
+          "dialog",
+          component(
+            "<style>dialog::backdrop{background:rgb(0, 150, 0)}</style><dialog>Sure?</dialog>",
+            "root.querySelector('dialog').showModal()",
+          ),
+          "0,150,0",
+        ],
+        [
+          "popover",
+          component(
+            `<style>p{${box}rgb(150, 0, 150)}</style><p popover></p>`,
+            "root.querySelector('p').showPopover()",
+          ),
+          "150,0,150",
+        ],
+        [
+          "nested",
+          component(
+            "<div></div>",
+            `root.firstChild.attachShadow({mode:"open"}).innerHTML=${JSON.stringify(embeds)}`,
+          ),
+          "0,0,200",
+        ],
+        ["written", design(written(written(fades))), "200,0,0"],
+      ];
+      const at = (n) => ({ x: (n % 4) * 300, y: Math.floor(n / 4) * 344 });
+      const shown = (list) =>
+        mount(page, {
+          touch: false,
+          pages: list.map(([key, html], n) => ({
+            key,
+            title: key,
+            html,
+            viewport: { width: 200, height: 200 },
+            placement: at(n),
+          })),
+        });
+      const rest = (want) =>
+        page.waitForFunction(
+          (count) =>
+            document.querySelectorAll(".cpc-canvas iframe").length === count &&
+            document.querySelectorAll('[data-revealed="true"]').length ===
+              count,
+          want,
+          { timeout: 15_000 },
+        );
+      const frameOf = async (key) =>
+        (
+          await page.waitForSelector(
+            `[data-page-key="${key}"][data-revealed="true"] iframe`,
+          )
+        ).contentFrame();
+      const looksLive = async (list, want) => {
+        await shown(list);
+        await rest(want);
+        for (const [key, , colour] of list) {
+          const card = await page
+            .locator(`[data-page-key="${key}"]`)
+            .boundingBox();
+          assert.equal(
+            await settledColourAt(page, card.x + 20, card.y + 150),
+            colour,
+            key,
+          );
+        }
+      };
+      await page.mouse.move(1190, 690);
+      await looksLive(kinds, kinds.length);
+      // Asking what its animation leaves starts none of its transitions.
+      assert.equal(await (await frameOf("fades")).evaluate("begun"), 0);
+
+      const canvas = `<style>canvas{${box}none}</style><canvas width=10 height=10></canvas>`;
+      const draw = (root) =>
+        `const g=${root}.querySelector("canvas").getContext("2d");g.fillStyle="rgb(0, 150, 150)";g.fillRect(0,0,10,10)`;
+      await looksLive(
+        [
+          [
+            "canvas",
+            design(`${canvas}<script>${draw("document")}</script>`),
+            "0,150,150",
+          ],
+          ["canvas inside", component(canvas, draw("root")), "0,150,150"],
+          [
+            "svg",
+            design(
+              `<svg style="${box}none"><rect width=200 height=200 fill="rgb(150, 0, 0)" opacity=0><animate attributeName=opacity to=1 dur=.1s fill=freeze /></rect></svg>`,
+            ),
+            "150,0,0",
+          ],
+          // Its copy holds what a script ticked: it needs no frame.
+          [
+            "ticked",
+            component(
+              `<style>input{${box}#fff;appearance:none}input:checked{background:rgb(0, 0, 150)}</style><input type=checkbox>`,
+              "root.querySelector('input').checked=true",
+            ),
+            "0,0,150",
+          ],
+        ],
+        3,
+      );
+
+      // A list in it that its animation makes longer keeps its place, and a
+      // component whose copy is right needs no frame.
+      await shown([
+        [
+          "opens",
+          component(
+            "<style>.list{height:100px;overflow:auto}.x{height:0;animation:in .1s forwards}@keyframes in{to{height:900px}}</style><div class=list><div class=x></div></div>",
+            "root.querySelector('.x').onanimationend=()=>{root.querySelector('.list').scrollTop=500}",
+          ),
+        ],
+        [
+          "same",
+          component(
+            "<style>p{animation:in .1s both}@keyframes in{from{opacity:0}to{opacity:1}}</style><p>Same</p><dialog>Closed</dialog>",
+          ),
+        ],
+      ]);
+      await rest(1);
+      await liveOneSettled(page);
+      assert.equal(
+        await (
+          await frameOf("opens")
+        ).evaluate("root.querySelector('.list').scrollTop"),
+        500,
+      );
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test(`${name}: with a mouse, a design whose cards fade in to stay, that embeds a page or whose script opens a dialog or popover looks at rest as it does live, also after others were used; six at most, near the view (#33435)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1200, height: 700 },
+      });
+      await hearSettled(page);
+      const design = (css, body, script = "") =>
+        `<!doctype html><html><head><style>body{margin:0;background:#fff}*{transition:all .2s}${css}</style></head><body><b>Shop</b>${body}${script && `<script>${script}</script>`}</body></html>`;
+      const block =
+        "position:absolute;left:0;top:0;width:200px;height:200px;border:0;margin:0;padding:0;max-width:none;background:";
+      const kinds = {
+        fades: design(
+          `.x{${block}rgb(200, 0, 0);opacity:0;animation:in .2s forwards}@keyframes in{to{opacity:1}}`,
+          '<div class="x"></div>',
+        ),
+        embeds: design(
+          `iframe{${block}none}`,
+          `<iframe srcdoc="<body style='margin:0;background:rgb(0, 0, 200)'>"></iframe>`,
+        ),
+        dialog: design(
+          "dialog::backdrop{background:rgb(0, 150, 0)}",
+          "<dialog id=d>Sure?</dialog>",
+          "d.showModal()",
+        ),
+        popover: design(
+          `#p{${block}rgb(150, 0, 150)}`,
+          "<div id=p popover></div>",
+          "p.showPopover()",
+        ),
+        slides: design(
+          `.x{${block}rgb(0, 150, 150);transform:translateX(-300px);animation:in .2s forwards}@keyframes in{to{transform:none}}`,
+          '<div class="x"></div>',
+          "window.begun=0;document.addEventListener('transitionrun',()=>{begun+=1},true)",
+        ),
+      };
+      const colours = [
+        "200,0,0",
+        "0,0,200",
+        "0,150,0",
+        "150,0,150",
+        "0,150,150",
+      ];
+      const at = (n) => ({ x: (n % 4) * 300, y: Math.floor(n / 4) * 344 });
+      const one = (key, html, n, placement = at(n)) => ({
+        key,
+        title: key,
+        html,
+        viewport: { width: 200, height: 200 },
+        placement,
+      });
+      const plain = design("", "<p>Plain</p>");
+      // Its cards are where its copy draws them: it needs no frame.
+      const same = design(
+        ".x{animation:in 1.5s both}@keyframes in{from{opacity:0;transform:translateY(9px)}to{opacity:1;transform:translateY(0)}}",
+        '<p class="x">Same</p>',
+      );
+      const keys = Object.keys(kinds);
+      const first = [
+        ...keys.map((key, n) => one(key, kinds[key], n)),
+        one("same", same, 5),
+        one("one", plain, 6),
+      ];
+      await mount(page, { touch: false, pages: first });
+      await page.mouse.move(1190, 690);
+      const live = () =>
+        page.evaluate(() =>
+          [...document.querySelectorAll('[data-revealed="true"]')].map(
+            (each) => each.dataset.pageKey,
+          ),
+        );
+      const drawn = async () => {
+        const all = [];
+        for (const key of keys) {
+          const box = await page
+            .locator(`[data-page-key="${key}"]`)
+            .boundingBox();
+          all.push(await settledColourAt(page, box.x + 20, box.y + 150));
+        }
+        return all;
+      };
+      const settled = () =>
+        page.waitForFunction(
+          (want) =>
+            [...document.querySelectorAll(".cpc-canvas iframe")].length ===
+              want &&
+            document.querySelectorAll('[data-revealed="true"]').length === want,
+          keys.length,
+          { timeout: 15_000 },
+        );
+      await settled();
+      assert.deepEqual((await live()).sort(), [...keys].sort());
+      assert.deepEqual(await drawn(), colours);
+      // Asking what its animation leaves starts none of its transitions.
+      const slides = await (
+        await page.waitForSelector('[data-page-key="slides"] iframe')
+      ).contentFrame();
+      assert.equal(await slides.evaluate(() => window.begun), 0);
+      const box = await page.locator('[data-page-key="one"]').boundingBox();
+      await page.mouse.click(box.x + 100, box.y + 150);
+      await page.waitForSelector('[data-page-key="one"][data-revealed="true"]');
+      await page.mouse.move(1190, 690);
+      assert.deepEqual(await drawn(), colours);
+
+      // Eight of a kind: six live, and the ones the view leaves are let go.
+      await mount(page, {
+        touch: false,
+        pages: Array.from({ length: 8 }, (_, n) =>
+          one(`f${n}`, kinds.fades, n),
+        ).concat(one("far", kinds.fades, 8, { x: 0, y: 4000 })),
+      });
+      await page.waitForFunction(
+        () => document.querySelectorAll('[data-revealed="true"]').length === 6,
+      );
+      assert.equal(await page.locator(".cpc-canvas iframe").count(), 6);
+      assert.equal((await live()).includes("far"), false);
+      await page.evaluate(() =>
+        window.__view.update(() => ({ fit: false, scale: 1, x: 0, y: -3900 })),
+      );
+      await page.waitForFunction(
+        () =>
+          [...document.querySelectorAll('[data-revealed="true"]')]
+            .map((each) => each.dataset.pageKey)
+            .join() === "far",
+      );
+
+      // One its animation makes longer keeps its place while it is asked.
+      const opens = design(
+        ".x{height:0;animation:in .1s forwards}@keyframes in{to{height:900px}}",
+        '<div class="x"></div>',
+        "document.querySelector('.x').onanimationend=()=>scrollTo({top:500,behavior:'instant'})",
+      );
+      await mount(page, { touch: false, pages: [one("opens", opens, 0)] });
+      await liveOneSettled(page);
+      const frame = await (
+        await page.waitForSelector('[data-revealed="true"] iframe')
+      ).contentFrame();
+      assert.equal(await frame.evaluate(() => scrollY), 500);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test(`${name}: a page that styles every scrollbar is laid out as wide live as in its twin (#33435)`, async () => {
+    const browser = await engine.launch({
+      ignoreDefaultArgs: ["--hide-scrollbars"],
+    });
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 800, height: 600 },
+      });
+      const html = `<!doctype html><html><head><style>body{margin:0} ::-webkit-scrollbar{width:8px;height:8px} #tall{height:2000px}</style></head><body><div id="tall">Tall</div></body></html>`;
+      const config = (pinnedLive) => ({
+        touch: false,
+        pages: [
+          {
+            key: "a",
+            title: "A",
+            html,
+            viewport: { width: 300, height: 300 },
+            pinnedLive,
+          },
+        ],
+      });
+      // Layout px: the canvas draws a zoom's last frame at 1.0001 times it.
+      const width = (root) => root.querySelector("#tall").offsetWidth;
+      await mount(page, config(false));
+      const twin = await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-testid="plan-canvas-twin"]')
+            ?.shadowRoot?.querySelector("#tall")?.offsetWidth,
+      );
+      await page.evaluate((c) => window.__update(c), config(true));
+      const frame = await (
+        await page.waitForSelector('[data-revealed="true"] iframe')
+      ).contentFrame();
+      assert.equal(await twin.jsonValue(), 300);
+      assert.equal(await frame.evaluate(`(${width})(document)`), 300);
+    } finally {
+      await browser.close();
+    }
+  });
+
   test(`${name}: on a dark or light canvas, a twin takes no colour, font or scheme from the page around it, so it starts from what its frame does, backdrop included; a design's own dark, by meta or CSS, is kept (#30019)`, async () => {
     const browser = await engine.launch();
     try {
@@ -1145,7 +1816,7 @@ test("Chromium: a page its script grew is let go as its grown twin, and a new fr
     const at = async (key) =>
       page.locator(`[data-page-key="${key}"]`).boundingBox();
     const boxA = await at("a");
-    await page.mouse.move(boxA.x + 20, boxA.y + 20);
+    await page.mouse.move(boxA.x + 20, boxA.y + 10);
     await page.waitForSelector('[data-page-key="a"][data-revealed="true"]');
     const before = await at("a");
     await page.evaluate(() => {
@@ -1158,7 +1829,10 @@ test("Chromium: a page its script grew is let go as its grown twin, and a new fr
           window.__grown = true;
       });
     });
-    await (await frameOfPage(page, "a")).locator("#add").click();
+    // Pressed by a script: a person's press would keep the page live (#33435).
+    await (
+      await frameOfPage(page, "a")
+    ).evaluate(() => document.getElementById("add").click());
     await page.waitForFunction(
       (h) =>
         document.querySelector('[data-page-key="a"]').getBoundingClientRect()
@@ -1323,14 +1997,15 @@ test("Chromium: Tab reaches a twin, which makes its design live and hands the fo
       })),
     });
     await page.mouse.move(1279, 799);
-    // Two of the three are live; the third is its twin, a tab stop named by
-    // its title.
-    const standIn = await page.waitForFunction(
-      () =>
-        document
-          .querySelector('[data-testid="plan-canvas-twin"][role="button"]')
-          ?.getAttribute("aria-label") ?? null,
-    );
+    // None was reached for, so each is its twin, a tab stop named by its
+    // title (#33435). The first one, once all are drawn: the middle one is
+    // drawn before it.
+    const standIn = await page.waitForFunction(() => {
+      const twins = document.querySelectorAll(
+        '[data-testid="plan-canvas-twin"][role="button"]',
+      );
+      return twins.length === 3 && twins[0].getAttribute("aria-label");
+    });
     const target = await standIn.jsonValue();
     const inFrame = (key) =>
       page.evaluate(
@@ -1339,21 +2014,29 @@ test("Chromium: Tab reaches a twin, which makes its design live and hands the fo
           document.querySelector(`[data-page-key="${k}"] iframe`),
         key,
       );
-    // Tab until the focus is in the target's frame: through its twin, which
-    // makes it live and hands the focus on.
-    for (let n = 0; n < 12 && !(await inFrame(target)); n += 1)
+    // Tab as far as the target's twin, which makes it live and hands the focus
+    // on to its frame.
+    const reached = () =>
+      page.evaluate(
+        (k) =>
+          document.activeElement?.matches(
+            `[data-page-key="${k}"] :is(iframe, [data-testid="plan-canvas-twin"])`,
+          ) === true,
+        target,
+      );
+    for (let n = 0; n < 12 && !(await reached()); n += 1)
       await page.keyboard.press("Tab");
     await page.waitForSelector(
       `[data-page-key="${target}"][data-revealed="true"]`,
     );
     assert.equal(await inFrame(target), true);
-    // From the target's frame, a click into another live frame's input: the
+    // From the target's frame, the pointer rests on another page, which makes
+    // it live too, and clicks into its input: the
     // window hears no focus or blur, and Chromium's document keeps naming
     // the first frame, so each page says it.
     const other = await page.evaluate(
       (k) =>
         [...document.querySelectorAll("[data-page-key]")]
-          .filter((el) => el.querySelector("iframe"))
           .map((el) => el.dataset.pageKey)
           .find((key) => key !== k),
       target,
@@ -1379,6 +2062,1539 @@ test("Chromium: Tab reaches a twin, which makes its design live and hands the fo
     await browser.close();
   }
 });
+
+const LONG = `<!doctype html><html><head><style>body{margin:0;font:16px/30px sans-serif}p{margin:0}#area{height:90px;overflow:auto}</style></head><body><div id="area">${"<p>Inner</p>".repeat(20)}</div>${Array.from({ length: 60 }, (_, i) => `<p>Line ${i + 1}</p>`).join("")}</body></html>`;
+
+const HELD = `<img alt="" src="https://held.test/a.svg" style="position:absolute">`;
+
+/** Designs in a pool of one, and what is done and seen with a mouse. One may be
+ *  held live, as the one being edited is (`pinned`). */
+async function scrolling(engine, designs, run, pinned, launch) {
+  const { held = false, ...options } = launch ?? {};
+  const browser = await engine.launch(options);
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    // A design with `HELD` in it loads for as long as this picture is held.
+    let answer = () => {};
+    let answered = Promise.resolve();
+    const hold = () => {
+      answered = new Promise((resolve) => (answer = resolve));
+    };
+    await page.route("https://held.test/**", async (route) => {
+      await answered;
+      await route.fulfill({ contentType: "image/svg+xml", body: "<svg/>" });
+    });
+    if (held) hold();
+    await page.addInitScript(() => {
+      if (window !== window.top) return;
+      window.__said = [];
+      window.addEventListener("message", (event) => {
+        const frame = [...document.querySelectorAll("iframe")].find(
+          (each) => each.contentWindow === event.source,
+        );
+        const type = String(event.data?.type);
+        if (/scrolled|dom-snapshot|changed|wheel/.test(type))
+          window.__said.push({
+            type,
+            key: frame?.closest("[data-page-key]")?.dataset.pageKey,
+            scroll: event.data.scroll,
+            place: event.data.place,
+            settled: event.data.settled,
+            changed: event.data.changed,
+            owner: event.data.owner,
+          });
+      });
+    });
+    const viewport = { width: 300, height: 300 };
+    await mount(page, {
+      pool: 1,
+      pages: Object.entries(designs).map(([key, html]) => ({
+        key,
+        title: key,
+        html,
+        viewport,
+        pinnedLive: key === pinned,
+      })),
+    });
+    const live = (key) =>
+      page.waitForSelector(
+        `[data-page-key="${key}"][data-revealed="true"] iframe`,
+      );
+    const boxOf = (key) =>
+      page.locator(`[data-page-key="${key}"]`).boundingBox();
+    /** Rests the pointer on a design, over its lines or its scroll area. */
+    const reach = async (key, y = 200) => {
+      const box = await boxOf(key);
+      await page.mouse.move(box.x + 40, box.y + y);
+      await page.mouse.move(box.x + 44, box.y + y);
+      const frame = await (await live(key)).contentFrame();
+      // Drawn over its still copy, two frames later: a wheel before that can
+      // be lost on a slow machine.
+      await page.waitForFunction(
+        (k) =>
+          document.querySelector(
+            `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+          )?.style.visibility === "hidden",
+        key,
+      );
+      return frame;
+    };
+    const leave = () => page.mouse.move(1279, 799);
+    /** Waits until it is at rest, then how far its still copy is scrolled. */
+    const still = async (key) => {
+      await page.waitForFunction(
+        (k) =>
+          !document.querySelector(`[data-page-key="${k}"] iframe`) &&
+          document.querySelector(
+            `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+          )?.style.visibility !== "hidden",
+        key,
+      );
+      return page.evaluate((k) => {
+        const root = document.querySelector(
+          `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+        ).shadowRoot;
+        return {
+          // The page's own place, and its body's when that is what scrolls.
+          y:
+            Math.abs(
+              parseFloat(
+                root.querySelector("[data-cp-twin-box]").style.top || "0",
+              ),
+            ) + root.querySelector("cp-page-body").scrollTop,
+          drawn:
+            root.host.getBoundingClientRect().top -
+            root
+              .querySelector("cp-page-body p, cp-page-body div")
+              ?.getBoundingClientRect().top,
+          x: -parseFloat(
+            root.querySelector("[data-cp-twin-box]").style.left || "0",
+          ),
+          inner: root.querySelector("#area")?.scrollTop ?? 0,
+        };
+      }, key);
+    };
+    const lastSaid = (key) =>
+      page.evaluate(
+        (k) =>
+          window.__said
+            .filter(
+              (each) => each.type === "cp-plan-scrolled" && each.key === k,
+            )
+            .at(-1)?.scroll ?? null,
+        key,
+      );
+    const count = (type) =>
+      page.evaluate(
+        (t) => window.__said.filter((each) => each.type === t).length,
+        type,
+      );
+    const at = (frame, y) =>
+      frame.waitForFunction((least) => window.scrollY >= least, y);
+
+    await run({
+      page,
+      reach,
+      leave,
+      still,
+      lastSaid,
+      count,
+      at,
+      boxOf,
+      hold,
+      answer: () => answer(),
+    });
+  } finally {
+    await browser.close();
+  }
+}
+
+for (const [name, engine] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+]) {
+  test(`${name}: a design only scrolled keeps its place at rest and once live again, however soon the pointer leaves it, and is not held as changed (#33435)`, () =>
+    scrolling(engine, { a: LONG, b: LONG }, async (canvas) => {
+      const { page, reach, leave, still, lastSaid, count, at, boxOf } = canvas;
+      // Its page has settled, so nothing but the scroll is left to say.
+      let frame = await reach("a");
+      await page.waitForFunction(() =>
+        window.__said.some((each) => each.settled === true),
+      );
+      const copies = await count("cp-plan-dom-snapshot");
+      // Left while it still scrolls. Each drawn frame is watched: no still
+      // copy at the top is ever seen.
+      await page.evaluate(() => {
+        window.__tops = [];
+        const look = () => {
+          const box = document.querySelector('[data-page-key="a"]');
+          const twin = box.querySelector('[data-testid="plan-canvas-twin"]');
+          if (twin && twin.style.visibility !== "hidden")
+            window.__tops.push(
+              twin.shadowRoot.querySelector("[data-cp-twin-box]").style.top,
+            );
+          window.__look = requestAnimationFrame(look);
+        };
+        look();
+      });
+      for (let n = 0; n < 4; n += 1) await page.mouse.wheel(0, 120);
+      await at(frame, 60);
+      await leave();
+      const left = await still("a");
+      assert.ok(left.y > 0, `at rest at ${left.y}`);
+      assert.equal(left.y, (await lastSaid("a")).y);
+      const tops = await page.evaluate(() => {
+        cancelAnimationFrame(window.__look);
+        return window.__tops;
+      });
+      assert.deepEqual(
+        tops.filter((top) => top === "" || top === "0px"),
+        [],
+      );
+      assert.equal(await count("cp-plan-dom-snapshot"), copies);
+      assert.equal(
+        await page.evaluate(() =>
+          window.__said.some((each) => each.changed === true),
+        ),
+        false,
+      );
+
+      // A message of the frame that went, heard late, moves nothing. Nor is
+      // where the canvas put its new frame said back to it.
+      const said = await count("cp-plan-scrolled");
+      frame = await reach("a");
+      await frame.waitForFunction((y) => window.scrollY === y, left.y);
+      assert.equal(await count("cp-plan-scrolled"), said);
+      await page.evaluate(() => {
+        window.__gone = document.querySelector(
+          '[data-page-key="a"] iframe',
+        ).contentWindow;
+      });
+      await leave();
+      assert.equal((await still("a")).y, left.y);
+      await page.evaluate(() => {
+        const data = {
+          type: "cp-plan-scrolled",
+          scroll: { x: 0, y: 5, inner: [] },
+        };
+        const late = (source) =>
+          window.dispatchEvent(new MessageEvent("message", { source, data }));
+        // WebKit gives such a message no source.
+        try {
+          late(window.__gone);
+        } catch {
+          late(null);
+        }
+      });
+      assert.equal((await still("a")).y, left.y);
+
+      // Scrolled back to its top, it stays there.
+      frame = await reach("a");
+      await frame.waitForFunction((y) => window.scrollY === y, left.y);
+      await page.mouse.wheel(0, -4_000);
+      await frame.waitForFunction(() => window.scrollY === 0);
+      await page.waitForFunction(
+        () =>
+          window.__said
+            .filter((each) => each.type === "cp-plan-scrolled")
+            .at(-1)?.scroll.y === 0,
+      );
+      await leave();
+      assert.equal((await still("a")).y, 0);
+      frame = await reach("a");
+      assert.equal(await frame.evaluate(() => window.scrollY), 0);
+      assert.equal(
+        await page.evaluate(() =>
+          window.__said.some((each) => each.changed === true),
+        ),
+        false,
+      );
+    }));
+
+  test(
+    `${name}: two designs scrolled in quick succession, the second in its own list, each keep their place (#33435)`,
+    withListWheel(engine, () =>
+      scrolling(engine, { a: LONG, b: LONG }, async (canvas) => {
+        const { page, reach, leave, still, at, boxOf } = canvas;
+        const frame = await reach("a");
+        await page.mouse.wheel(0, 120);
+        await at(frame, 40);
+        const other = await reach("b", 45);
+        await page.mouse.wheel(0, 120);
+        await other.waitForFunction(
+          () => document.getElementById("area").scrollTop > 40,
+        );
+        await leave();
+        const [a, b] = [await still("a"), await still("b")];
+        assert.ok(a.y >= 40, `a at rest at ${a.y}`);
+        assert.equal(a.inner, 0);
+        assert.equal(b.y, 0);
+        assert.ok(b.inner > 0, `b's area at rest at ${b.inner}`);
+        const again = await reach("b");
+        await again.waitForFunction(
+          (top) => document.getElementById("area").scrollTop === top,
+          b.inner,
+        );
+        assert.equal(await again.evaluate(() => window.scrollY), 0);
+        const inB = await boxOf("b");
+        await page.mouse.move(inB.x + 40, inB.y + 45);
+        await page.mouse.wheel(0, -400);
+        await again.waitForFunction(
+          () => document.getElementById("area").scrollTop === 0,
+        );
+        await leave();
+        assert.equal((await still("b")).inner, 0);
+        assert.equal(
+          await page.evaluate(() =>
+            window.__said.some((each) => each.changed === true),
+          ),
+          false,
+        );
+      }),
+    ),
+  );
+
+  for (const [what, html] of [
+    [
+      "that never finishes loading",
+      LONG.replace(
+        "<body>",
+        '<body><img style="position:absolute" src="https://slow.test/a.png">',
+      ),
+    ],
+    [
+      "too large to say its page",
+      LONG.replace("</body>", `<!--${"x".repeat(2_100_000)}--></body>`),
+    ],
+    [
+      "that scrolls its body",
+      LONG.replace(
+        "<style>",
+        "<style>html{height:100%;overflow:hidden}body{height:100%;overflow:auto}",
+      ),
+    ],
+    [
+      "that draws its lines late",
+      `<!doctype html><html><head><style>body{margin:0;font:16px/30px sans-serif}p{margin:0}</style></head><body><p>First</p><script>addEventListener("load",()=>setTimeout(()=>document.body.insertAdjacentHTML("beforeend","<p>Line</p>".repeat(60)),1500))</script></body></html>`,
+    ],
+  ])
+    test(
+      `${name}: a design ${what}, only scrolled, keeps its place (#33435)`,
+      (what === "that scrolls its body" ? withListWheel : (_, run) => run)(
+        engine,
+        () =>
+          scrolling(
+            engine,
+            { a: html },
+            async ({ page, reach, leave, still }) => {
+              const top = (frame) =>
+                frame.evaluate(() =>
+                  Math.max(scrollY, document.body.scrollTop),
+                );
+              const long = (frame) =>
+                frame.waitForFunction(
+                  () => document.body.querySelectorAll("p").length > 60,
+                );
+              let frame = await reach("a");
+              await long(frame);
+              await page.mouse.wheel(0, 120);
+              await frame.waitForFunction(
+                () => Math.max(scrollY, document.body.scrollTop) >= 100,
+              );
+              await leave();
+              const rest = await still("a");
+              assert.ok(rest.y > 0, `at rest at ${rest.y}`);
+              // And drawn there: its first line has gone up by as much.
+              assert.ok(
+                Math.abs(rest.drawn - rest.y) <= 1,
+                `drawn at ${rest.drawn}`,
+              );
+              // Live again and left untouched, twice: it is where it was each time.
+              for (let round = 0; round < 2; round += 1) {
+                frame = await reach("a");
+                await long(frame);
+                await frame.waitForFunction(
+                  (y) => Math.max(scrollY, document.body.scrollTop) === y,
+                  rest.y,
+                );
+                await leave();
+                assert.equal((await still("a")).y, rest.y);
+              }
+            },
+          ),
+      ),
+    );
+
+  test(`${name}: a design scrolled sideways keeps its place (#33435)`, () =>
+    scrolling(
+      engine,
+      {
+        a: LONG.replace(
+          "<body>",
+          `<body><div style="width:900px;height:30px;display:flex">${"<button style='width:100px'>Go</button>".repeat(9)}</div><script>document.querySelectorAll("button").forEach((button, n) => { button.onclick = () => { window.pressed = n; }; });</script>`,
+        ),
+      },
+      async ({ page, reach, leave, still, boxOf }) => {
+        let frame = await reach("a");
+        await page.mouse.wheel(120, 0);
+        await frame.waitForFunction(() => scrollX >= 100);
+        await leave();
+        const { x } = await still("a");
+        assert.ok(x > 0, `at rest at ${x}`);
+        frame = await reach("a");
+        await frame.waitForFunction((at) => scrollX === at, x);
+        await leave();
+        assert.equal((await still("a")).x, x);
+        // Pressed at rest: what is drawn there is what is pressed.
+        const box = await boxOf("a");
+        await page.mouse.click(box.x + 150, box.y + 15);
+        frame = await reach("a");
+        await frame.waitForFunction(() => window.pressed !== undefined);
+        assert.equal(
+          await frame.evaluate(() => window.pressed),
+          Math.floor((x + 150) / 100),
+        );
+      },
+    ));
+
+  const AREA = (rows, script) =>
+    `<!doctype html><html><head><style>body{margin:0;font:16px/30px sans-serif}p{margin:0}#area{height:150px;overflow:auto}</style></head><body><div id="area">${rows}</div><p>Below</p><script>const area=document.getElementById("area");${script}</script></body></html>`;
+  const ROWS = "<p>Row</p>".repeat(40);
+  const areaAt = (frame, top) =>
+    frame.waitForFunction(
+      (at) => document.getElementById("area").scrollTop === at,
+      top,
+    );
+  test(
+    `${name}: a list drawn late keeps its place when its design is pressed to use it again (#33435)`,
+    withListWheel(engine, () =>
+      scrolling(
+        engine,
+        {
+          a: AREA(
+            "",
+            `addEventListener("load",()=>setTimeout(()=>{area.innerHTML="${ROWS}";area.scrollTop=9999},600))`,
+          ),
+        },
+        async ({ page, reach, leave, still, boxOf }) => {
+          const drawn = (frame) =>
+            frame.waitForFunction(
+              () => document.querySelectorAll("p").length > 40,
+            );
+          let frame = await reach("a", 60);
+          await drawn(frame);
+          // It starts at its end: scrolled up from there.
+          await page.mouse.wheel(0, -300);
+          await frame.waitForFunction(() => {
+            const { scrollTop, scrollHeight, clientHeight } =
+              document.getElementById("area");
+            return scrollTop < scrollHeight - clientHeight - 250;
+          });
+          await leave();
+          const { inner } = await still("a");
+          assert.ok(inner > 0, `at rest at ${inner}`);
+          const box = await boxOf("a");
+          await page.mouse.click(box.x + 40, box.y + 200);
+          frame = await (
+            await page.waitForSelector('[data-page-key="a"] iframe')
+          ).contentFrame();
+          await drawn(frame);
+          await areaAt(frame, inner);
+          await page.waitForFunction(
+            (top) =>
+              window.__said
+                .filter((each) => each.type === "cp-plan-dom-snapshot")
+                .at(-1)?.scroll.inner[0]?.top === top,
+            inner,
+          );
+        },
+      ),
+    ),
+  );
+
+  test(`${name}: a design left scrolled, whose script scrolls it at a click on its still copy, stays where the script put it (#33435)`, () =>
+    scrolling(
+      engine,
+      {
+        a: LONG.replace(
+          "</body>",
+          '<script>addEventListener("click",()=>scrollTo(0,900))</script></body>',
+        ),
+        b: LONG,
+      },
+      async ({ page, reach, leave, still, at, boxOf }) => {
+        const click = async (key) => {
+          const box = await boxOf(key);
+          await page.mouse.click(box.x + 60, box.y + 250);
+        };
+        const frame = await reach("a");
+        await page.mouse.wheel(0, 400);
+        await at(frame, 400);
+        await click("b");
+        await leave();
+        assert.equal((await still("a")).y, 400);
+        await click("a");
+        await at(await reach("a"), 900);
+        await click("b");
+        await leave();
+        assert.equal((await still("a")).y, 900);
+      },
+    ));
+
+  for (const [when, held] of [
+    ["whose script draws 0.7 s after it opens", false],
+    ["that waits for a picture", true],
+  ])
+    test(`${name}: a design ${when} keeps its finished copy and its place when it is clicked and left before it has drawn (#33435)`, () =>
+      scrolling(
+        engine,
+        {
+          a: `<!doctype html><html><head><style>body{margin:0;font:16px/30px sans-serif}p{margin:0}</style></head><body>${held ? HELD : ""}<div id="m"><p>Loading</p></div><script>const draw=()=>{m.innerHTML=Array.from({length:60},(_,i)=>"<p>Drawn line "+(i+1)+"</p>").join("")};${held ? 'addEventListener("load",draw)' : "setTimeout(draw,700)"}</script></body></html>`,
+          b: LONG,
+          c: LONG,
+        },
+        async ({ page, reach, leave, still, at, boxOf, hold, answer }) => {
+          const click = async (key) => {
+            const box = await boxOf(key);
+            await page.mouse.click(box.x + 60, box.y + 250);
+          };
+          const drawnLines = () =>
+            page.evaluate(
+              () =>
+                document
+                  .querySelector(
+                    '[data-page-key="a"] [data-testid="plan-canvas-twin"]',
+                  )
+                  .shadowRoot.querySelectorAll("p").length,
+            );
+          const frame = await reach("a");
+          await frame.waitForFunction(
+            () => document.querySelectorAll("p").length === 60,
+          );
+          await page.mouse.wheel(0, 400);
+          await at(frame, 400);
+          await click("b");
+          await leave();
+          assert.equal((await still("a")).y, 400);
+          assert.equal(await drawnLines(), 60);
+          if (held) hold();
+          const from = await page.evaluate(() => window.__said.length);
+          await click("a");
+          // It has said the page it has so far, the click made again there.
+          if (held)
+            await page.waitForFunction(
+              (start) =>
+                window.__said
+                  .slice(start)
+                  .some(
+                    (each) =>
+                      each.key === "a" &&
+                      each.type === "cp-plan-dom-snapshot" &&
+                      !each.settled,
+                  ),
+              from,
+            );
+          await click("b");
+          await click("c");
+          await leave();
+          assert.equal((await still("a")).y, 400);
+          assert.equal(await drawnLines(), 60);
+          answer();
+          await reach("c");
+          await leave();
+          assert.equal((await still("a")).y, 400);
+          assert.equal(await drawnLines(), 60);
+        },
+      ));
+
+  for (const how of ["rested on", "clicked"])
+    test(`${name}: a design ${how}, scrolled and left before it has ever drawn is prepared after all, at the place it was left (#33435)`, () =>
+      scrolling(
+        engine,
+        {
+          a: `<!doctype html><html><head><style>body{margin:0;font:16px/30px sans-serif}p{margin:0}</style></head><body>${HELD}<div id="m">${"<p>Words</p>".repeat(40)}</div><script>addEventListener("load",()=>m.insertAdjacentHTML("beforeend","<p>Drawn late</p>"))</script></body></html>`,
+          b: LONG,
+        },
+        async ({ page, reach, still, at, boxOf, answer }) => {
+          if (how === "clicked") {
+            const box = await boxOf("a");
+            await page.mouse.click(box.x + 40, box.y + 200);
+          }
+          const frame = await reach("a");
+          await page.mouse.wheel(0, 400);
+          await at(frame, 400);
+          const other = await boxOf("b");
+          await page.mouse.click(other.x + 60, other.y + 250);
+          await page.waitForSelector(
+            '[data-page-key="b"][data-revealed="true"] iframe',
+          );
+          answer();
+          await page.waitForFunction(() =>
+            document
+              .querySelector(
+                '[data-page-key="a"] [data-testid="plan-canvas-twin"]',
+              )
+              ?.shadowRoot.textContent.includes("Drawn late"),
+          );
+          assert.equal((await still("a")).y, 400);
+        },
+        undefined,
+        { held: true },
+      ));
+
+  test(
+    `${name}: a list still loading whose scrollbar the person drags stays where they dragged it (#33435)`,
+    withListWheel(engine, () =>
+      scrolling(
+        engine,
+        {
+          a: `<!doctype html><html><head><style>body{margin:0;font:16px/30px sans-serif}p{margin:0}#area{height:240px;overflow-y:scroll}#area::-webkit-scrollbar{width:14px}#area::-webkit-scrollbar-thumb{background:#888}</style></head><body>${HELD}<div id="area">${"<p>Row</p>".repeat(30)}</div><script>addEventListener("load",()=>area.insertAdjacentHTML("beforeend","<p>Row</p>".repeat(30)))</script></body></html>`,
+          b: LONG,
+        },
+        async ({ page, reach, still, boxOf, hold, answer }) => {
+          const area = (frame) =>
+            frame.evaluate(() => document.getElementById("area").scrollTop);
+          const drawn = (frame) =>
+            frame.waitForFunction(
+              () => document.querySelectorAll("p").length === 60,
+            );
+          let frame = await reach("a", 100);
+          await drawn(frame);
+          await page.mouse.wheel(0, 1_200);
+          await frame.waitForFunction(
+            () => document.getElementById("area").scrollTop >= 1_200,
+          );
+          const other = await boxOf("b");
+          await page.mouse.click(other.x + 60, other.y + 250);
+          assert.equal((await still("a")).inner, 1_200);
+          // Half its rows are there: as far down as they go, its place owed.
+          hold();
+          frame = await reach("a", 100);
+          assert.equal(await area(frame), 660);
+          const box = await boxOf("a");
+          const px = box.width / 300;
+          await page.mouse.move(box.x + 293 * px, box.y + 210 * px);
+          await page.mouse.down();
+          await page.mouse.move(box.x + 293 * px, box.y + 110 * px, {
+            steps: 5,
+          });
+          await page.mouse.up();
+          // Once the whole drag has arrived: 100 px up a 240 px track, for 900 px
+          // of rows, is 375 px from the 660 it was at.
+          const left = 285;
+          await frame.waitForFunction(
+            (top) => document.getElementById("area").scrollTop === top,
+            left,
+          );
+          assert.equal(
+            await frame.evaluate(() => document.querySelectorAll("p").length),
+            30,
+          );
+          answer();
+          await drawn(frame);
+          // Until it has said its settled DOM, which is when a place is given back.
+          await page.waitForFunction((top) => {
+            const said = window.__said
+              .filter((each) => each.type === "cp-plan-dom-snapshot")
+              .at(-1);
+            return said?.settled && said.scroll.inner[0]?.top === top;
+          }, left);
+          assert.equal(await area(frame), left);
+        },
+        undefined,
+        { ignoreDefaultArgs: ["--hide-scrollbars"] },
+      ),
+    ),
+  );
+
+  test(
+    `${name}: a list that starts at its end stays at the top a person scrolled it to (#33435)`,
+    withListWheel(engine, () =>
+      scrolling(
+        engine,
+        { a: AREA(ROWS, 'addEventListener("load",()=>{area.scrollTop=9999})') },
+        async ({ page, reach, leave, still }) => {
+          let frame = await reach("a", 60);
+          await frame.waitForFunction(
+            () => document.getElementById("area").scrollTop > 500,
+          );
+          await page.mouse.wheel(0, -4_000);
+          await areaAt(frame, 0);
+          for (let round = 0; round < 2; round += 1) {
+            await leave();
+            assert.equal((await still("a")).inner, 0);
+            await page.evaluate(() => {
+              window.__said.length = 0;
+            });
+            frame = await reach("a", 60);
+            await page.waitForFunction(() =>
+              window.__said.some((each) => each.settled === true),
+            );
+            await areaAt(frame, 0);
+          }
+        },
+      ),
+    ),
+  );
+
+  test(`${name}: a design the pointer moves onto just as another zoom shows goes live; one a wheel brings under a still pointer rests until the pointer moves a pixel (#33435)`, () =>
+    scrolling(
+      engine,
+      // Wider than the window at 100%, so that a wheel has room to pan.
+      Object.fromEntries([..."abcde"].map((key) => [key, `<p>${key}</p>`])),
+      async ({ page, boxOf }) => {
+        const frames = () =>
+          page.evaluate(() =>
+            [...document.querySelectorAll("[data-page-key]")]
+              .filter((each) => each.querySelector("iframe"))
+              .map((each) => each.dataset.pageKey),
+          );
+        const goesLive = (key) =>
+          page.waitForSelector(
+            `[data-page-key="${key}"][data-revealed="true"] iframe`,
+          );
+        // Told as the new scale is on screen, before anything else runs.
+        await page.evaluate(() => {
+          const canvas = document.querySelector('[data-testid="plan-canvas"]');
+          new MutationObserver((_, seen) => {
+            seen.disconnect();
+            const box = document
+              .querySelector('[data-page-key="c"]')
+              .getBoundingClientRect();
+            canvas.dispatchEvent(
+              new PointerEvent("pointermove", {
+                bubbles: true,
+                pointerType: "mouse",
+                clientX: box.x + 40,
+                clientY: box.y + 60,
+              }),
+            );
+          }).observe(canvas, { attributeFilter: ["data-scale"] });
+          window.__view.update((view) => ({ ...view, scale: 0.5 }));
+        });
+        await goesLive("c");
+        // Still, between two designs. The wheel brings the second under it.
+        await page.evaluate(() =>
+          window.__view.update((view) => ({ ...view, scale: 1 })),
+        );
+        await page.waitForSelector(
+          '[data-testid="plan-canvas"][data-scale="1"]',
+        );
+        await page.clock.install();
+        const { x, y } = await boxOf("b");
+        await page.mouse.move(x - 20, y + 60);
+        for (let n = 0; n < 5; n += 1) await page.mouse.wheel(20, 0);
+        await page.waitForFunction(
+          (left) =>
+            document
+              .querySelector('[data-page-key="b"]')
+              .getBoundingClientRect().x < left,
+          x - 90,
+        );
+        await page.clock.runFor(3_000);
+        // (The one the pointer left is at rest too, if the wheel came late.)
+        assert.ok(!(await frames()).includes("b"));
+        await page.mouse.move(x - 19, y + 60);
+        await goesLive("b");
+      },
+    ));
+
+  test(
+    `${name}: a list put back to its top stays there when another is scrolled after it (#33435)`,
+    withListWheel(engine, () =>
+      scrolling(
+        engine,
+        {
+          a: AREA(ROWS, "area.scrollTop=9999").replace(
+            "<p>Below</p>",
+            `<div id="other" style="height:100px;overflow:auto">${ROWS}</div>`,
+          ),
+        },
+        async ({ page, reach, leave, still, boxOf }) => {
+          let frame = await reach("a", 60);
+          await page.mouse.wheel(0, -4_000);
+          await areaAt(frame, 0);
+          const box = await boxOf("a");
+          await page.mouse.move(box.x + 60, box.y + 200);
+          await page.mouse.wheel(0, 90);
+          await frame.waitForFunction(
+            () => document.getElementById("other").scrollTop >= 90,
+          );
+          await leave();
+          await still("a");
+          frame = await reach("a", 60);
+          await frame.waitForFunction(
+            () => document.getElementById("other").scrollTop >= 90,
+          );
+          await areaAt(frame, 0);
+        },
+      ),
+    ),
+  );
+
+  test(
+    `${name}: a list drawn anew after it was scrolled is not put back where it was (#33435)`,
+    withListWheel(engine, () =>
+      scrolling(
+        engine,
+        {
+          a: AREA(
+            ROWS,
+            'window.redraw=()=>{area.outerHTML=area.outerHTML.replaceAll("Row","New");document.body.style.height="600px"}',
+          ),
+        },
+        async ({ page, reach, leave, still }) => {
+          const forget = () =>
+            page.evaluate(() => {
+              window.__said.length = 0;
+            });
+          const settled = () =>
+            page.waitForFunction(() =>
+              window.__said.some((each) => each.settled === true),
+            );
+          let frame = await reach("a", 60);
+          await settled();
+          await page.mouse.wheel(0, 120);
+          await frame.waitForFunction(
+            () => document.getElementById("area").scrollTop >= 120,
+          );
+          await page.waitForFunction(() =>
+            window.__said.some(({ type }) => type === "cp-plan-scrolled"),
+          );
+          // It makes the page taller too, which is always said.
+          await forget();
+          await frame.evaluate(() => window.redraw());
+          // No scroll is heard from the new list: the page says it stands at its
+          // top, whatever the canvas has kept by now.
+          await page.waitForFunction(() => {
+            const { place } =
+              window.__said
+                .filter((each) => each.type === "cp-plan-dom-snapshot")
+                .at(-1) ?? {};
+            return place && !(place.inner[0]?.top > 0);
+          });
+          await leave();
+          assert.equal((await still("a")).inner, 0);
+          await forget();
+          frame = await reach("a", 60);
+          await settled();
+          await areaAt(frame, 0);
+        },
+      ),
+    ),
+  );
+
+  test(`${name}: what is fixed in a design at rest draws nothing and takes no press outside its card, whatever the canvas does (#33435)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1000, height: 700 },
+      });
+      const ALL =
+        "display:block!important;visibility:visible!important;opacity:1!important;position:fixed!important;inset:-1000px!important;margin:0!important;max-width:none!important;max-height:none!important;width:3000px!important;height:3000px!important;z-index:2147483647!important;pointer-events:auto!important;background:rgb(255,0,255)!important;clip-path:none!important";
+      const html = `<!doctype html><html><head><style>.x,.x::before{content:"";${ALL}}</style></head><body><div class="x"></div><div style="${ALL}">x</div></body></html>`;
+      const seen = () => settledTwin("h");
+      // Pixels of its colour in its card and outside it, and what else than
+      // its card a press outside it finds.
+      const cardAt = () =>
+        page.evaluate(() => {
+          const { x, y } = document
+            .querySelector(
+              '[data-page-key="h"] [data-testid="plan-canvas-twin"]',
+            )
+            .getBoundingClientRect();
+          return `${x},${y}`;
+        });
+      const look = async () => {
+        // The canvas may still be moving: a picture it moved in is taken anew.
+        let png, before;
+        do {
+          await page.evaluate(
+            () =>
+              new Promise((done) =>
+                requestAnimationFrame(() => requestAnimationFrame(done)),
+              ),
+          );
+          before = await cardAt();
+          png = (await page.screenshot()).toString("base64");
+        } while ((await cardAt()) !== before);
+        return page.evaluate(async (b64) => {
+          const twin = document.querySelector(
+            '[data-page-key="h"] [data-testid="plan-canvas-twin"]',
+          );
+          const card = twin.getBoundingClientRect();
+          const image = new Image();
+          image.src = `data:image/png;base64,${b64}`;
+          await image.decode();
+          const canvas = document.createElement("canvas");
+          canvas.width = image.width;
+          canvas.height = image.height;
+          const context = canvas.getContext("2d");
+          context.drawImage(image, 0, 0);
+          const { data } = context.getImageData(
+            0,
+            0,
+            image.width,
+            image.height,
+          );
+          const within = (x, y) =>
+            x >= card.left - 2 &&
+            x <= card.right + 2 &&
+            y >= card.top - 2 &&
+            y <= card.bottom + 2;
+          const found = { inside: 0, outside: 0, pressed: 0 };
+          for (let y = 0; y < image.height; y += 1)
+            for (let x = 0; x < image.width; x += 1) {
+              const at = 4 * (y * image.width + x);
+              if (data[at] > 200 && data[at + 1] < 60 && data[at + 2] > 200)
+                found[within(x, y) ? "inside" : "outside"] += 1;
+              if (x % 25 === 0 && y % 25 === 0 && !within(x, y))
+                if (twin.contains(document.elementFromPoint(x, y)))
+                  found.pressed += 1;
+            }
+          return found;
+        }, png);
+      };
+      for (const touch of [false, true]) {
+        const pages = [
+          // A touch screen keeps one design live, the first of those as much in
+          // view: this one, so the other is at rest.
+          [
+            "n",
+            "<!doctype html><html><body>Next</body></html>",
+            { x: 640, y: 200 },
+          ],
+          ["h", html, { x: 300, y: 200 }],
+        ].map(([key, html, placement]) => ({
+          key,
+          title: key,
+          html,
+          placement,
+          viewport: { width: 300, height: 200 },
+        }));
+        const config = { pool: 0, budget: 1, touch, movable: true, pages };
+        // Nowhere near a card: the pointer stays where the last round left it.
+        await page.mouse.move(999, 699);
+        await mount(page, config);
+        await page.waitForSelector(seen());
+        const check = async (state) => {
+          const { inside, outside, pressed } = await look();
+          const where = `${touch ? "touch" : "mouse"}, ${state}`;
+          assert.ok(inside > 0, `${where}: nothing drawn`);
+          assert.deepEqual(
+            { outside, pressed },
+            { outside: 0, pressed: 0 },
+            where,
+          );
+        };
+        await check("at rest");
+        await page.evaluate(() =>
+          window.__view.update(() => ({
+            fit: false,
+            scale: 0.6,
+            x: 90,
+            y: 70,
+          })),
+        );
+        await check("zoomed out");
+        if (touch) continue;
+        await page.mouse.move(500, 60);
+        await page.keyboard.down("Control");
+        await page.mouse.wheel(0, -120);
+        await check("in a zoom");
+        await page.keyboard.up("Control");
+        await page.mouse.wheel(30, 20);
+        await check("in a pan");
+        const handle = await page
+          .locator('[data-page-key="h"] .cpc-label-handle')
+          .first()
+          .boundingBox();
+        await page.mouse.move(
+          handle.x + handle.width / 2,
+          handle.y + handle.height / 2,
+        );
+        await page.mouse.down();
+        await page.mouse.move(handle.x + 60, handle.y + 90, { steps: 4 });
+        await page.waitForSelector('[data-page-key="h"][data-lifted]');
+        await check("lifted");
+        await page.mouse.up();
+        // Its frame over it, as while it is edited.
+        await page.evaluate((c) => window.__update(c), {
+          ...config,
+          pages: pages.map((each) => ({
+            ...each,
+            pinnedLive: each.key === "h",
+          })),
+        });
+        await page.waitForSelector('[data-page-key="h"][data-revealed="true"]');
+        await check("pinned");
+      }
+      assert.equal(
+        await page.evaluate(() => document.querySelector(":modal")),
+        null,
+      );
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test(`${name}: what is fixed to a design's screen stands at rest where it does live, scrolled or not (#33435)`, () =>
+    scrolling(
+      engine,
+      {
+        a: `<!doctype html><html><head><style>body{margin:0;font:16px/30px sans-serif}p{margin:0}#sticky{position:sticky;top:0;height:20px}#top{position:fixed;top:20px;left:0;right:0;height:20px}#bar{position:fixed;bottom:0;left:0;right:0;height:24px}#add{position:fixed;right:10px;bottom:34px;width:20px;height:20px}#dialog{position:fixed;inset:0;margin:auto;width:100px;height:60px}#wide{width:900px}</style></head><body><div id="sticky"></div>${"<p>Line</p>".repeat(40)}<div id="wide">Wide</div><div id="top"></div><div id="bar"></div><div id="add"></div><div id="dialog"></div></body></html>`,
+      },
+      async ({ page, reach, leave, still }) => {
+        const places = (root, from) =>
+          ["sticky", "top", "bar", "add", "dialog"].map((id) => {
+            const { x, y, width, height } = root
+              .querySelector(`#${id}`)
+              .getBoundingClientRect();
+            return [id, x - from.x, y - from.y, width, height].map((value) =>
+              typeof value === "number" ? Math.round(value) : value,
+            );
+          });
+        const atRest = () =>
+          page.evaluate((read) => {
+            const twin = document.querySelector(
+              '[data-page-key="a"] [data-testid="plan-canvas-twin"]',
+            );
+            return new Function(`return (${read})`)()(
+              twin.shadowRoot,
+              twin.getBoundingClientRect(),
+            );
+          }, String(places));
+        const live = (frame) =>
+          frame.evaluate(
+            (read) =>
+              new Function(`return (${read})`)()(document, { x: 0, y: 0 }),
+            String(places),
+          );
+        const untouched = await atRest();
+        let frame = await reach("a");
+        assert.deepEqual(untouched, await live(frame));
+        await page.mouse.wheel(150, 200);
+        await frame.waitForFunction(() => scrollX >= 150 && scrollY >= 200);
+        await leave();
+        const { x, y } = await still("a");
+        assert.ok(x >= 150 && y >= 200, `at rest at ${x}, ${y}`);
+        const scrolled = await atRest();
+        frame = await reach("a");
+        await frame.waitForFunction(() => scrollX >= 150 && scrollY >= 200);
+        assert.deepEqual(scrolled, await live(frame));
+      },
+    ));
+
+  test(`${name}: a design at rest is laid out on its screen, as it is live (#33435)`, () =>
+    scrolling(
+      engine,
+      {
+        a: `<!doctype html><html><head><style>html,body{height:100%;margin:0}#app{height:100%}#app::after{content:"";display:block;height:900px}#foot{position:absolute;left:0;right:0;bottom:0;height:40px}@property --lead{syntax:"*";inherits:false}#rule{--lead:44px;line-height:var(--lead,20px)}#rule b{display:block;line-height:var(--lead,20px)}#wide{height:20px;@media (max-width:1000px){height:50px}}</style></head><body><div id="app"><div id="wide"></div><div id="rule"><b id="inner">Rule</b></div></div><div id="foot"></div></body></html>`,
+      },
+      async ({ page, reach }) => {
+        const read = (root, from) =>
+          ["app", "wide", "rule", "inner", "foot"].map((id) => {
+            const element = root.querySelector(`#${id}`);
+            const { x, y, width, height } = element.getBoundingClientRect();
+            return [
+              id,
+              ...[x - from.x, y - from.y, width, height].map(Math.round),
+            ];
+          });
+        const rest = await page.evaluate((source) => {
+          const twin = document.querySelector(
+            '[data-page-key="a"] [data-testid="plan-canvas-twin"]',
+          );
+          return new Function(`return (${source})`)()(
+            twin.shadowRoot,
+            twin.getBoundingClientRect(),
+          );
+        }, String(read));
+        const frame = await reach("a");
+        const live = await frame.evaluate(
+          (source) =>
+            new Function(`return (${source})`)()(document, { x: 0, y: 0 }),
+          String(read),
+        );
+        assert.deepEqual(rest, live);
+      },
+    ));
+
+  test(`${name}: a design as tall as its screen whose body hides what runs past its side is drawn at rest where it was scrolled to (#33435)`, () =>
+    scrolling(
+      engine,
+      {
+        a: `<!doctype html><html><head><style>html,body{height:100%;margin:0}body{overflow-x:hidden}div{contain:paint;overflow:hidden;text-align:right}p{height:90px;margin:0}p:nth-child(3n){background:#c00}p:nth-child(3n+1){background:#0a0}p:nth-child(3n+2){background:#00c}</style></head><body><div>${"<p>Row</p>".repeat(20)}</div></body></html>`,
+      },
+      async ({ page, reach, leave, still, boxOf }) => {
+        // Its colours alone, clear of its words and of the card's edges.
+        const seen = async () => {
+          const box = await boxOf("a");
+          const clip = {
+            x: Math.round(box.x) + 60,
+            y: Math.round(box.y) + 60,
+            width: 100,
+            height: 200,
+          };
+          return (await page.screenshot({ clip })).toString("base64");
+        };
+        const frame = await reach("a");
+        await page.mouse.wheel(0, 700);
+        await frame.waitForFunction(() => scrollY >= 700);
+        const live = await seen();
+        await leave();
+        assert.ok((await still("a")).y >= 700);
+        assert.ok((await seen()) === live, "drawn at rest as it was live");
+      },
+    ));
+
+  test(`${name}: a design with no height of its own is at rest as tall as it is live, with what is placed from its bottom or loads late (#33435)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 1400 },
+      });
+      let answer;
+      const asked = new Promise((resolve) => {
+        answer = resolve;
+      });
+      const picture = {
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="250"/>',
+      };
+      // Held the first time only: it may be asked for again.
+      let asks = 0;
+      await page.route("**/late.svg", (route) =>
+        ++asks === 1 ? answer(route) : route.fulfill(picture),
+      );
+      const start = "<!doctype html><html><body style='margin:0'>";
+      const designs = {
+        first: `${start}<p>First</p></body></html>`,
+        below: `${start}<h1 style="margin:0;height:60px">Title</h1><div id="mark" style="position:absolute;top:900px;height:20px;width:50px"></div></body></html>`,
+        every: `${start}<style>div{padding:24px;border:1px solid;max-width:200px;margin:0 auto;contain:paint}</style><div style="height:600px"></div><div id="mark" style="height:20px"></div></body></html>`,
+        fixed: `<!doctype html><html><body style="margin:24px;position:fixed"><p style="margin:0;height:1700px">One</p><p id="mark" style="margin:0;height:20px">Two</p></body></html>`,
+        foot: `${start}<div style="height:640px"></div><div id="mark" style="position:absolute;bottom:0;left:0;right:0;height:40px"></div></body></html>`,
+        late: `${start}<img id="mark" src="https://late.invalid/late.svg" style="display:block;width:100%"></body></html>`,
+      };
+      await mount(page, {
+        pool: 0,
+        // All near enough to the view to be drawn, however tall they get.
+        pages: Object.entries(designs).map(([key, html], index) => ({
+          key,
+          title: key,
+          html,
+          placement: { x: (index % 3) * 1280, y: index < 3 ? 0 : 1400 },
+        })),
+      });
+      const route = await asked;
+      const card = (key) =>
+        page.evaluate((k) => {
+          const twin = document.querySelector(
+            `[data-page-key="${k}"] [data-testid="plan-canvas-twin"]`,
+          );
+          const from = twin.getBoundingClientRect();
+          const at = twin.shadowRoot
+            .querySelector("#mark")
+            .getBoundingClientRect();
+          return {
+            width: from.width,
+            height: Math.round(from.height),
+            rest: [at.x - from.x, at.y - from.y, at.height].map(Math.round),
+          };
+        }, key);
+      await route.fulfill(picture);
+      await page.waitForFunction(() => {
+        const twin = document.querySelector(
+          '[data-page-key="late"] [data-testid="plan-canvas-twin"]',
+        );
+        const mark = twin?.shadowRoot.querySelector("#mark");
+        return (
+          mark?.offsetHeight > 500 && twin.offsetHeight >= mark.offsetHeight
+        );
+      });
+      // The copies are drawn a few a frame.
+      await page.waitForFunction(
+        (count) =>
+          document.querySelectorAll('[data-testid="plan-canvas-twin"]')
+            .length === count,
+        Object.keys(designs).length,
+      );
+      // In a frame as tall as the card, as the canvas gives it live.
+      for (const key of ["below", "every", "fixed", "foot"]) {
+        const { width, height, rest } = await card(key);
+        const live = await page.evaluate(
+          async ([html, width, cardHeight]) => {
+            const frame = document.createElement("iframe");
+            frame.style.cssText = `border:0;position:fixed;top:0;left:0;width:${width}px;height:${cardHeight}px`;
+            frame.srcdoc = html;
+            const loaded = new Promise((done) => (frame.onload = done));
+            document.body.append(frame);
+            await loaded;
+            const { document: doc } = frame.contentWindow;
+            const at = doc.querySelector("#mark").getBoundingClientRect();
+            const page = doc.documentElement;
+            const need = Math.max(
+              page.offsetHeight,
+              page.scrollHeight,
+              doc.body.scrollHeight +
+                2 * parseFloat(getComputedStyle(doc.body).marginTop),
+            );
+            frame.remove();
+            return [need, at.x, at.y, at.height].map(Math.round);
+          },
+          [designs[key], width, height],
+        );
+        assert.deepEqual([height, ...rest], live, key);
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test(`${name}: the design being edited keeps its frame and what was typed in it while others come and go (#33435)`, () =>
+    scrolling(
+      engine,
+      {
+        a: LONG.replace("<body>", '<body><input id="name">'),
+        b: LONG,
+        c: LONG,
+      },
+      async ({ page, reach, leave, still }) => {
+        const frame = await reach("a");
+        await frame.locator("#name").click();
+        await page.keyboard.type("Ada");
+        const own = await page.$('[data-page-key="a"] iframe');
+        await frame.evaluate(() => {
+          window.same = true;
+        });
+        const kept = async () => {
+          assert.ok(await own.evaluate((element) => element.isConnected));
+          assert.deepEqual(
+            await frame.evaluate(() => [
+              window.same,
+              document.querySelector("#name").value,
+            ]),
+            [true, "Ada"],
+          );
+        };
+        for (const [on, off] of [
+          ["b", null],
+          ["c", "b"],
+          ["b", "c"],
+        ]) {
+          await reach(on);
+          if (off) await still(off);
+          await kept();
+        }
+        await leave();
+        await kept();
+      },
+      "a",
+    ));
+
+  test(
+    `${name}: a list that moves itself while nobody uses it keeps the person's place (#33435)`,
+    withListWheel(engine, () =>
+      scrolling(
+        engine,
+        {
+          a: AREA(
+            ROWS,
+            'window.reply=()=>{area.insertAdjacentHTML("beforeend","<p>Reply</p>");area.scrollTop=9999}',
+          ),
+        },
+        async ({ page, reach, leave, still }) => {
+          let frame = await reach("a", 60);
+          await page.mouse.wheel(0, 120);
+          await frame.waitForFunction(
+            () => document.getElementById("area").scrollTop >= 120,
+          );
+          await leave();
+          const { inner } = await still("a");
+          await page.evaluate(() => {
+            window.__said.length = 0;
+          });
+          frame = await reach("a", 60);
+          await page.waitForFunction(() =>
+            window.__said.some((each) => each.settled === true),
+          );
+          await areaAt(frame, inner);
+          // Its own doing, once settled, and the canvas hears where it stands.
+          await frame.evaluate(() => window.reply());
+          await page.waitForFunction(
+            (top) =>
+              window.__said
+                .filter((each) => each.type === "cp-plan-dom-snapshot")
+                .at(-1)?.scroll.inner[0]?.top > top,
+            inner,
+          );
+          await leave();
+          await still("a");
+          frame = await reach("a", 60);
+          await areaAt(frame, inner);
+        },
+      ),
+    ),
+  );
+
+  test(`${name}: a design that scrolls itself after a wheel the canvas took is not kept there (#33435)`, () =>
+    scrolling(
+      engine,
+      { a: LONG.replace("<style>", "<style>html{overflow:hidden}") },
+      async ({ page, reach, still, count }) => {
+        const frame = await reach("a");
+        await page.waitForFunction(() =>
+          window.__said.some((each) => each.settled === true),
+        );
+        await page.mouse.wheel(0, 40);
+        await page.waitForFunction(() =>
+          window.__said.some((each) => each.owner === "canvas"),
+        );
+        await frame.evaluate(
+          () =>
+            new Promise((done) => {
+              addEventListener("scroll", () => requestAnimationFrame(done), {
+                once: true,
+              });
+              scrollTo(0, 300);
+            }),
+        );
+        // The canvas holds its designs while it pans: until it has stopped, a
+        // move of the pointer leaves none.
+        for (let n = 0; n < 200 && (await page.$("iframe")); n += 1) {
+          await page.mouse.move(1278 + (n % 2), 799);
+          await page.evaluate(() => new Promise(requestAnimationFrame));
+        }
+        assert.equal((await still("a")).y, 0);
+        assert.equal(await count("cp-plan-scrolled"), 0);
+      },
+    ));
+}
+
+const CHANGEABLE = `<!doctype html><html><body style="margin:0;font:16px sans-serif"><input id="i" aria-label="Name" style="display:block;margin:12px;width:120px;height:32px"><input id="c" type="checkbox" style="display:block;margin:20px;width:24px;height:24px"><button id="b" style="margin:20px" onclick="n.textContent=+n.textContent+1">Add</button><span id="n">0</span></body></html>`;
+
+for (const [name, engine] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+]) {
+  test(`${name}: with a mouse, six changed designs stay live; the one let go past six is given back its text and tick each time it is live again, not what its script drew, and that is no new change (#33435, #33634)`, async () => {
+    const browser = await engine.launch();
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 800 },
+      });
+      await page.addInitScript(() => {
+        window.__changed = {};
+        window.addEventListener("message", (event) => {
+          if (event.data?.type !== "cp-plan-changed") return;
+          const frame = [...document.querySelectorAll("iframe")].find(
+            (each) => each.contentWindow === event.source,
+          );
+          const key = frame?.closest("[data-page-key]")?.dataset.pageKey;
+          if (key) window.__changed[key] = event.data.changed;
+        });
+      });
+      const keys = ["a", "b", "c", "d", "e", "f", "g"];
+      await mount(page, {
+        pool: 2,
+        pages: keys.map((key, index) => ({
+          key,
+          title: key,
+          html: CHANGEABLE,
+          viewport: { width: 160, height: 220 },
+          placement: { x: index * 180, y: 0 },
+        })),
+      });
+      const live = () =>
+        page.evaluate(() =>
+          [...document.querySelectorAll("[data-page-key]")]
+            .filter((el) => el.querySelector("iframe"))
+            .map((el) => el.dataset.pageKey)
+            .sort(),
+        );
+      const boxOf = (key) =>
+        page.locator(`[data-page-key="${key}"]`).boundingBox();
+      const reach = async (key) => {
+        const box = await boxOf(key);
+        await page.mouse.move(box.x + box.width - 12, box.y + box.height - 12);
+        const frame = await page.waitForSelector(
+          `[data-page-key="${key}"][data-revealed="true"] iframe`,
+          { timeout: 5_000 },
+        );
+        return frame.contentFrame();
+      };
+      const press = async (frame, id) => {
+        const box = await (await frame.$(id)).boundingBox();
+        await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      };
+      const held = (frame) =>
+        frame.evaluate(() => ({
+          text: document.getElementById("i").value,
+          tick: document.getElementById("c").checked,
+          count: document.getElementById("n").textContent,
+        }));
+      for (const key of keys) {
+        const frame = await reach(key);
+        await press(frame, "#c");
+        await press(frame, "#b");
+        await press(frame, "#i");
+        await page.keyboard.type(`kept ${key}`);
+        await page.waitForFunction((k) => window.__changed[k] === true, key);
+        assert.deepEqual(await held(frame), {
+          text: `kept ${key}`,
+          tick: true,
+          count: "1",
+        });
+        if (key === "f") assert.deepEqual(await live(), keys.slice(0, 6));
+      }
+      await page.waitForFunction(
+        () => !document.querySelector('[data-page-key="a"] iframe'),
+      );
+      assert.deepEqual(await live(), keys.slice(1));
+      // Twice: what was given back is itself given back.
+      for (let round = 0; round < 2; round += 1) {
+        const frame = await reach("a");
+        await frame.waitForFunction(
+          () =>
+            document.getElementById("i").value === "kept a" &&
+            document.getElementById("c").checked,
+          null,
+          { timeout: 5_000 },
+        );
+        assert.deepEqual(await held(frame), {
+          text: "kept a",
+          tick: true,
+          count: "0",
+        });
+        assert.equal(await page.evaluate(() => window.__changed.a), false);
+        // The one let go for it, live again, is one more than six.
+        const now = await live();
+        assert.equal(now.length, 6);
+        await press(await reach(keys.find((key) => !now.includes(key))), "#c");
+        await page.waitForFunction(
+          () => !document.querySelector('[data-page-key="a"] iframe'),
+          null,
+          { timeout: 5_000 },
+        );
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+const PLAIN = `<!doctype html><html><body style="margin:0;font:16px sans-serif">Nothing here takes the focus</body></html>`;
+
+for (const [name, engine] of [
+  ["Chromium", chromium],
+  ["WebKit", webkit],
+]) {
+  for (const [kind, html, answers] of [
+    ["a field", FORM, true],
+    ["nothing to focus", PLAIN, true],
+    ["a page that says nothing", PLAIN, false],
+  ])
+    test(`${name}: a design with ${kind}, reached with Tab, keeps its box's focus ring once it is live, until the focus moves on; a press shows none (#33435)`, async () => {
+      const browser = await engine.launch();
+      try {
+        const page = await browser.newPage({
+          viewport: { width: 1280, height: 800 },
+        });
+        if (!answers)
+          await page.addInitScript(() => {
+            window.addEventListener(
+              "message",
+              (event) => event.stopImmediatePropagation(),
+              true,
+            );
+          });
+        const canvas = {
+          pool: 1,
+          pages: [
+            {
+              key: "a",
+              title: "A",
+              html,
+              viewport: { width: 300, height: 300 },
+            },
+          ],
+        };
+        await mount(page, canvas);
+        await page.mouse.move(1279, 799);
+        const twin = '[data-testid="plan-canvas-twin"][role="button"]';
+        const live = '[data-page-key="a"][data-revealed="true"] iframe';
+        const box = page.locator('[data-page-key="a"]');
+        const settled = () =>
+          page.evaluate(
+            () =>
+              new Promise((done) =>
+                requestAnimationFrame(() => requestAnimationFrame(done)),
+              ),
+          );
+        /** Which has the focus, and whether the box draws its ring. */
+        const at = async () => {
+          await settled();
+          return box.evaluate((el) => ({
+            frame: document.activeElement === el.querySelector("iframe"),
+            ring: getComputedStyle(el).outlineStyle === "solid",
+          }));
+        };
+        const outline = (style) =>
+          page.waitForFunction(
+            (wanted) =>
+              getComputedStyle(document.querySelector('[data-page-key="a"]'))
+                .outlineStyle === wanted,
+            style,
+            { timeout: 2_000 },
+          );
+        const tabIn = async () => {
+          for (let n = 0; n < 12 && !(await at()).frame; n += 1) {
+            await page.keyboard.press("Tab");
+            if (
+              await page.evaluate(
+                (s) => document.activeElement.matches(s),
+                twin,
+              )
+            )
+              await page.waitForSelector(live);
+          }
+        };
+        await page.waitForSelector(twin);
+        await tabIn();
+        const frame = await (await page.waitForSelector(live)).contentFrame();
+        assert.equal(
+          await frame.evaluate(() => document.activeElement === document.body),
+          true,
+          "nothing in the design has the focus yet",
+        );
+        assert.deepEqual(await at(), { frame: true, ring: true });
+        if (kind === "a field") {
+          await page.keyboard.press("Tab");
+          await frame.waitForFunction(() => document.activeElement.id === "i");
+          await outline("none");
+        }
+        // Back out: past the box itself, a tab stop with the same ring.
+        for (let n = 0; n < 4; n += 1) {
+          await page.keyboard.press("Shift+Tab");
+          await settled();
+          if (await box.evaluate((el) => !el.contains(document.activeElement)))
+            break;
+        }
+        await outline("none");
+        // By a press on the design: no ring.
+        await mount(page, canvas);
+        await page.waitForSelector(twin);
+        const rect = await box.boundingBox();
+        await page.mouse.click(rect.x + 60, rect.y + rect.height - 40);
+        await page.waitForSelector(live);
+        assert.equal((await at()).ring, false);
+      } finally {
+        await browser.close();
+      }
+    });
+}
 
 // As ROWS, but the row comes a moment after the click (a fetch's answer).
 const ROWS_LATER = ROWS.replace(
@@ -2360,7 +4576,10 @@ header { height: 56px; display: flex; align-items: center; padding: 0 24px; back
 .card { margin: 24px; padding: 20px; border-radius: 12px; background: rgb(51, 65, 85); }
 .btn { display: inline-block; padding: 10px 18px; border-radius: 8px; background: rgb(59, 130, 246); color: white; }
 @media (max-width: 600px) { .card { margin: 12px; } }
-</style></head><body><header>Team Billing</header><div class="card"><p>Seats: 18 · $720/mo</p><span class="btn">Save changes</span></div></body></html>`;
+/* Tailwind's \`ring-1\`, whose width adds a registered length's bare zero (#33435). */
+@property --offset { syntax: "<length>"; inherits: false; initial-value: 0; }
+.ring { --ring: inset 0 0 0 calc(3px + var(--offset)) rgb(248, 113, 113); box-shadow: var(--ring); }
+</style></head><body><header>Team Billing</header><div class="card"><p>Seats: 18 · $720/mo</p><span class="btn ring">Save changes</span></div></body></html>`;
 
 for (const [name, engine, width, height] of [
   ["Chromium", chromium, 1280, 800],
@@ -2444,8 +4663,21 @@ for (const [name, engine, width, height] of [
             ? { frames: 1, twinHidden: true }
             : { frames: 0, twinHidden: false },
         );
+        const root = pinnedLive
+          ? await (await page.$('[data-page-key="d"] iframe')).contentFrame()
+          : page;
         return {
           rect,
+          // A thin outline is far under the pixels allowed to differ below.
+          ring: await root.evaluate(
+            () =>
+              getComputedStyle(
+                (
+                  document.querySelector('[data-testid="plan-canvas-twin"]')
+                    ?.shadowRoot ?? document
+                ).querySelector(".ring"),
+              ).boxShadow,
+          ),
           png: await page.screenshot({
             clip: {
               x: rect.x,
@@ -2459,6 +4691,8 @@ for (const [name, engine, width, height] of [
       const twin = await shot(false);
       const live = await shot(true);
       assert.deepEqual(twin.rect, live.rect, "no layout shift");
+      assert.match(live.ring, /3px inset$/);
+      assert.equal(twin.ring, live.ring);
       const differ = await pixelDifference(page, twin.png, live.png);
       const strict = await pixelDifference(page, twin.png, live.png, 0);
       t.diagnostic(
@@ -2920,7 +5154,19 @@ async function proxyScene(
       const wrap = frame?.closest(".cpc-frame, .cpc-twin-frame");
       return wrap ? wrap.style.clipPath || wrap.style.webkitClipPath || "" : "";
     });
-  return { browser, page, at, tap, frame, proxyOn, proxyField, hole };
+  // It goes with the canvas's next drawing, a moment after the proxy's mark.
+  const noHole = () =>
+    page.waitForFunction(
+      () => {
+        const wrap = document
+          .querySelector('iframe[title="b"]')
+          ?.closest(".cpc-frame, .cpc-twin-frame");
+        return !wrap?.style.clipPath && !wrap?.style.webkitClipPath;
+      },
+      null,
+      { timeout: 5_000 },
+    );
+  return { browser, page, at, tap, frame, proxyOn, proxyField, hole, noHole };
 }
 
 for (const [name, engine] of [
@@ -3173,7 +5419,7 @@ test("WebKit touch at 390 × 844: a tap elsewhere on the design commits the valu
       null,
       { timeout: 5_000 },
     );
-    assert.equal(await scene.hole(), "", "no hole left in the frame");
+    await scene.noHole();
     const field = await scene.proxyField();
     assert.equal(field.inert, true, "the twin is inert again");
     assert.equal(field.focused, false);
@@ -3231,7 +5477,7 @@ test("WebKit touch at 40%: a contenteditable editor that cancels beforeinput fal
       null,
       { timeout: 5_000 },
     );
-    assert.equal(await scene.hole(), "");
+    await scene.noHole();
     assert.equal((await scene.proxyField()).inert, true);
     const frame = await scene.frame();
     await scene.tap(100, 40);
@@ -3467,7 +5713,7 @@ test("WebKit touch at 40%: Tab moves the proxy to the next text field and Shift+
       "IFRAME",
       "the frame has the focus, not the page",
     );
-    assert.equal(await scene.hole(), "");
+    await scene.noHole();
   } finally {
     await scene.browser.close();
   }
@@ -3791,7 +6037,8 @@ test("Chromium 1280 × 800: a page's state strip switches its Static Twin, is gi
     await again.waitForFunction(
       () => !document.getElementById("s-error").hidden,
     );
-    await again.click("button");
+    // Pressed by a script: a person's press would keep the page live (#33435).
+    await again.evaluate(() => document.querySelector("button").click());
     await page.waitForFunction(
       () =>
         document
@@ -4024,7 +6271,10 @@ test("Chromium 1024 × 800, three groups: a wheel over the strip scrolls its pil
     await page.evaluate(() =>
       window.__view.update(() => ({ fit: false, scale: 0.45, x: 200, y: 200 })),
     );
-    await page.waitForSelector('[data-testid="plan-canvas-states-scroll"]');
+    // Its cut edge is marked once it has been measured.
+    await page.waitForSelector(
+      '[data-testid="plan-canvas-states-scroll"][data-cut-end]',
+    );
     const strip = page.getByTestId("plan-canvas-states-scroll");
     const read = () =>
       strip.evaluate((el) => ({

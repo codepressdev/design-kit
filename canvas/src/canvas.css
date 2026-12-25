@@ -57,6 +57,22 @@
   box-sizing: border-box;
 }
 
+/* #33435: the lengths of the focus ring, which follow the zoom, set inline on
+   each page. They do not inherit: a custom property passes into a twin's
+   shadow root, so each zoom step restyled every element of every design. Only
+   `.cpc-page` itself reads them. Never take a registered property like these
+   with `inherit` in a part below: WebKit keeps the first value there when the
+   one above changes. The toolbar's lengths are plain, so its parts follow. */
+@property --cpc-focus-width {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --cpc-focus-offset {
+  syntax: "*";
+  inherits: false;
+}
+
 /* The canvas: a dotted ground (the dots are drawn in `color`). */
 .cpc-canvas {
   position: relative;
@@ -350,11 +366,13 @@
 }
 
 /* #30155: a page reached by the keyboard (its box, or the twin standing in
-   for it): a ring outside the box at 2 screen px whatever the zoom
+   for it, or its frame while nothing in it has the focus): a ring outside
+   the box at 2 screen px whatever the zoom
    (`--cpc-focus-width` and `--cpc-focus-offset` follow the scale), as the
    linked ring is. A mouse or touch press shows none. */
 .cpc-page:focus-visible,
-.cpc-page:has(.cpc-twin:focus-visible) {
+.cpc-page:has(.cpc-twin:focus-visible),
+.cpc-page[data-key-ring] {
   outline: var(--cpc-focus-width, 2px) solid var(--cpc-primary);
   outline-offset: var(--cpc-focus-offset, 3px);
 }
@@ -905,6 +923,15 @@ button.cpc-label-title:focus-visible {
    content may be skipped again, and what is typed goes before the rest. */
 .cpc-canvas--touch .cpc-twin[data-text-proxy] {
   content-visibility: visible;
+}
+
+/* #33435: with a mouse or trackpad each twin is a layer of its own in WebKit,
+   so a pan or a zoom moves what is already painted instead of painting every
+   design again at each step. Not on touch, where layers cost memory, and not
+   in Chromium, where such a layer loses subpixel text antialiasing: a twin's
+   words would be lighter than its live frame's. */
+.cpc-canvas--twin-layers .cpc-twin-clip {
+  will-change: transform;
 }
 
 /* #33478: a page drawn from its picture, where its twin would be. No layer

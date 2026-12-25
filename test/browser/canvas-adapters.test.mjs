@@ -39,6 +39,7 @@ import { layoutPath, resolveRoots } from "../../src/canvas/discover.mjs";
 import { checkFraming } from "../../src/canvas/framing.mjs";
 import { runtimeAsset } from "../../src/canvas/runtime.mjs";
 import { startCanvasServer } from "../../src/canvas/server.mjs";
+import { reachPage } from "../helpers/reach-page.mjs";
 
 const scratch = mkdtempSync(
   join(process.env.TMPDIR || tmpdir(), "design-kit-canvas-adapters-"),
@@ -120,9 +121,8 @@ function adapterFolder(name) {
     join(dir, "flow.mmd"),
     "flowchart LR\n  A[Agent writes file] --> B{Canvas}\n  B --> C[Page]\n",
   );
-  // Three to a row, so every page is in view (and live, as a desktop
-  // keeps up to six pages live) at the window's size: a page off the view
-  // is drawn as its Static Twin, with no frame to read.
+  // Three to a row, so every page is in view at the window's size, where the
+  // pointer can reach it: until then it is drawn as its Static Twin.
   const keys = [
     "counter.jsx",
     "typed.tsx",
@@ -170,6 +170,7 @@ const frameOf = (page, key) =>
 
 /** Waits for the counter, the typed list, both cards and the diagram. */
 async function assertAdapters(page) {
+  await reachPage(page, "counter.jsx");
   const counter = frameOf(page, "counter.jsx");
   await counter.locator("#count").waitFor({ timeout: 40_000 });
   assert.equal(await counter.locator("#count").textContent(), "0");
@@ -185,12 +186,14 @@ async function assertAdapters(page) {
   await counter.locator("#add").click();
   assert.equal(await counter.locator("#count").textContent(), "2");
 
+  await reachPage(page, "typed.tsx");
   const typed = frameOf(page, "typed.tsx");
   assert.equal(
     await typed.locator("#typed").textContent({ timeout: 40_000 }),
     "AlphaBeta",
   );
 
+  await reachPage(page, "needs-lodash.jsx");
   const unsupported = frameOf(page, "needs-lodash.jsx").locator(
     "[data-cpc-card=unsupported-import]",
   );
@@ -201,6 +204,7 @@ async function assertAdapters(page) {
     /^Unsupported import: lodash$/,
   );
 
+  await reachPage(page, "broken.jsx");
   const syntax = frameOf(page, "broken.jsx").locator(
     "[data-cpc-card=syntax-error]",
   );
@@ -211,6 +215,7 @@ async function assertAdapters(page) {
     /^Syntax error on line 4/,
   );
 
+  await reachPage(page, "flow.mmd");
   const diagram = frameOf(page, "flow.mmd").locator(
     "#root[data-cpc-rendered=mermaid] svg",
   );

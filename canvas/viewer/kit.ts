@@ -14,6 +14,7 @@ import {
   planFetchRanks,
   PLAN_FETCH_CONCURRENCY,
 } from "../src/fetchQueue.ts";
+import { planPagePaper, type PlanPagePaper } from "../src/shadowTwin.ts";
 import type { ShareStatus, ViewerConfig } from "./model.ts";
 
 export type KitTheme = "light" | "dark";
@@ -373,7 +374,8 @@ export function kitPlacements(
 
 export type KitDoc =
   | { status: "loading" }
-  | { status: "ready"; html: string; rev: string }
+  /** `paper`: as a folder's page has it (`DocLoad`). */
+  | { status: "ready"; html: string; paper: PlanPagePaper; rev: string }
   | { status: "error"; rev: string };
 
 /**
@@ -432,7 +434,9 @@ export function useKitDocs(
             url.searchParams.set("rev", rev);
             const response = await fetch(url.href, { cache: "no-store" });
             if (!response.ok) throw new Error(String(response.status));
-            settle({ status: "ready", html: await response.text(), rev });
+            const html = await response.text();
+            const paper = planPagePaper(html);
+            settle({ status: "ready", html, paper, rev });
           } catch {
             settle({ status: "error", rev });
           }
