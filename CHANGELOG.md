@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.4
+
+### Patch Changes
+
+- bafd3a0: On a phone, a tap on a button or a text field of a design works from the moment the design is drawn. Before, a tap in the first instant did nothing.
+
 ## 0.39.3
 
 ### Patch Changes
