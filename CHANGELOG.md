@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.2
+
+### Patch Changes
+
+- 4df26cb: Downloading a kit through an HTTPS proxy no longer fails at random with `ECONNRESET`.
+
 ## 0.39.1
 
 ### Patch Changes
