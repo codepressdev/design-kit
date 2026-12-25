@@ -3022,7 +3022,7 @@ test("Chromium desktop: a click on a twin's text field focuses the frame's field
   }
 });
 
-test("WebKit touch at 40%: the tap's caret is kept, a page script's reformatting is mirrored with the caret at its end, and a committed composition arrives intact (#30096)", async () => {
+test("WebKit touch at 40%: the tap's caret is kept, a page script's reformatting is mirrored with the caret at its end, and a composition arrives as it is typed (#30096, #33904)", async () => {
   const scene = await proxyScene(webkit, "WebKit", { html: CARD, scale: 0.4 });
   const { page } = scene;
   try {
@@ -3067,12 +3067,21 @@ test("WebKit touch at 40%: the tap's caret is kept, a page script's reformatting
         .shadowRoot.querySelector("#i");
       return field.value === "1234 5678" && field.selectionStart === 9;
     });
-    // A committed composition (an IME's): only its end is sent, intact.
+    // A composition (an IME's) is said as it is typed, as the page would hear
+    // it typed there: a press on its Send may come before the end.
     const inputs = await frame.evaluate(() => {
       window.__inputs = [];
       document
         .getElementById("i")
-        .addEventListener("input", (event) => window.__inputs.push(event.data));
+        .addEventListener("input", (event) =>
+          window.__inputs.push([event.data, event.isComposing]),
+        );
+      for (const type of ["start", "end"])
+        document
+          .getElementById("i")
+          .addEventListener(`composition${type}`, (event) =>
+            window.__inputs.push([type, event.data]),
+          );
     });
     void inputs;
     await page.evaluate(() => {
@@ -3099,16 +3108,31 @@ test("WebKit touch at 40%: the tap's caret is kept, a page script's reformatting
           inputType: "insertCompositionText",
         }),
       );
+      // Safari confirms it: out, then in again.
+      for (const [value, inputType] of [
+        ["", "deleteCompositionText"],
+        ["日本", "insertFromComposition"],
+      ]) {
+        field.value = value;
+        field.dispatchEvent(
+          new InputEvent("input", { data: value || null, inputType }),
+        );
+      }
       field.dispatchEvent(
         new CompositionEvent("compositionend", { data: "日本" }),
       );
     });
     await frame.waitForFunction(
-      () => document.getElementById("i").value === "日本",
+      () => window.__inputs.some(([type]) => type === "end"),
       null,
       { timeout: 5_000 },
     );
-    assert.deepEqual(await frame.evaluate(() => window.__inputs), ["日本"]);
+    assert.deepEqual(await frame.evaluate(() => window.__inputs), [
+      ["start", ""],
+      ["にほ", true],
+      ["日本", true],
+      ["end", "日本"],
+    ]);
   } finally {
     await scene.browser.close();
   }

@@ -1180,6 +1180,9 @@ function runBridge({
         identifier,
         clientX,
         clientY,
+        // Its frame is drawn at half size, 10 px in.
+        screenX: clientX / 2 + 10,
+        screenY: clientY / 2 + 10,
       })),
       ...extra,
     });
@@ -1494,6 +1497,9 @@ test("the bridge forwards two fingers on the page as a pinch, and leaves one fin
       clientX: 200,
       clientY: 180,
       distance: 200,
+      screenX: 110,
+      screenY: 100,
+      screenDistance: 100,
     },
   ]);
   assert.equal(
@@ -1511,6 +1517,9 @@ test("the bridge forwards two fingers on the page as a pinch, and leaves one fin
       clientX: 210,
       clientY: 350,
       distance: 500,
+      screenX: 115,
+      screenY: 185,
+      screenDistance: 250,
     },
   ]);
   // Safari's gesture for the same fingers is held, and not forwarded: the
@@ -1539,6 +1548,38 @@ test("the bridge forwards two fingers on the page as a pinch, and leaves one fin
       clientY: 4,
     },
   ]);
+});
+
+test("the last move of a pinch made before the canvas drew the step ahead is said once it has, unless a newer one comes first (#33904)", () => {
+  const later = [];
+  const { posted, fire, hear } = runBridge({ later });
+  const at = (spread) => [
+    [1, 100 - spread, 50],
+    [2, 100 + spread, 50],
+  ];
+  const said = () =>
+    posted
+      .splice(0)
+      .map(({ step, screenDistance, late }) => [step, screenDistance, !!late]);
+  const wait = () => {
+    for (const { act } of later.splice(0)) act();
+  };
+  fire("touchstart", at(20));
+  fire("touchmove", at(22));
+  fire("touchmove", at(24));
+  fire("touchmove", at(26));
+  said();
+  later.splice(0);
+  hear(planPinchDrawn(2));
+  assert.deepEqual(said(), []);
+  wait();
+  assert.deepEqual(said(), [[3, 26, true]]);
+  // A newer move, measured in the frame as it now is, takes its place.
+  fire("touchmove", at(28));
+  hear(planPinchDrawn(3));
+  fire("touchmove", at(30));
+  wait();
+  assert.deepEqual(said(), [[4, 30, false]]);
 });
 
 test("the bridge says a pinch one step at a time: the next only once the canvas drew the last", () => {
@@ -1573,7 +1614,8 @@ test("the bridge says a pinch one step at a time: the next only once the canvas 
     posted.splice(0).map((message) => [message.step, message.distance]),
     [[3, 60]],
   );
-  // Lifting never waits, and a new pinch starts afresh, unanswered or not.
+  // Lifting never waits: the last move is said first, as measured before the
+  // step ahead of it was drawn. A new pinch starts afresh, unanswered or not.
   fire("touchend", [[2, 132, 50]]);
   fire("touchstart", [
     [2, 132, 50],
@@ -1584,11 +1626,19 @@ test("the bridge says a pinch one step at a time: the next only once the canvas 
     [5, 182, 50],
   ]);
   assert.deepEqual(
-    posted.splice(0).map((message) => [message.phase, message.step]),
+    posted
+      .splice(0)
+      .map(({ phase, step, screenDistance, late }) => [
+        phase,
+        step,
+        screenDistance,
+        late,
+      ]),
     [
-      ["end", undefined],
-      ["start", 4],
-      ["move", 5],
+      ["move", 4, 32, true],
+      ["end", undefined, undefined, undefined],
+      ["start", 5, 20, undefined],
+      ["move", 6, 25, undefined],
     ],
   );
   // An answer to the pinch before is not this one's.

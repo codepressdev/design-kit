@@ -15,10 +15,11 @@
  *   person sees and touches the proxy through the frame. It sits in canvas
  *   space, so it follows pan and zoom, and it is drawn by the page's own CSS
  *   in the twin (`:focus`, `::placeholder` and all);
- * - each value, caret and committed composition goes over the bridge to the
- *   frame's field, which takes it as typing (an input event, a change at
- *   the end), and the frame says back the field's value (a script may
- *   reformat it) and box;
+ * - each value and caret goes over the bridge to the frame's field, which
+ *   takes it as typing (an input event, a change at the end), and the frame
+ *   says back the field's value (a script may reformat it) and box. What the
+ *   page does to a text it has stands (#33904): one it sent and emptied is
+ *   not said again;
  * - blur, Enter, a pan or pinch, eviction, the field going or the frame
  *   failing end it: the value is committed, then the hole closes and the twin
  *   is inert again, with no visible change. The frame is on top from then
@@ -48,6 +49,7 @@ import {
   type PlanProxyDrawn,
   type PlanProxyEndKey,
   type PlanField,
+  type PlanProxyEdit,
   type PlanProxyLook,
   type PlanProxyState,
 } from "./planBridge.ts";
@@ -275,6 +277,69 @@ export function caretAtPoint(el: HTMLElement, clientX: number): number | null {
   return best;
 }
 
+/** Where a tap at a client point is across a field: 0 at its left edge, 1 at
+ *  its right. */
+function acrossField(el: HTMLElement, clientX: number): number {
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 ? (clientX - rect.left) / rect.width : Number.NaN;
+}
+
+/**
+ * The part of a search field its clear button takes while it has text
+ * (#33904), as `acrossField` says it; null where it has none. No engine says
+ * where the button is, but it takes its room from the text's: a text too long
+ * for the field scrolls that much further with it than without. Asked with a
+ * style sheet for an instant, so nothing in the page changes: no script hears
+ * of it, and the field keeps its caret and what is being composed. The bridge
+ * has the same (`searchClear`).
+ */
+export function searchClear(el: HTMLElement): [number, number] | null {
+  if (el.localName !== "input" || (el as HTMLInputElement).type !== "search")
+    return null;
+  const view = el.ownerDocument.defaultView;
+  const root = el.getRootNode() as Document | ShadowRoot;
+  const Sheet = (view as (Window & typeof globalThis) | null)?.CSSStyleSheet;
+  if (!view || !root.adoptedStyleSheets || !Sheet?.prototype.replaceSync)
+    return null;
+  const had = [...root.adoptedStyleSheets];
+  const sheet = new Sheet();
+  const field = "input[type=search]:not(#a#a#a)";
+  const button = `${field}::-webkit-search-cancel-button`;
+  const scrolls = (css: string, more = "") => {
+    sheet.replaceSync(`${field}{transition:none!important;${css}}${more}`);
+    return el.scrollWidth;
+  };
+  let own = 0;
+  root.adoptedStyleSheets = [...had, sheet];
+  try {
+    const wide = "letter-spacing:9999px!important";
+    own = scrolls(wide) - scrolls(wide, `${button}{display:none!important}`);
+    scrolls("");
+  } finally {
+    root.adoptedStyleSheets = had;
+  }
+  const style = view.getComputedStyle(el);
+  const width = el.offsetWidth;
+  if (own < 3 || own > width) return null;
+  const from =
+    style.direction === "rtl"
+      ? (parseFloat(style.borderLeftWidth) || 0) +
+        (parseFloat(style.paddingLeft) || 0)
+      : width -
+        own -
+        (parseFloat(style.borderRightWidth) || 0) -
+        (parseFloat(style.paddingRight) || 0);
+  return [from / width, (from + own) / width];
+}
+
+/** Whether a tap at a client point is on the clear button a search field
+ *  shows. */
+function onClearButton(el: HTMLElement, clientX: number): boolean {
+  const button = proxyValueOf(el) === "" ? null : searchClear(el);
+  const at = acrossField(el, clientX);
+  return button !== null && at >= button[0] && at <= button[1];
+}
+
 /** How long after the frame has the field its look is said again: a
  *  focus style that transitions has reached its end by then. */
 export const PLAN_PROXY_LOOK_SETTLE_MS = 400;
@@ -394,6 +459,7 @@ function pictureControl(
   const style = doc.createElement("style");
   style.textContent =
     "::placeholder{color:var(--cp-placeholder);opacity:1}" +
+    "[data-no-clear]::-webkit-search-cancel-button{display:none}" +
     "[data-field]{position:absolute;box-sizing:border-box;margin:0;" +
     "appearance:none;-webkit-appearance:none;outline:none;resize:none;" +
     "overflow:hidden;background:transparent;border:0 solid transparent;" +
@@ -449,6 +515,7 @@ function drawPictureControl(
   }
   if (drawn.placeholder) live.el.setAttribute("placeholder", drawn.placeholder);
   live.host.style.setProperty("--cp-placeholder", drawn.placeholderColor);
+  live.el.toggleAttribute("data-no-clear", !drawn.clears);
 }
 
 /** The proxies started so far, each one's `id`. */
@@ -472,6 +539,11 @@ interface Live {
    *  promoted it to be replayed first. */
   since: unknown;
   tapSeen: boolean;
+  /** The Enter in a textarea it ends on, before its frame was heard. */
+  step: PlanTypedStep | null;
+  /** Where across a picture's search field the tap was (`acrossField`): on its
+   *  clear button, which only the frame can tell, it clears the field. */
+  clear?: number;
   seq: number;
   /** Its own number: the frame's answers carry it back. */
   id: number;
@@ -491,11 +563,24 @@ interface Live {
   lookTimer: ReturnType<typeof setTimeout> | null;
 }
 
+/** An Enter in a textarea, the last thing typed: the page may send the text
+ *  (#33904), so what was there before it is said first, and the key with the
+ *  new line it made. One with more typed after it is that new line only: the
+ *  page, live long after, would send at once and take the rest with it. */
+interface PlanTypedStep {
+  at: number;
+  before: PlanProxyState;
+  after: PlanProxyState;
+  edit: PlanProxyEdit;
+}
+
 /** What was typed in a proxy that ended before its frame was heard. */
 export interface PlanTypedAhead {
   path: number[];
   picture: PagePictureField | null;
   state: PlanProxyState;
+  step: PlanTypedStep | null;
+  clear?: number;
   typed: boolean;
   key?: PlanProxyEndKey;
 }
@@ -539,7 +624,7 @@ export interface TwinTextProxy {
   /** The frame's bridge can take messages: what was typed in a proxy that has
    *  ended goes in. Before a tap is made there, on one of `controls`: that may
    *  send it. */
-  flush: (controls?: readonly PageControlTap[]) => void;
+  flush: (controls?: readonly PageControlTap[], tappedAt?: number) => void;
   /** A bridge message from the frame; true when it was the proxy's. */
   onMessage: (message: PlanBridgeMessage) => boolean;
   /** The frame went (eviction, a new frame): the proxy it had ends at once. */
@@ -548,8 +633,9 @@ export interface TwinTextProxy {
    *  focus): a tap elsewhere on the design, which blurs the proxy. */
   frameUsed: () => void;
   /** The person went elsewhere (#33479): the proxy ends, and what they typed
-   *  goes in its field, but no Enter or Tab is made after it. */
-  leave: () => void;
+   *  goes in its field, but no Enter or Tab is made after it. `gone`: from
+   *  the page, so a tap on a clear button is not made either. */
+  leave: (gone?: boolean) => void;
 }
 
 /** The text the person left in the field at that path, if it is that kind of
@@ -597,6 +683,7 @@ export function useTwinTextProxy({
   onFocus,
   onRestart = () => {},
   onGive = () => {},
+  leftFor = () => false,
 }: {
   enabled: boolean;
   frameRef: RefObject<HTMLIFrameElement | null>;
@@ -618,6 +705,10 @@ export function useTwinTextProxy({
   onRestart?: () => void;
   /** What the person typed here is about to go into the frame's fields. */
   onGive?: () => void;
+  /** What takes the focus of a page that is let go while it is typed in: the
+   *  frame of the page the person went to, null when that has none for them,
+   *  false when they went to no other page. */
+  leftFor?: () => HTMLIFrameElement | null | false;
 }): TwinTextProxy {
   const liveRef = useRef<Live | null>(null);
   const queueRef = useRef(typedAhead);
@@ -639,6 +730,10 @@ export function useTwinTextProxy({
   onRestartRef.current = onRestart;
   const onGiveRef = useRef(onGive);
   onGiveRef.current = onGive;
+  const mountedRef = useRef(mounted);
+  mountedRef.current = mounted;
+  const leftForRef = useRef(leftFor);
+  leftForRef.current = leftFor;
 
   const post = useCallback(
     (message: unknown) => {
@@ -679,6 +774,27 @@ export function useTwinTextProxy({
     if (live.boxInert) live.box?.setAttribute("inert", "");
     live.host.removeAttribute("data-text-proxy");
     if (live.picture) live.host.remove();
+    // #34646: React gives the focus back to the twin when the typing ends in
+    // the commit that lets the page go for another one. There it is a black
+    // frame around the twin, and iOS stops drawing it once the other page
+    // takes the focus. So it goes to that page, at once or not at all, unless
+    // something else has taken it meanwhile. A picture's stand-in is gone by
+    // then and leaves it on nothing, unless its typing had ended before.
+    const { host } = live;
+    const held = live.picture && live.phase !== "ending" ? document.body : host;
+    queueMicrotask(() => {
+      if (
+        mountedRef.current ||
+        document.activeElement !== held ||
+        host.shadowRoot?.activeElement ||
+        liveRef.current?.host === host
+      )
+        return;
+      const next = leftForRef.current();
+      if (next === false) return;
+      host.blur();
+      next?.focus({ preventScroll: true });
+    });
     setHole(undefined);
     setActive(false);
   }, []);
@@ -699,12 +815,14 @@ export function useTwinTextProxy({
       if (!live || live.phase === "ending") return;
       const state = stateOf(live);
       if (live.phase === "local") {
-        const typed = state.value !== live.startValue;
-        if (commit && (typed || key))
+        const typed = live.step !== null || state.value !== live.startValue;
+        if (commit && (typed || key || live.clear !== undefined))
           queueRef.current.push({
             path: live.path,
             picture: live.picture,
             state,
+            step: live.step,
+            clear: live.clear,
             typed,
             key,
           });
@@ -712,7 +830,12 @@ export function useTwinTextProxy({
         return;
       }
       live.phase = "ending";
-      post(planProxyEnd(state, commit, key));
+      // What it was all said is not said again: the page may have done
+      // something with it since (#33904).
+      const value = live.sent?.value === state.value ? null : state.value;
+      post(
+        planProxyEnd({ ...state, value, from: live.sent?.value }, commit, key),
+      );
       // Its listeners go now; its pixels stay until the frame has the value.
       live.detach();
       live.detach = () => {};
@@ -836,10 +959,7 @@ export function useTwinTextProxy({
     live.sent = { value: field.value, start: now.start, end: now.end };
   };
 
-  const send = (
-    live: Live,
-    input: { inputType?: string; data?: string | null } = {},
-  ) => {
+  const send = (live: Live, input: PlanProxyEdit = {}) => {
     if (live.phase !== "begun" && live.phase !== "ready") return;
     const selection = proxySelectionOf(live.el);
     const value = proxyValueOf(live.el);
@@ -848,7 +968,8 @@ export function useTwinTextProxy({
       sent &&
       sent.value === value &&
       sent.start === selection.start &&
-      sent.end === selection.end
+      sent.end === selection.end &&
+      input.composing !== false
     )
       return;
     live.seq += 1;
@@ -862,6 +983,7 @@ export function useTwinTextProxy({
           seq: live.seq,
           id: live.id,
           ...(live.append && { append: true as const }),
+          ...(sent && { from: sent.value }),
         },
         input,
       ),
@@ -922,6 +1044,7 @@ export function useTwinTextProxy({
         );
       host.setAttribute("data-text-proxy", "");
       const caret = caretAtPoint(control, clientX);
+      const clears = !picture && onClearButton(control, clientX);
       try {
         control.focus({ preventScroll: true });
       } catch {
@@ -962,6 +1085,10 @@ export function useTwinTextProxy({
         since: pendingTap,
         // Moved here by a Tab: no tap of its own to wait for.
         tapSeen: viaKey,
+        step: null,
+        ...(picture?.kind === "search" && {
+          clear: acrossField(control, clientX),
+        }),
         seq: 0,
         id: (proxyCount += 1),
         phase: "local",
@@ -976,13 +1103,34 @@ export function useTwinTextProxy({
         lookSent: null,
         lookTimer: null,
       };
+      // An Enter in a textarea, until the new line it makes is there.
+      let enter: {
+        before: PlanProxyState;
+        keys: PlanProxyEdit["enter"];
+      } | null = null;
+      // Text still being composed goes too (#33904): a press in the page may
+      // send it, and the page hears of that press first.
       const onInput = (event: Event) => {
-        if ((event as InputEvent).isComposing || live.composing) return;
         const input = event as InputEvent;
-        send(live, {
-          inputType: input.inputType || "insertText",
-          data: input.data ?? null,
-        });
+        const inputType = input.inputType || "insertText";
+        // Safari takes a composed text out as it is confirmed, and puts it
+        // back: said once, at the composition's end.
+        if (inputType === "deleteCompositionText") return;
+        const edit: PlanProxyEdit = { inputType, data: input.data ?? null };
+        if (live.composing) edit.composing = true;
+        live.step = null;
+        if (enter && /^insert(LineBreak|Paragraph)$/.test(inputType)) {
+          edit.enter = enter.keys;
+          if (live.phase === "local")
+            live.step = {
+              at: Date.now(),
+              before: enter.before,
+              after: stateOf(live),
+              edit,
+            };
+        }
+        enter = null;
+        send(live, edit);
       };
       const onCompositionStart = () => {
         live.composing = true;
@@ -992,11 +1140,26 @@ export function useTwinTextProxy({
         send(live, {
           inputType: "insertCompositionText",
           data: (event as CompositionEvent).data ?? null,
+          composing: false,
         });
         // Said while it was composed, and nothing sent since.
-        if (live.append && live.field) mirror(live, live.field);
+        if (live.field) mirror(live, live.field);
       };
       const onSelect = () => send(live);
+      const clearField = () => {
+        setProxyValue(control, "");
+        control.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            inputType: "deleteContentBackward",
+          }),
+        );
+      };
+      // Its clear button, where the browser gives the tap to the field alone
+      // (iOS). A click is the tap's last event.
+      const onClick = (event: MouseEvent) => {
+        if (onClearButton(control, event.clientX)) clearField();
+      };
       const onKeyDown = (event: KeyboardEvent) => {
         if (
           event.key === "Tab" &&
@@ -1029,13 +1192,22 @@ export function useTwinTextProxy({
           }
           return;
         }
+        enter = null;
+        // (229: WebKit says the Enter that ends a composition after its end.)
         if (
           event.key !== "Enter" ||
           event.isComposing ||
-          live.composing ||
-          control.localName !== "input"
+          event.keyCode === 229 ||
+          live.composing
         )
           return;
+        if (control.localName === "textarea") {
+          enter = {
+            before: stateOf(live),
+            keys: { shift: event.shiftKey, alt: event.altKey },
+          };
+          return;
+        }
         // Never the twin's own form: the frame's field submits instead.
         event.preventDefault();
         endRef.current(true, "Enter");
@@ -1049,6 +1221,7 @@ export function useTwinTextProxy({
       control.addEventListener("select", onSelect);
       control.addEventListener("keyup", onSelect);
       control.addEventListener("pointerup", onSelect);
+      control.addEventListener("click", onClick);
       control.addEventListener("keydown", onKeyDown);
       control.addEventListener("blur", onBlur);
       root.addEventListener("submit", onSubmit, true);
@@ -1059,11 +1232,13 @@ export function useTwinTextProxy({
         control.removeEventListener("select", onSelect);
         control.removeEventListener("keyup", onSelect);
         control.removeEventListener("pointerup", onSelect);
+        control.removeEventListener("click", onClick);
         control.removeEventListener("keydown", onKeyDown);
         control.removeEventListener("blur", onBlur);
         root.removeEventListener("submit", onSubmit, true);
       };
       liveRef.current = live;
+      if (clears) clearField();
       // A frame not heard from in time (slow, or it failed to load): the
       // proxy ends; what was typed waits for the frame, if it comes.
       later(live, loadMs, () => endRef.current(true));
@@ -1093,8 +1268,36 @@ export function useTwinTextProxy({
     [enabled],
   );
 
+  // A proxy's begin: what was typed, up to an Enter it ends on, and that. The
+  // last value it says.
+  const sayBegin = (
+    {
+      path,
+      picture,
+      step,
+      clear,
+    }: Pick<PlanTypedAhead, "path" | "picture" | "step" | "clear">,
+    value: string | null,
+    state: PlanProxyState,
+  ): string | null => {
+    post(
+      planProxyBegin(
+        path,
+        step ? { ...step.before, seq: state.seq } : { ...state, value },
+        picture?.control,
+        clear,
+      ),
+    );
+    if (!step) return value;
+    const { before, after, edit } = step;
+    post(
+      planProxyInput({ ...after, seq: state.seq, from: before.value }, edit),
+    );
+    return after.value;
+  };
+
   const flush = useCallback<TwinTextProxy["flush"]>(
-    (controls) => {
+    (controls, tappedAt = 0) => {
       const typed = queueRef.current.splice(0);
       if (typed.length > 0) onGiveRef.current();
       const names = [
@@ -1106,17 +1309,19 @@ export function useTwinTextProxy({
       if (typed.length > 0 && names.length > 0)
         post(planNameControls(names, controls !== undefined));
       for (const queued of typed) {
+        const { state, typed: any, key, step } = queued;
+        // Something came after that Enter: more typing, or a press.
+        if (
+          queued !== typed.at(-1) ||
+          liveRef.current ||
+          (step && tappedAt > step.at)
+        )
+          queued.step = null;
+        const said = sayBegin(queued, any ? state.value : null, state);
+        const value = !any || said === state.value ? null : state.value;
         post(
-          planProxyBegin(
-            queued.path,
-            {
-              ...queued.state,
-              value: queued.typed ? queued.state.value : null,
-            },
-            queued.picture?.control,
-          ),
+          planProxyEnd({ ...state, value, from: said ?? undefined }, true, key),
         );
-        post(planProxyEnd(queued.state, true, queued.key));
       }
     },
     [post],
@@ -1134,18 +1339,15 @@ export function useTwinTextProxy({
       const typed = state.value !== live.startValue;
       onGiveRef.current();
       live.phase = "begun";
+      const said = sayBegin(live, typed ? state.value : null, state);
+      const stepped = live.step !== null;
       live.sent = {
-        value: state.value,
-        start: state.selectionStart,
-        end: state.selectionEnd,
+        value: said ?? state.value,
+        start: stepped ? -1 : state.selectionStart,
+        end: stepped ? -1 : state.selectionEnd,
       };
-      post(
-        planProxyBegin(
-          live.path,
-          { ...state, value: typed ? state.value : null },
-          live.picture?.control,
-        ),
-      );
+      live.step = null;
+      if (stepped) send(live);
       // An older bridge never answers: #30016's second tap.
       later(live, PLAN_PROXY_ANSWER_MS, finish);
     },
@@ -1235,9 +1437,14 @@ export function useTwinTextProxy({
     if (!live?.picture || live.phase !== "local") finish();
   }, [finish]);
 
-  const leave = useCallback(() => {
+  const leave = useCallback((gone = false) => {
     endRef.current(true);
-    for (const queued of queueRef.current) queued.key = undefined;
+    const kept = queueRef.current.filter((each) => each.typed || !gone);
+    for (const queued of kept) {
+      queued.key = undefined;
+      queued.step = null;
+    }
+    queueRef.current.splice(0, Infinity, ...kept);
   }, []);
 
   const frameUsed = useCallback(() => {

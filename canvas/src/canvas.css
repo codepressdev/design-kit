@@ -1032,7 +1032,35 @@ button.cpc-label-title:focus-visible {
   pointer-events: auto;
   user-select: none;
   -webkit-user-select: none;
+  gap: 0;
+  outline: none;
   padding: 0.25rem 0.5rem;
+}
+
+/* The page it is about, shortened. */
+.cpc-opening-page {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+/* The whole note takes the tap; this is what a keyboard or a screen reader
+   finds in it. */
+.cpc-opening-again {
+  appearance: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0.125rem;
+  background: none;
+  padding: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  color: inherit;
 }
 
 .cpc-retry {
@@ -1054,7 +1082,8 @@ button.cpc-label-title:focus-visible {
   }
 }
 
-.cpc-retry:focus-visible {
+.cpc-retry:focus-visible,
+.cpc-opening-again:focus-visible {
   outline-style: none;
   box-shadow: 0 0 0 2px var(--cpc-ring);
 }
