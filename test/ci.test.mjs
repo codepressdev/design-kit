@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -16,6 +17,7 @@ import {
   ciCheckCommand,
   decide,
   deleteOlderKits,
+  ensureCommit,
   findNewestKit,
   watchedIds,
 } from "../src/ci.mjs";
@@ -476,12 +478,14 @@ test("in a depth-1 blobless clone, the kit's commit is fetched and compared (the
   assert.equal(present(sha.C), false);
   assert.equal(present(sha.B), false);
   const run = (kitSha, watch) =>
-    ciCheck({
-      repoDir: shallowDir,
-      watch,
-      kit: { sha: kitSha, createdAt: fresh },
-      now: NOW,
-    });
+    withEnv(inJob(shallowDir), () =>
+      ciCheck({
+        repoDir: shallowDir,
+        watch,
+        kit: { sha: kitSha, createdAt: fresh },
+        now: NOW,
+      }),
+    );
   // C → D deleted gone/ only: src and package.json are unchanged.
   const unchanged = run(sha.C, ["src", "package.json"]);
   assert.equal(unchanged.build, false, unchanged.reason);
@@ -490,9 +494,70 @@ test("in a depth-1 blobless clone, the kit's commit is fetched and compared (the
     `watched files unchanged since ${sha.C.slice(0, 7)}`,
   );
   assert.equal(present(sha.C), true);
+  assert.equal(present(sha.B), false, "one commit, as CI always fetched");
+  // A job with full history sends the same limited fetch.
+  const full = join(scratch, "job-full");
+  const g = (...args) => execFileSync("git", args, { encoding: "utf8" });
+  g("init", "-q", full);
+  g("-C", full, "remote", "add", "origin", `file://${originDir}`);
+  g("-C", full, "fetch", "-q", "origin", sha.B);
+  withEnv(inJob(full), () => ensureCommit(full, sha.D));
+  assert.equal(readFileSync(join(full, ".git/shallow"), "utf8"), `${sha.D}\n`);
   // B → D changed src/ and deleted gone/.
   const changed = run(sha.B, WATCH);
   assert.equal(changed.reason, "changed: src, gone");
+});
+
+/** Runs `body` with these variables, whatever this run has. */
+function withEnv(env, body) {
+  const before = { ...process.env };
+  Object.assign(process.env, env);
+  try {
+    return body();
+  } finally {
+    for (const key of Object.keys(env))
+      if (before[key] === undefined) delete process.env[key];
+      else process.env[key] = before[key];
+  }
+}
+const inJob = (dir) => ({ GITHUB_ACTIONS: "true", GITHUB_WORKSPACE: dir });
+
+test("a missing kit commit is fetched without changing a person's history, full or cut", () => {
+  const local = { CI: "true", GITHUB_ACTIONS: "", GITHUB_WORKSPACE: "" };
+  for (const [name, env, depth] of [
+    ["full", local, []],
+    ["cut", local, ["--depth=1"]],
+    ["cut-elsewhere", inJob(join(scratch, "cut")), ["--depth=1"]],
+    ["cut-no-workspace", inJob(join(scratch, "nowhere")), ["--depth=1"]],
+  ]) {
+    const dir = join(scratch, name);
+    const g = (...args) =>
+      execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+    mkdirSync(dir);
+    g("init", "-q", "-b", "main");
+    g("remote", "add", "origin", `file://${originDir}`);
+    g("fetch", "-q", ...depth, "origin", sha.B);
+    g("branch", "main", sha.B);
+    withEnv(env, () => ensureCommit(dir, sha.D));
+    const shallow = join(dir, ".git/shallow");
+    assert.equal(
+      existsSync(shallow) ? readFileSync(shallow, "utf8") : "",
+      depth.length ? `${sha.B}\n` : "",
+    );
+    // A, B, C and D, or D down to the cut at B.
+    assert.equal(
+      g("rev-list", "--count", sha.D),
+      depth.length ? "3" : "4",
+      name,
+    );
+    assert.doesNotMatch(
+      g("config", "--list", "--local"),
+      /promisor|partialclone/i,
+    );
+    // Already there: no fetch, so an origin that cannot answer does not matter.
+    g("remote", "set-url", "origin", join(scratch, "nowhere"));
+    withEnv(env, () => ensureCommit(dir, sha.D));
+  }
 });
 
 test("a tree git cannot read at the kit's commit builds, never reads as an absent path", () => {

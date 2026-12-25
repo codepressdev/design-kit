@@ -14,8 +14,8 @@
  * a bucket keep one pointer per branch.
  */
 import { execFileSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
-import { posix } from "node:path";
+import { appendFileSync, existsSync, realpathSync } from "node:fs";
+import { posix, sep } from "node:path";
 
 import { CONFIG_NAME, ConfigError, loadConfig } from "./config.mjs";
 import { errorText } from "./storage/common.mjs";
@@ -89,7 +89,7 @@ export function watchedIds(repoDir, rev, paths) {
 /** True when `sha` is a commit in this clone. */
 function hasCommit(repoDir, sha) {
   try {
-    // No lazy fetch from a partial clone's remote: one shallow fetch below
+    // No lazy fetch from a partial clone's remote: one fetch below
     // brings the commit and its trees together.
     git(repoDir, ["cat-file", "-e", `${sha}^{commit}`], {
       ...process.env,
@@ -101,15 +101,29 @@ function hasCommit(repoDir, sha) {
   }
 }
 
-/** Makes `sha` available: already here, or a shallow, blobless fetch. */
+/** True in a CI job's own checkout: GITHUB_WORKSPACE, or inside it. */
+function ownCheckout(repoDir) {
+  const { GITHUB_ACTIONS, GITHUB_WORKSPACE } = process.env;
+  if (GITHUB_ACTIONS !== "true" || !existsSync(GITHUB_WORKSPACE ?? ""))
+    return false;
+  const root = git(repoDir, ["rev-parse", "--show-toplevel"]).trim();
+  return (realpathSync(root) + sep).startsWith(
+    realpathSync(GITHUB_WORKSPACE) + sep,
+  );
+}
+
+/**
+ * Makes `sha` available: already here, or fetched. The fetch is shallow and
+ * blobless only in a CI job's own checkout: in a person's clone a depth
+ * limit cuts the history of every worktree, and a filter makes it partial.
+ */
 export function ensureCommit(repoDir, sha) {
   if (hasCommit(repoDir, sha)) return;
   git(repoDir, [
     "fetch",
     "--quiet",
     "--no-tags",
-    "--depth=1",
-    "--filter=blob:none",
+    ...(ownCheckout(repoDir) ? ["--depth=1", "--filter=blob:none"] : []),
     "origin",
     sha,
   ]);
