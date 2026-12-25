@@ -16,11 +16,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finished } from "node:stream/promises";
 import { after, before, mock, test } from "node:test";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 
 import { main } from "../src/cli.mjs";
 import { request } from "../src/storage/codepress.mjs";
-import { bypassesProxy, proxyFor } from "../src/storage/proxy.mjs";
+import { bypassesProxy, openRequest, proxyFor } from "../src/storage/proxy.mjs";
 import { zipDirectory } from "../src/storage/zip.mjs";
 
 const KIT = fileURLToPath(new URL("./fixtures/kit", import.meta.url));
@@ -118,15 +119,20 @@ function makeProxy({ refuse = false } = {}) {
       socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
       return;
     }
-    const upstream = net.connect(tlsPort, "127.0.0.1", () => {
-      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.length) upstream.write(head);
-      upstream.pipe(socket);
-      socket.pipe(upstream);
-      // The TLS server can finish first. Unpiping pauses the client with
-      // its final TLS bytes still buffered, preventing its end from firing.
-      upstream.once("finish", () => socket.resume());
-    });
+    // Half-open: the TLS server can end first, while the client's last bytes
+    // are still on their way to it.
+    const upstream = net.connect(
+      { port: tlsPort, host: "127.0.0.1", allowHalfOpen: true },
+      () => {
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length) upstream.write(head);
+        upstream.pipe(socket);
+        socket.pipe(upstream);
+        // The TLS server can finish first. Unpiping pauses the client with
+        // its final TLS bytes still buffered, preventing its end from firing.
+        upstream.once("finish", () => socket.resume());
+      },
+    );
     track(socket, upstream);
   });
   const drain = () => Promise.all(completions.splice(0));
@@ -324,6 +330,32 @@ test("fetch --url through an HTTPS_PROXY CONNECT tunnel installs the kit with ex
     seen[0].auth,
     `Basic ${Buffer.from("agent:p@ss").toString("base64")}`,
   );
+});
+
+test("a request through a tunnel succeeds while the server's first TLS bytes wait unread on its socket", async (t) => {
+  // Node asks the socket's handle for unread data as the request takes it.
+  // Answer yes, as when the server's bytes came first.
+  const { connect } = tls;
+  let tunnels = 0;
+  t.mock.method(tls, "connect", (...args) => {
+    const secure = connect(...args);
+    secure._handle.hasPendingRead = () => true;
+    tunnels += 1;
+    return secure;
+  });
+  const { req } = openRequest(
+    "https://kit.test/kit.zip",
+    { method: "GET", ca: readFileSync(CERT) },
+    undefined,
+    { HTTPS_PROXY: `http://127.0.0.1:${open.port}` },
+  );
+  req.end();
+  const [res] = await once(req, "response");
+  res.resume();
+  await once(res, "end");
+  await open.drain();
+  assert.equal(res.statusCode, 200);
+  assert.equal(tunnels, 1);
 });
 
 test("a proxy refusing CONNECT with 403 exits 1 with one line that names no credential or query, and leaves no partial folder", async () => {

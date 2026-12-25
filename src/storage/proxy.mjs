@@ -166,6 +166,11 @@ class TunnelAgent extends https.Agent {
         socket,
         servername: isIP(host) ? undefined : (options.servername ?? host),
       });
+      // Node hangs up when a request takes a socket with unread data: a pooled
+      // one may hold another response's bytes. This one is new, and what
+      // waits on it is the server's TLS, so switch that check off here.
+      if (secure._handle?.hasPendingRead)
+        secure._handle.hasPendingRead = undefined;
       finish(null, secure);
     });
     connect.on("response", (res) => {
