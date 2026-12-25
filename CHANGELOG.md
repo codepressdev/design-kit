@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.0
+
+### Minor Changes
+
+- 7eddd05: Zooming in on a phone canvas now loads one page in full. From 50% zoom, `onHtmlWanted` asks for the HTML of the page in view, and of pages used or changed, while the pages beside it stay sharp pictures. Pages near the view are still drawn from their HTML at a zoom no listed picture is sharp enough for. Of the 3x pictures, only the parts on screen are decoded.
+
 ## 0.38.0
 
 ### Minor Changes
