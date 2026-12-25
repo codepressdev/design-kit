@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.1
+
+### Patch Changes
+
+- c9124fc: On a phone's canvas, a text the page sent and emptied stays gone when the person leaves its field, half-composed text reaches the page as it is typed, with its composition events, and a tap on a search field's clear button clears it. A tap on a page that takes longer than 1.5 seconds to load is still made, unless the person moved on. The first tap or click on an SVG icon in a button, a link or a label presses it. A page that was typed in no longer turns white, or keeps a black frame, on an iPhone when another page is tapped. The last move of a pinch on a page is drawn. The note on a page that could not be opened names the page and has a button. A page's `render` gets `inView`, the part of the page on screen, for what it says when it can't be drawn.
+
 ## 0.39.0
 
 ### Minor Changes
