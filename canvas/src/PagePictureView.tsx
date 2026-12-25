@@ -6,14 +6,23 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type HTMLAttributes,
   type ReactNode,
 } from "react";
 import type { CanvasRect } from "./canvasModel.ts";
-import type { PagePicture, PagePictureHeader } from "./pagePicture.ts";
+import type {
+  PagePicture,
+  PagePictureHeader,
+  PagePictureTile,
+} from "./pagePicture.ts";
 import { cx } from "./parts.tsx";
 import {
+  isLargePicture,
+  PLAN_PICTURE_LARGE_MARGIN,
+  PLAN_PICTURE_MARGIN,
   pictureBand,
+  pictureCovers,
   pictureDistance,
   pictureTiles,
   pictureWindow,
@@ -58,16 +67,25 @@ export function createPictureViewport(): PictureViewport {
   };
 }
 
-const bandOf = (box: CanvasRect, viewport: PictureViewport) => {
+const bandOf = (
+  box: CanvasRect,
+  viewport: PictureViewport,
+  margin = PLAN_PICTURE_MARGIN,
+) => {
   const visible = viewport.get();
-  return visible ? pictureBand(box, pictureWindow(visible)) : null;
+  return visible ? pictureBand(box, pictureWindow(visible, margin)) : null;
 };
+
+type Spans = readonly PagePictureTile[];
+const NO_SPANS: Spans = [];
 
 /** One tile. Its picture is let go with it: the object URL, and through `src`
  *  the decoded pixels, which WebKit otherwise keeps for a detached image. */
 function PictureTile({
   lease,
   index,
+  top,
+  end,
   style,
   onDecoded,
   onGone,
@@ -75,7 +93,10 @@ function PictureTile({
 }: {
   lease: PictureLease;
   index: number;
-  style: { top: number; width: number; height: number };
+  /** Where it is on the page, in the page's px. */
+  top: number;
+  end: number;
+  style: CSSProperties;
   onDecoded: (index: number) => void;
   /** It left the window: it has to decode again when it comes back. */
   onGone: (index: number) => void;
@@ -125,13 +146,17 @@ function PictureTile({
       decoding="async"
       data-testid="plan-canvas-picture-tile"
       data-tile={index}
+      data-top={top}
+      data-end={end}
       className="cpc-picture-tile"
       style={style}
     />
   );
 }
 
-/** A page at one size: its file, and the tiles of it near the view. */
+/** A page at one size: its file, and the tiles of it near the view. The file
+ *  is read when any of the page is within half a viewport, whatever `margin`
+ *  its tiles are mounted in: it is small, and they are not. */
 function PictureLevel({
   store,
   viewport,
@@ -140,6 +165,15 @@ function PictureLevel({
   box,
   drawn,
   wanted,
+  main,
+  margin = PLAN_PICTURE_MARGIN,
+  leaving = false,
+  covered = NO_SPANS,
+  hidden = false,
+  waits = null,
+  fileOnly = false,
+  onSpans,
+  onWhole,
   onReady,
   onFail,
 }: {
@@ -152,6 +186,27 @@ function PictureLevel({
   /** The size to draw now. The other is only on screen until this one is: a
    *  failure of it matters if it is wanted again. */
   wanted: boolean;
+  /** Not the size under the one to draw. It says that it is ready again when
+   *  it becomes that: its tiles may all be here already. */
+  main: boolean;
+  /** How far past the view its tiles are mounted, in viewports. */
+  margin?: number;
+  /** It is on screen only until another size is, and mounts no more tiles: a
+   *  zoom out brings many into view at once. */
+  leaving?: boolean;
+  /** What a sharper size over it hides: its tiles there are let go. */
+  covered?: Spans;
+  /** Its tiles decode, but are not seen. */
+  hidden?: boolean;
+  /** It is not ready before the size under it is, or not while it has no tile
+   *  to draw. */
+  waits?: "always" | "empty" | null;
+  /** Its file is read, and none of its tiles is mounted. */
+  fileOnly?: boolean;
+  /** Whether every tile it is to draw now has decoded, at each change. */
+  onWhole?: (whole: boolean) => void;
+  /** The tiles of it that are on screen, whenever they change. */
+  onSpans?: (spans: Spans) => void;
   onReady: (header: PagePictureHeader) => void;
   onFail: () => void;
 }) {
@@ -161,8 +216,25 @@ function PictureLevel({
   } | null>(null);
   const [decoded, setDecoded] = useState<ReadonlySet<number>>(new Set());
   const [broken, setBroken] = useState(false);
-  const latest = useRef({ picture, size, box, onReady, onFail });
-  latest.current = { picture, size, box, onReady, onFail };
+  // A file that could not be read while only held is read again once its
+  // tiles are wanted.
+  const [heldOnly, setHeldOnly] = useState(fileOnly);
+  const [reads, setReads] = useState(0);
+  if (heldOnly && !fileOnly && broken) {
+    setBroken(false);
+    setReads(reads + 1);
+  }
+  if (heldOnly !== fileOnly) setHeldOnly(fileOnly);
+  const latest = useRef({
+    picture,
+    size,
+    box,
+    onSpans,
+    onWhole,
+    onReady,
+    onFail,
+  });
+  latest.current = { picture, size, box, onSpans, onWhole, onReady, onFail };
   useEffect(() => {
     if (broken && wanted) latest.current.onFail();
   }, [broken, wanted]);
@@ -194,20 +266,31 @@ function PictureLevel({
       setDecoded(new Set());
       setBroken(false);
     };
-  }, [store, viewport]);
+  }, [store, viewport, reads]);
 
   const tiles = held?.file.header.tiles;
   const range = useSyncExternalStore(
     viewport.subscribe,
     () => {
-      if (!tiles) return "0:0";
-      const { first, end } = pictureTiles(tiles, bandOf(box, viewport));
+      if (!tiles || fileOnly) return "0:0";
+      const { first, end } = pictureTiles(tiles, bandOf(box, viewport, margin));
       return `${first}:${end}`;
     },
     () => "0:0",
   );
   const [first, end] = range.split(":").map(Number) as [number, number];
-  const indexes = Array.from({ length: end - first }, (_, n) => first + n);
+  const mounted = useRef<readonly number[]>([]);
+  const indexes = Array.from(
+    { length: end - first },
+    (_, n) => first + n,
+  ).filter(
+    (index) =>
+      (!leaving || mounted.current.includes(index)) &&
+      !pictureCovers(covered, tiles![index]!),
+  );
+  useEffect(() => {
+    mounted.current = indexes;
+  });
   const onDecoded = useCallback(
     (index: number) => setDecoded((was) => new Set(was).add(index)),
     [],
@@ -223,7 +306,14 @@ function PictureLevel({
     [],
   );
   const failed = useCallback(() => setBroken(true), []);
-  const ready = held !== null && indexes.every((index) => decoded.has(index));
+  const whole = held !== null && indexes.every((index) => decoded.has(index));
+  // Again when it becomes the size under another: its tiles may all be here.
+  const tells = onWhole !== undefined;
+  useEffect(() => {
+    if (tells) latest.current.onWhole?.(whole);
+  }, [whole, tells]);
+  const ready =
+    whole && waits !== "always" && !(waits === "empty" && end === first);
   const header = held?.file.header;
   useEffect(() => {
     if (!ready || !header) return;
@@ -236,7 +326,36 @@ function PictureLevel({
       cancelAnimationFrame(one);
       cancelAnimationFrame(second);
     };
-  }, [ready, header]);
+  }, [ready, header, main]);
+  // Two frames again: what is under a tile goes once the tile is on screen,
+  // and is back as soon as the tile is not.
+  const spansKey = indexes.filter((index) => decoded.has(index)).join(" ");
+  const said = useRef(new Set<string>());
+  useEffect(() => {
+    if (!latest.current.onSpans || !tiles) return;
+    const drawnNow = spansKey ? spansKey.split(" ") : [];
+    const say = (keys: readonly string[]) => {
+      said.current = new Set(keys);
+      latest.current.onSpans?.(keys.map((index) => tiles[Number(index)]!));
+    };
+    const stay = drawnNow.filter((index) => said.current.has(index));
+    if (stay.length < said.current.size) say(stay);
+    if (stay.length === drawnNow.length) return;
+    let second = 0;
+    const one = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => say(drawnNow));
+    });
+    return () => {
+      cancelAnimationFrame(one);
+      cancelAnimationFrame(second);
+    };
+  }, [spansKey, tiles]);
+  useEffect(
+    () => () => {
+      if (said.current.size > 0) latest.current.onSpans?.(NO_SPANS);
+    },
+    [],
+  );
   if (!held || !tiles) return null;
   return (
     <>
@@ -247,7 +366,10 @@ function PictureLevel({
             key={index}
             lease={held.lease}
             index={index}
+            top={tile.top}
+            end={tile.top + tile.height}
             style={{
+              visibility: hidden ? "hidden" : undefined,
               top: tile.top * drawn,
               width: held.file.header.width * drawn,
               height: tile.height * drawn,
@@ -270,6 +392,11 @@ const levelKey = (picture: PlanPagePicture, size: PlanPictureSize) =>
  *  shows no flicker of it. */
 export const PLAN_PICTURE_QUIET_MS = 400;
 
+/** How long a page about to go live keeps the size under its largest one, in
+ *  ms (#34790): its frame mostly paints sooner, and then no large tile, hidden
+ *  at once, is decoded beside it. */
+export const PLAN_PICTURE_OPEN_MS = 1_000;
+
 function Late({ children }: { children: ReactNode }) {
   const [late, setLate] = useState(false);
   useEffect(() => {
@@ -289,6 +416,12 @@ export interface PagePictureViewProps extends Omit<
   /** The size to draw (`pictureSizeFor`). A new one is drawn once its tiles
    *  have decoded; until then the last one stays. */
   size: PlanPictureSize;
+  /** The size drawn where `size` has no tile yet (`pictureSizeUnder`). */
+  under?: PlanPictureSize | null;
+  /** Its page is live or about to be: `under` is drawn in place of `size`, if
+   *  it can be read. Once `covered`, the file of `size` is read too, so that
+   *  its tiles are soon there when the page is left. */
+  spared?: boolean;
   /** The page's box, in content px. */
   box: CanvasRect;
   /** Layout px for each CSS px of the page: the canvas's zoom where pages are
@@ -317,22 +450,22 @@ export interface PagePictureViewProps extends Omit<
   onHeader?: (header: PagePictureHeader | null) => void;
 }
 
-/** Whether a person sees the picture in `host` at `y`, in the page's px. */
-export function pictureDrawnAt(
-  host: HTMLElement,
-  header: PagePictureHeader,
-  y: number,
-): boolean {
-  const tile = header.tiles.findIndex(
-    ({ top, height }) => y >= top && y <= top + height,
+/** Whether a person sees the picture in `host` at `y`, in the page's px: in a
+ *  tile of either size, which are not cut at the same places. */
+export function pictureDrawnAt(host: HTMLElement, y: number): boolean {
+  return [...host.querySelectorAll<HTMLElement>("[data-drawn]")].some(
+    ({ dataset }) => y >= Number(dataset.top) && y <= Number(dataset.end),
   );
-  return host.querySelector(`[data-tile="${tile}"][data-drawn]`) !== null;
 }
 
 /**
  * A page drawn from its picture (#33478): the tiles within half a viewport of
  * the view, and nothing at all of a page farther away. It takes the pointer as
  * one box, there before its tiles are, so a tap never waits for them.
+ *
+ * #34790: of the largest size only the tiles on screen, or almost, are
+ * mounted; the size `under` it draws the rest of that half viewport, and each
+ * of its tiles goes once larger ones hide it.
  */
 export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
   function PagePictureView(
@@ -340,7 +473,9 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
       store,
       viewport,
       picture,
-      size,
+      size: full,
+      under: smaller = null,
+      spared = false,
       box,
       drawn,
       covered = false,
@@ -365,24 +500,50 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
     const [shown, setShown] = useState<{
       picture: PlanPagePicture;
       size: PlanPictureSize;
+      under: PlanPictureSize | null;
       header: PagePictureHeader;
     } | null>(null);
+    const [spans, setSpans] = useState<Spans>(NO_SPANS);
+    const [underBroken, setUnderBroken] = useState<string | null>(null);
+    const [underWhole, setUnderWhole] = useState(false);
+    // A smaller size that cannot be read stands in for none: the large one
+    // then fills the margin, for a page about to go live too.
+    const usable =
+      smaller && underBroken !== levelKey(picture, smaller) ? smaller : null;
+    const sparing = spared && usable !== null;
+    const size = sparing ? usable : full;
+    const stand = sparing ? null : usable;
     // Another version of the page, its other color scheme included, is never
     // shown while this one loads.
     if (shown && (!near || !samePicturedPage(shown, { picture, size })))
       setShown(null);
     const wanted = levelKey(picture, size);
     const current = shown ? levelKey(shown.picture, shown.size) : null;
-    const levels = !near
-      ? []
-      : shown && current !== wanted
-        ? [shown, { picture, size }]
-        : [{ picture, size }];
+    const standing = stand && levelKey(picture, stand);
+    // Drawn in this order, the sharpest last but for one on its way out.
+    const levels = new Map<
+      string,
+      { picture: PlanPagePicture; size: PlanPictureSize }
+    >();
+    const add = (picture: PlanPagePicture, size: PlanPictureSize) =>
+      levels.set(levelKey(picture, size), { picture, size });
+    if (near) {
+      if (shown && current !== wanted) {
+        if (shown.under) add(shown.picture, shown.under);
+        add(shown.picture, shown.size);
+      }
+      if (stand) add(picture, stand);
+      add(picture, size);
+      if (sparing && covered) add(picture, full);
+    }
+    const kept = sparing ? levelKey(picture, full) : null;
     const calls = useRef({ onReady, onFail, onHeader });
     calls.current = { onReady, onFail, onHeader };
     const drawnNow = shown !== null;
     // Nothing of its own hides the page under it before its tiles do.
     const bare = overPage && !drawnNow;
+    // Nor is anything blurred drawn over it: the smaller size decodes unseen.
+    const unseen = bare && stand !== null;
     useEffect(() => {
       calls.current.onReady?.(drawnNow);
     }, [drawnNow]);
@@ -412,8 +573,8 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
         }}
       >
         {near && !shown && waiting ? <Late>{waiting}</Late> : null}
-        {levels.map((level) => {
-          const key = levelKey(level.picture, level.size);
+        {[...levels].map(([key, level]) => {
+          const large = isLargePicture(level.size);
           return (
             <PictureLevel
               key={key}
@@ -423,16 +584,50 @@ export const PagePictureView = forwardRef<HTMLDivElement, PagePictureViewProps>(
               size={level.size}
               box={box}
               drawn={drawn}
-              wanted={key === wanted}
+              wanted={key === wanted || key === standing}
+              main={key === wanted}
+              margin={
+                large && (key === wanted ? stand : shown?.under)
+                  ? PLAN_PICTURE_LARGE_MARGIN
+                  : undefined
+              }
+              leaving={large && key !== wanted}
+              covered={!large && key !== wanted ? spans : undefined}
+              hidden={unseen && key === standing}
+              fileOnly={key === kept && key !== current}
+              // The large one has no tile off screen, so what is there now
+              // stays until the size under it has them all (#34790). With
+              // nothing there, its own tiles are what the person sees and
+              // taps, however late that size is.
+              waits={
+                key !== wanted ||
+                current === wanted ||
+                stand === null ||
+                underWhole
+                  ? null
+                  : shown || overPage
+                    ? "always"
+                    : "empty"
+              }
+              onSpans={large ? setSpans : undefined}
+              onWhole={key === standing ? setUnderWhole : undefined}
               onReady={(header) => {
-                if (key === wanted)
+                // The size under the wanted one is shown until that is.
+                if (
+                  key === wanted ||
+                  (key === standing && current !== wanted && !unseen)
+                )
                   setShown({
                     picture: level.picture,
                     size: level.size,
+                    under: key === wanted ? stand : null,
                     header,
                   });
               }}
-              onFail={() => calls.current.onFail?.()}
+              onFail={() => {
+                if (key === wanted && !sparing) calls.current.onFail?.();
+                else setUnderBroken(key);
+              }}
             />
           );
         })}

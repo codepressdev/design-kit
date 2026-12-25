@@ -21,6 +21,7 @@ import {
   refusePicture,
 } from "./pictureFonts.ts";
 import {
+  isLargePicture,
   pictureHeaderFits,
   type PlanPagePicture,
   type PlanPictureSize,
@@ -124,7 +125,8 @@ export function createPictureStore({
   let bytes = 0;
   let scheduled = false;
 
-  const isLarge = (entry: Entry) => entry.request?.size.scale === 3;
+  const isLarge = (entry: Entry) =>
+    entry.request !== null && isLargePicture(entry.request.size);
 
   const drop = (entry: Entry) => {
     if (entry.state === "gone") return;

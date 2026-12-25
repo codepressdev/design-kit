@@ -114,6 +114,34 @@ test("the size drawn has a picture px for every screen px, from 25% to 100%", ()
   assert.deepEqual([0.25, 0.26, 0.5, 0.51, 1].map(at), [0.75, 1.5, 1.5, 3, 3]);
 });
 
+test("under the largest size is the sharpest smaller one, and under the others none", () => {
+  const sizes = [3, 0.75, 1.5].map((scale) => listed(scale, 1_280, 800));
+  const under = (scale, from = sizes) =>
+    canvas.pictureSizeUnder(
+      from,
+      sizes.find((size) => size.scale === scale),
+    )?.scale ?? null;
+  assert.deepEqual(
+    [3, 1.5, 0.75].map((scale) => under(scale)),
+    [1.5, null, null],
+  );
+  assert.equal(under(3, sizes.slice(0, 1)), null);
+});
+
+test("a tile is hidden only where the tiles over it leave no gap", () => {
+  const tile = { top: 100, height: 200 };
+  const covers = (...spans) =>
+    canvas.pictureCovers(
+      spans.map(([top, height]) => ({ top, height })),
+      tile,
+    );
+  assert.equal(covers([0, 200], [200, 100]), true);
+  assert.equal(covers([100, 200]), true);
+  assert.equal(covers([0, 200], [201, 100]), false);
+  assert.equal(covers([101, 300]), false);
+  assert.equal(covers(), false);
+});
+
 test("a size missing from the listing: the sharpest there is, and not called sharp", () => {
   const sizes = [listed(0.75, 390, 844), listed(1.5, 390, 844)];
   const { size, sharp } = canvas.pictureSizeFor(sizes, 1, 3);

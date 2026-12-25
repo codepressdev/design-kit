@@ -43,6 +43,14 @@ export interface PlanPagePicture {
 /** How far past the view tiles are mounted on every side, in viewports. */
 export const PLAN_PICTURE_MARGIN = 0.5;
 
+/** The same for tiles of the largest size (#34790): one of a 1280 px page is
+ *  up to 47 MB decoded, and half a viewport at 60% reaches every neighbor.
+ *  Past it the size below (`pictureSizeUnder`) is mounted instead. */
+export const PLAN_PICTURE_LARGE_MARGIN = 0.1;
+
+/** Whether a size is the largest, whose files and tiles are rationed. */
+export const isLargePicture = (size: { scale: number }) => size.scale === 3;
+
 /** How far two sizes in CSS px may differ by rounding to image px. */
 const ROUNDING = 1.5;
 
@@ -137,6 +145,38 @@ export function pictureSizeFor<Size extends { scale: number }>(
   return sharp
     ? { size: sharp, sharp: true }
     : { size: sorted[sorted.length - 1]!, sharp: false };
+}
+
+/**
+ * What is drawn of a page where its largest size `size` is not (#34790): the
+ * sharpest smaller one. It fills the margin and shows until the large tiles
+ * have decoded, so a pan never meets bare paper. Null for the other sizes,
+ * which fill the margin themselves, and when nothing smaller is usable.
+ */
+export function pictureSizeUnder<Size extends { scale: number }>(
+  sizes: readonly Size[],
+  size: Size,
+): Size | null {
+  if (!isLargePicture(size)) return null;
+  return sizes.reduce<Size | null>(
+    (best, each) =>
+      each.scale < size.scale && (!best || each.scale > best.scale)
+        ? each
+        : best,
+    null,
+  );
+}
+
+/** Whether `spans` of the page, in px from its top, leave none of a tile
+ *  uncovered. They are in order, and touching ones count as one. */
+export function pictureCovers(
+  spans: readonly { top: number; height: number }[],
+  tile: { top: number; height: number },
+): boolean {
+  let at = tile.top;
+  for (const { top, height } of spans)
+    if (top <= at && top + height > at) at = top + height;
+  return at >= tile.top + tile.height;
 }
 
 /** Whether a file that arrived is the size asked for. */

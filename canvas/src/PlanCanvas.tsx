@@ -171,12 +171,14 @@ import type { PagePictureHeader } from "./pagePicture.ts";
 import {
   createPictureViewport,
   PagePictureView,
+  PLAN_PICTURE_OPEN_MS,
   pictureDrawnAt,
   type PictureViewport,
 } from "./PagePictureView.tsx";
 import {
   listedCssSize,
   pictureSizeFor,
+  pictureSizeUnder,
   samePicturedPage,
   usablePictureSizes,
   type PlanPagePicture,
@@ -282,11 +284,12 @@ export interface PlanCanvasPage {
    *  another version is never taken for it. */
   contentSha?: string | null;
   /**
-   * #33478: pictures of the page as published. On a touch screen below 50%
-   * the page is drawn from the tiles of it near the view, at its size on
-   * screen, until the person uses it: a tap, a press, the focus or a mouse
-   * over it makes it live. Above that a picture covers the page only until
-   * its HTML has painted. Drawn only while it is of this `contentSha`, at the
+   * #33478: pictures of the page as published. On a touch screen the page is
+   * drawn from the tiles of it near the view until the person uses it: a tap,
+   * a press, the focus or a mouse over it makes it live, and from 50% so does
+   * being the page in view. Where no size has a picture px for every screen
+   * px (above 100% on a 3x screen) a picture covers the page only until its
+   * HTML has painted. Drawn only while it is of this `contentSha`, at the
    * width the page is drawn at and in the person's color scheme, and this
    * device has its fonts; else, or when it cannot be loaded or the person
    * changed the page, the page is drawn as without it. For a page in the twin
@@ -299,7 +302,12 @@ export interface PlanCanvasPage {
 interface CanvasPicture {
   picture: PlanPagePicture;
   size: PlanPictureSize;
-  /** It is the page (below 50%), not a cover until its HTML has painted. */
+  /** What is drawn where `size` is not yet (`pictureSizeUnder`). */
+  under: PlanPictureSize | null;
+  /** Its page is live, or is the next to be: no large tile is decoded for it
+   *  unless its frame is slow to paint (`PLAN_PICTURE_OPEN_MS`). */
+  opens: boolean;
+  /** It is the page, not a cover until its HTML has painted. */
   stands: boolean;
   /** A size of it could not be drawn: what is on screen is an earlier one. */
   failed: boolean;
@@ -1117,8 +1125,9 @@ export function PlanCanvas({
   onPagesInView?: (ids: string[]) => void;
   /** #33479: on a touch screen, the pages with a `picture` whose HTML the
    *  canvas needs now, the ones in use first, then the nearest the view: a
-   *  page the person uses or has changed, one near the view at 50% and above,
-   *  and one whose picture cannot be used. Every other such page can be given
+   *  page the person uses or has changed, the page in view at 50% and above,
+   *  and one near the view whose picture is not sharp enough or cannot be
+   *  used. Every other such page can be given
    *  as `loading`, its HTML never read, or let go (`holdPlanPageHtml`). Called
    *  once the canvas is laid out and whenever the list changes, but not while
    *  the canvas moves. Never called with a mouse. */
@@ -2341,6 +2350,19 @@ export function PlanCanvas({
       }),
     [],
   );
+  /** The size each picture is drawn from now (`PlanPictureSize.scale`). */
+  const [picturesDrawn, setPicturesDrawn] = useState<Record<string, number>>(
+    {},
+  );
+  const onPictureDrawn = useCallback(
+    (id: string, scale: number | null) =>
+      setPicturesDrawn((current) => {
+        if (scale === (current[id] ?? null)) return current;
+        const { [id]: _was, ...rest } = current;
+        return scale === null ? rest : { ...rest, [id]: scale };
+      }),
+    [],
+  );
   const onPictureFail = useCallback(
     (id: string, picture: PlanPagePicture) =>
       setPicturesFailed((current) => ({
@@ -2363,7 +2385,11 @@ export function PlanCanvas({
     return {
       picture,
       size: choice.size,
-      stands: lowZoom && choice.sharp && !failed,
+      under: pictureSizeUnder(listed[index]!, choice.size),
+      opens: false,
+      // #34790: at any zoom, so that zooming in reads one page's HTML and
+      // not every near one's.
+      stands: choice.sharp && !failed,
       failed,
       waitsBake:
         hasPageHtml(page.html) &&
@@ -2856,7 +2882,9 @@ export function PlanCanvas({
   const explicitRef = useRef(explicitKey);
   const reached = explicitRef.current !== explicitKey;
   // #33478: a page its picture stands for is live once the person reaches for
-  // it, never for being in view.
+  // it, never for being in view, but for the page in view from 50% (#34790).
+  const lookedAt =
+    touch && laidOut && !lowZoom ? pageInView(boxes, visible) : -1;
   const reachedFor = pages.map(
     (page, index) =>
       page.pinnedLive === true ||
@@ -2871,7 +2899,9 @@ export function PlanCanvas({
           eligible: pages.map(
             (_, index) =>
               twinBacked[index] === true &&
-              (!pictureStands(index) || reachedFor[index]!),
+              (!pictureStands(index) ||
+                reachedFor[index]! ||
+                index === lookedAt),
           ),
           pinned: pages.map((page) => page.pinnedLive === true),
           touch,
@@ -2886,7 +2916,7 @@ export function PlanCanvas({
           near: twinWanted,
         }).map((index) => idOf(pages[index]!))
       : [];
-  const takePool = laidOut && (!frozen || reached);
+  const mayTakePool = laidOut && (!frozen || reached);
   // #33879: on a jump, the pages already live stay, the target (and a
   // pinned page) joins, and the rest of the pool waits for the next frame.
   const takenPool = pacingFocus
@@ -2897,6 +2927,41 @@ export function PlanCanvas({
           pages[indexOfId(id)]?.pinnedLive === true,
       )
     : wantedPool;
+  // #34790: a live page whose place is to go to another, and which is still on
+  // screen, stays live until its largest picture is there, so that it is never
+  // seen from the one under it. The person waits no longer than a moment for a
+  // page they reached for.
+  const leaving =
+    touch && mayTakePool
+      ? pagesOnScreen(boxes, visible).map((onScreen, index) => {
+          const id = idOf(pages[index]!);
+          const picture = pictures[index];
+          return (
+            onScreen &&
+            keptPoolIds.includes(id) &&
+            !takenPool.includes(id) &&
+            picture?.stands === true &&
+            picture.under !== null &&
+            picturesDrawn[id] !== picture.size.scale
+          );
+        })
+      : [];
+  const [leftLate, setLeftLate] = useState(false);
+  const leavesSlowly = leaving.includes(true);
+  if (!leavesSlowly && leftLate) setLeftLate(false);
+  // The reach itself may be over: its page's HTML was read since.
+  const hurried =
+    leavesSlowly &&
+    (reached ||
+      takenPool.some(
+        (id) => !keptPoolIds.includes(id) && reachedFor[indexOfId(id)],
+      ));
+  useEffect(() => {
+    if (!hurried) return;
+    const timer = setTimeout(() => setLeftLate(true), PLAN_PICTURE_OPEN_MS);
+    return () => clearTimeout(timer);
+  }, [hurried]);
+  const takePool = mayTakePool && (!leavesSlowly || leftLate);
   const poolIds =
     takePool && !sameList(takenPool, keptPoolIds) ? takenPool : keptPoolIds;
   const poolKey = poolIds.join("\n");
@@ -2946,6 +3011,7 @@ export function PlanCanvas({
         ({ page, index, first }) =>
           page.picture &&
           (first ||
+            index === lookedAt ||
             poolIds.includes(idOf(page)) ||
             changedByPerson(page) ||
             (nearView[index] === true && !pictureStands(index)) ||
@@ -3004,6 +3070,16 @@ export function PlanCanvas({
     }
     wasActive.current = active;
   }, [active, deferredPage, captured, resumable, snapshotDraws]);
+  // #34790: the page the pool will take is not in it until its HTML is read
+  // and the canvas is still.
+  const anyReached = reachedFor.some(Boolean);
+  pictures.forEach((picture, index) => {
+    if (picture)
+      picture.opens =
+        !leaving[index] &&
+        (poolIds.includes(idOf(pages[index]!)) ||
+          (anyReached ? reachedFor[index]! : index === lookedAt));
+  });
   const deferFrame = deferredPage !== null && deferredPage === resumable;
   const livePool = pages.map(
     (page, index) =>
@@ -3350,8 +3426,8 @@ export function PlanCanvas({
   }, [nearKey]);
   const inViewIndex = laidOut ? pageInView(boxes, visible) : -1;
   // What a scroll position decides: the window (its live frames and its
-  // "Tap to load" placeholders), the page in view and, below 50% on a touch
-  // screen, which pages on it have still to be drawn: a twin the cap kept a
+  // "Tap to load" placeholders), the page in view and, on a touch screen,
+  // which pages on it have still to be drawn: below 50% a twin the cap kept a
   // box, as soon as there is room for it (#33476), and a page a picture
   // stands for whose HTML is still to come (#33478). A page drawn already
   // changes nothing as it enters or leaves, so the canvas does not render.
@@ -3359,7 +3435,7 @@ export function PlanCanvas({
   const bits = (list: boolean[]) => list.map((on) => (on ? 1 : 0)).join("");
   const windowKey = (rect: ReturnType<typeof visibleContent>) => {
     const at = framesAt(rect);
-    const onScreen = lowZoom ? pagesOnScreen(boxes, rect) : [];
+    const onScreen = lowZoom || pacesTwins ? pagesOnScreen(boxes, rect) : [];
     const twins = lowZoom
       ? cappedTwins(
           onScreen.map(
@@ -4113,6 +4189,7 @@ export function PlanCanvas({
               pictureStore={pictureStore}
               pictureViewport={pictureViewport}
               onPictureReady={onPictureReady}
+              onPictureDrawn={onPictureDrawn}
               onPictureFail={onPictureFail}
               // #33476: below 50% on a touch screen, a read page with no twin
               // is a box of its paper.
@@ -4725,6 +4802,7 @@ function CanvasPage({
   pictureStore,
   pictureViewport,
   onPictureReady,
+  onPictureDrawn,
   onPictureFail,
   boxed = false,
   baking = false,
@@ -4786,6 +4864,7 @@ function CanvasPage({
   pictureViewport: PictureViewport;
   /** Whether all of its picture near the view is on screen. */
   onPictureReady?: (id: string, ready: boolean) => void;
+  onPictureDrawn?: (id: string, scale: number | null) => void;
   onPictureFail?: (id: string, picture: PlanPagePicture) => void;
   /** #33476: with neither twin nor frame, it draws a box in its paper's
    *  colour, not "Drawing…": its HTML is read, it is only out of
@@ -6046,7 +6125,7 @@ function CanvasPage({
         picture &&
         known &&
         samePicturedPage(known.of, picture) &&
-        pictureDrawnAt(host, known.header, point.y)
+        pictureDrawnAt(host, point.y)
           ? known.header
           : null;
       const controls = drawn ? pictureControlsAt(drawn.controls, point) : [];
@@ -6297,6 +6376,26 @@ function CanvasPage({
     wantTwinCovered &&
     (typeof requestAnimationFrame !== "function" || twinCoveredReady);
 
+  // #34790: a page about to go live is drawn from the size under its largest
+  // until its frame covers it, and under the frame too. One already drawn from
+  // the largest stays so until then, and one whose frame is slow gets it.
+  const opens = picture?.opens === true && picture.under !== null;
+  const [slowToOpen, setSlowToOpen] = useState(false);
+  const waitsToOpen = opens && !twinCovered;
+  if (!waitsToOpen && slowToOpen) setSlowToOpen(false);
+  useEffect(() => {
+    if (!waitsToOpen) return;
+    const timer = setTimeout(() => setSlowToOpen(true), PLAN_PICTURE_OPEN_MS);
+    return () => clearTimeout(timer);
+  }, [waitsToOpen]);
+  // While its place is being given up it is neither: its largest size is
+  // drawn under the frame, which then goes.
+  const pictureSpared =
+    opens &&
+    (twinCovered ||
+      (!slowToOpen &&
+        pictureHeader.current?.header.scale !== picture.size.scale));
+
   // #31247: its box, where a layered toolbar is put while it is not raised;
   // and whether its toolbar is in use (its menu open, or the focus in it),
   // which keeps it mounted however far the page is from the view.
@@ -6531,6 +6630,8 @@ function CanvasPage({
           viewport={pictureViewport}
           picture={picture.picture}
           size={picture.size}
+          under={picture.under}
+          spared={pictureSpared}
           box={{ x: at.x, y: at.y, width, height }}
           drawn={laid}
           covered={twinCovered}
@@ -6541,6 +6642,7 @@ function CanvasPage({
           onFail={() => onPictureFail?.(pressId, picture.picture)}
           onHeader={(header) => {
             pictureHeader.current = header && { of: picture, header };
+            onPictureDrawn?.(pressId, header?.scale ?? null);
           }}
           waiting={
             twinShown ? undefined : (
