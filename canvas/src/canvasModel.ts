@@ -322,6 +322,37 @@ export function panBy(
   return panZoom.panBy(PLAN_RULES, view, metrics, dx, dy);
 }
 
+/**
+ * The view that shows a whole section (#34777): its heading, its pages and
+ * their side toolbars inside the canvas's room, centred there, never above
+ * 100%. One too big for the room even at the least scale is shown from its
+ * top-left. On a touch screen (`scrolls`), snapped to a view its scroll can
+ * draw.
+ */
+export function sectionView(
+  box: CanvasRect,
+  metrics: CanvasMetrics,
+  scrolls = false,
+): CanvasView {
+  const room = PLAN_RULES.room(metrics);
+  const top = room.top + SECTION_HEADER;
+  const roomWidth = Math.max(1, metrics.viewWidth - room.left - room.right);
+  const roomHeight = Math.max(1, metrics.viewHeight - top - room.bottom);
+  const width = Math.max(1, box.width);
+  const height = Math.max(1, box.height);
+  const scale = clampScale(Math.min(1, roomWidth / width, roomHeight / height));
+  const wanted: CanvasView = {
+    fit: false,
+    scale,
+    x: room.left + Math.max(0, (roomWidth - width * scale) / 2) - box.x * scale,
+    y: top + Math.max(0, (roomHeight - height * scale) / 2) - box.y * scale,
+  };
+  const view = zoomTo(wanted, metrics, scale, { x: 0, y: 0 });
+  return scrolls
+    ? viewAtScroll(view, metrics, scrollForView(view, metrics))
+    : view;
+}
+
 /** The next zoom stop above (`1`) or below (`-1`) `scale`. */
 export function zoomStep(scale: number, direction: 1 | -1): number {
   return panZoom.zoomStep(PLAN_RULES, scale, direction);
@@ -340,6 +371,10 @@ export interface CanvasPageBox {
   /** Whether this page has a vertical side toolbar beside its right edge
    *  (#30718), reserving `CANVAS_TOOLBAR_GUTTER` extra horizontal clearance. */
   hasToolbar?: boolean;
+  /** The section the page belongs to (#34777): pages with the same one are
+   *  drawn together, under its name. None, the page is laid out as before.
+   *  With one, `placement` is where the person put it. */
+  section?: string | null;
 }
 
 /** Where each page is drawn in the content, and the content's size: the
@@ -351,6 +386,25 @@ export interface CanvasLayout {
   /** Where the content's top-left is in placement px: a page's placement
    *  is its position plus this (#22281). */
   origin: { x: number; y: number };
+  /** The sections, in the order of their first page (#34777); absent when no
+   *  page has one. */
+  sections?: CanvasSection[];
+}
+
+/** One section as laid out (#34777), in content px. */
+export interface CanvasSection {
+  name: string;
+  /** Its pages, by index. */
+  pages: number[];
+  /** All its pages' frames, those the person moved away too, and its box:
+   *  what its heading and its Fit bring on screen. */
+  bounds: CanvasRect;
+  /** The frames its box is drawn around, its heading above them; null when
+   *  the person spread its pages so that no box holds one alone. */
+  box: CanvasRect | null;
+  /** Whether a page at the box's right edge has a side toolbar, which the
+   *  box holds too. */
+  boxToolbar: boolean;
 }
 
 /** The largest placement a page takes on either axis, as the record and
@@ -459,6 +513,13 @@ const finite = (value: number) => (Number.isFinite(value) ? value : 0);
  * at (0, 0).
  */
 export function layoutPages(pages: readonly CanvasPageBox[]): CanvasLayout {
+  const names = pages.map((page) => sectionName(page.section));
+  if (names.some((name) => name !== null)) return layoutSections(pages, names);
+  return boundLayout(layInRows(pages));
+}
+
+/** The pages in rows and at their placements, as `layoutPages` says. */
+function layInRows(pages: readonly CanvasPageBox[]): LaidBox[] {
   const placed: LaidBox[] = [];
   let previous: LaidBox | undefined;
   for (const page of pages) {
@@ -483,6 +544,11 @@ export function layoutPages(pages: readonly CanvasPageBox[]): CanvasLayout {
     };
     placed.push(previous);
   }
+  return placed;
+}
+
+/** `placed` shifted so its bounding box starts at (0, 0). */
+function boundLayout(placed: readonly LaidBox[]): CanvasLayout {
   if (placed.length === 0)
     return { positions: [], width: 0, height: 0, origin: { x: 0, y: 0 } };
   const left = Math.min(...placed.map((box) => box.x));
@@ -493,6 +559,448 @@ export function layoutPages(pages: readonly CanvasPageBox[]): CanvasLayout {
     height: Math.max(...placed.map((box) => box.y - top + box.height)),
     origin: { x: left, y: top },
   };
+}
+
+// ── Sections (#34777) ───────────────────────────────────────────────────────
+
+/** A page narrower than this is a phone's: in a section it goes in the row
+ *  under the wider ones, and with no device word in its title it has the
+ *  phone's icon in the Pages menu (`planPageMenuDevice`). */
+export const CANVAS_PHONE_MAX_WIDTH = 640;
+
+/** A section's heading, in screen px at every zoom. */
+export const SECTION_HEADER = 28;
+
+/** How far a section's box is drawn outside its pages, in screen px at every
+ *  zoom (less than `CANVAS_PAD`, so it stays on the canvas). */
+export const SECTION_OUTSET = 12;
+
+/** The room above a section's pages for its heading, and with their own
+ *  labels, in content px: what both take at the smallest scale. */
+const SECTION_HEADER_BAND = SECTION_HEADER / CANVAS_MIN_SCALE;
+export const SECTION_HEAD_BAND = SECTION_HEADER_BAND + CANVAS_LABEL_BAND;
+
+/** The least a heading is cut to by the canvas's edge, in screen px: some of
+ *  its name, its page count and its Fit mark. */
+const SECTION_HEADING_LEAST = 160;
+
+/** The outset at the smallest scale, in content px. */
+const SECTION_MARGIN = SECTION_OUTSET / CANVAS_MIN_SCALE;
+
+/** The least content width a section takes, so a lone phone page's heading
+ *  has room to be read. */
+const SECTION_MIN_WIDTH = CANVAS_PHONE_MAX_WIDTH;
+
+/** A page's section, or null for none (a blank name is none). */
+export function sectionName(section: string | null | undefined): string | null {
+  return (typeof section === "string" && section.trim()) || null;
+}
+
+/** Whether two laid boxes are nearer than the no-overlap rule allows. */
+const meets = (a: LaidBox, b: LaidBox) =>
+  a.x < b.x + b.width + horizontalGap(b.hasToolbar) &&
+  b.x < a.x + a.width + horizontalGap(a.hasToolbar) &&
+  sameVerticalBand(a.y, a.height, b);
+
+/**
+ * A section's heading as a box of the no-overlap rule, over pages whose
+ * frames start at `top`. The rule keeps a label's room and `CANVAS_GAP` above
+ * a box, and `CANVAS_GAP` below it; a heading has no label and its pages'
+ * labels right below, so this box is short by those: a page may end
+ * `CANVAS_GAP` above the heading, and one below starts where its own do.
+ */
+const headingBox = (x: number, top: number, width: number): LaidBox => ({
+  x,
+  rawX: x,
+  y: top - SECTION_HEAD_BAND + CANVAS_LABEL_BAND,
+  width,
+  height: SECTION_HEADER_BAND - CANVAS_LABEL_BAND - CANVAS_GAP,
+});
+
+const boundsOf = (boxes: readonly CanvasRect[]): CanvasRect => {
+  const x = Math.min(...boxes.map((box) => box.x));
+  const y = Math.min(...boxes.map((box) => box.y));
+  return {
+    x,
+    y,
+    width: Math.max(...boxes.map((box) => box.x + box.width)) - x,
+    height: Math.max(...boxes.map((box) => box.y + box.height)) - y,
+  };
+};
+
+const holds = (outer: CanvasRect, inner: CanvasRect) =>
+  inner.x >= outer.x - 0.5 &&
+  inner.y >= outer.y - 0.5 &&
+  inner.x + inner.width <= outer.x + outer.width + 0.5 &&
+  inner.y + inner.height <= outer.y + outer.height + 0.5;
+
+/** Whether two boxes are too close for a page to lie between them. */
+const near = (a: CanvasRect, b: CanvasRect) =>
+  Math.max(
+    a.x - b.x - b.width,
+    b.x - a.x - a.width,
+    a.y - b.y - b.height,
+    b.y - a.y - a.height,
+  ) <
+  2 * CANVAS_PAGE_CLEARANCE;
+
+/** Whether a page in `boxes` that ends at `box`'s right edge has a toolbar. */
+const toolbarAtRight = (boxes: readonly LaidBox[], box: CanvasRect) =>
+  boxes.some(
+    (each) =>
+      each.hasToolbar === true &&
+      each.x + each.width >= box.x + box.width - CANVAS_TOOLBAR_GUTTER,
+  );
+
+/** What a section's box covers at the smallest scale, heading included: right
+ *  of its pages, room for a side toolbar on a touch screen, the widest. */
+const drawnBox = (box: CanvasRect, toolbar: boolean): CanvasRect => ({
+  x: box.x - SECTION_MARGIN,
+  y: box.y - SECTION_HEAD_BAND,
+  width:
+    box.width +
+    2 * SECTION_MARGIN +
+    (toolbar ? toolbarRightReserve(true) / CANVAS_MIN_SCALE : 0),
+  height: box.height + SECTION_HEAD_BAND + SECTION_MARGIN,
+});
+
+/**
+ * The pages laid out when some have a section (#34777).
+ *
+ * The pages without one are laid out as if they were alone. The sections are
+ * stacked to the right of the furthest of them, from their top down, in the
+ * order of their first page. In a section the pages at least
+ * `CANVAS_PHONE_MAX_WIDTH` wide make one row and the narrower ones the row below,
+ * in page order, with the gaps of `layoutPages`.
+ *
+ * A page with a placement was put there by the person: it is drawn there
+ * (moved down only off a page without a section, or one placed before it),
+ * its place in its section's rows left empty, so the others stay where they
+ * are. A section whose heading or pages would meet such a page moves down past
+ * it instead; one that lies in the rest of its box stays, as the box is only a
+ * background.
+ */
+function layoutSections(
+  pages: readonly CanvasPageBox[],
+  names: readonly (string | null)[],
+): CanvasLayout {
+  const laid: LaidBox[] = [];
+  const loose = pages.flatMap((_, index) =>
+    names[index] === null ? [index] : [],
+  );
+  const base = layInRows(loose.map((index) => pages[index]!));
+  loose.forEach((index, at) => (laid[index] = base[at]!));
+
+  const moved: { index: number; box: LaidBox }[] = [];
+  pages.forEach((page, index) => {
+    if (names[index] === null || !page.placement) return;
+    const { width, height, hasToolbar } = page;
+    const raw = { x: finite(page.placement.x), y: finite(page.placement.y) };
+    const before = [...base, ...moved.map(({ box }) => box)];
+    const at = shiftRightForToolbars(raw, height, before);
+    const box: LaidBox = {
+      ...settleBelow(at, width, height, before, hasToolbar === true),
+      rawX: raw.x,
+      width,
+      height,
+      hasToolbar,
+    };
+    laid[index] = box;
+    moved.push({ index, box });
+  });
+
+  const left =
+    base.length === 0
+      ? 0
+      : Math.max(
+          ...base.map(
+            (box) => box.x + box.width + horizontalGap(box.hasToolbar),
+          ),
+        ) + SECTION_MARGIN;
+  let next = base.length === 0 ? 0 : Math.min(...base.map((box) => box.y));
+
+  const groups = new Map<string, number[]>();
+  names.forEach((name, index) => {
+    if (name === null) return;
+    const group = groups.get(name);
+    if (group) group.push(index);
+    else groups.set(name, [index]);
+  });
+  const sections: CanvasSection[] = [];
+  for (const [name, group] of groups) {
+    const slots = sectionRows(pages, group);
+    const extent = boundsOf(slots);
+    const own = slots.filter((_, at) => !pages[group[at]!]!.placement);
+    const ownWidth = Math.max(0, ...own.map((box) => box.x + box.width));
+    let top = next + SECTION_HEAD_BAND;
+    const at = (box: LaidBox): LaidBox => ({
+      ...box,
+      x: left + box.x,
+      rawX: left + box.x,
+      y: top + box.y,
+    });
+    // Its heading stays where it is while any of its pages does: the box is
+    // from there around those, and each moved one still in the rows' extent.
+    const boxed = () => {
+      const area = { ...extent, x: left, y: top };
+      const inside = [
+        ...own.map(at),
+        ...moved
+          .filter(({ index, box }) => group.includes(index) && holds(area, box))
+          .map(({ box }) => box),
+      ];
+      const around = boundsOf([...inside, { ...area, width: 0, height: 0 }]);
+      return { box: around, toolbar: toolbarAtRight(inside, around) };
+    };
+    // Each pass moves the section down past at least one page, so it ends.
+    while (own.length > 0) {
+      const mine = [headingBox(left, top, ownWidth), ...own.map(at)];
+      const past = moved.flatMap(({ box: page }) =>
+        mine
+          .filter((box) => meets(box, page))
+          .map(
+            (box) =>
+              page.y + page.height + CANVAS_GAP + CANVAS_LABEL_BAND - box.y,
+          ),
+      );
+      if (past.length === 0) break;
+      top += Math.max(...past);
+    }
+    group.forEach((index, each) => {
+      if (!pages[index]!.placement) laid[index] = at(slots[each]!);
+    });
+    next = top + extent.height + SECTION_MARGIN + CANVAS_GAP;
+    const boxes = group.map((index) => laid[index]!);
+    const drawn = own.length > 0 ? boxed() : null;
+    sections.push({
+      name,
+      pages: group,
+      bounds: boundsOf(boxes),
+      box: drawn && drawn.box,
+      boxToolbar: drawn !== null && drawn.toolbar,
+    });
+  }
+  // A section whose every page the person placed: a box around its first
+  // page and each other one near enough that no page fits between, if it meets
+  // no other box and its heading no page. Pages of others in it change nothing:
+  // it is a background. Of two that would meet, the larger is drawn, so a page put in
+  // another section's box leaves that one as it was.
+  const around = (section: CanvasSection, taken: readonly CanvasRect[]) => {
+    let inside: LaidBox[] = [];
+    let found: Pick<CanvasSection, "box" | "boxToolbar"> | null = null;
+    // A page taken can bring another one near: it starts over.
+    for (let at = 0; at < section.pages.length; at += 1) {
+      const page = laid[section.pages[at]!]!;
+      if (inside.includes(page)) continue;
+      if (inside.length > 0 && !near(boundsOf(inside), page)) continue;
+      const boxes = [...inside, page];
+      const box = boundsOf(boxes);
+      const heading = headingBox(box.x, box.y, box.width);
+      const free = (toolbar: boolean) =>
+        taken.every((other) => overlap(drawnBox(box, toolbar), other) <= 0);
+      const toolbar = toolbarAtRight(boxes, box) && free(true);
+      const covers = laid.some(
+        (each) => !boxes.includes(each) && meets(heading, each),
+      );
+      if (!free(toolbar) || covers) continue;
+      inside = boxes;
+      found = { box, boxToolbar: toolbar };
+      at = -1;
+    }
+    return found;
+  };
+  const taken = sections.flatMap(({ box, boxToolbar }) =>
+    box ? [drawnBox(box, boxToolbar)] : [],
+  );
+  const size = (section: CanvasSection) => {
+    const box = around(section, [])?.box;
+    return box ? box.width * box.height : 0;
+  };
+  const placed = sections
+    .filter(({ box }) => !box)
+    .map((section) => ({ section, size: size(section) }))
+    .sort((a, b) => b.size - a.size);
+  for (const { section } of placed) {
+    const found = around(section, taken);
+    if (!found?.box) continue;
+    section.box = found.box;
+    section.boxToolbar = found.boxToolbar;
+    taken.push(drawnBox(found.box, found.boxToolbar));
+  }
+
+  // The content: every page, and the headings' room above their pages (their
+  // labels' is the canvas's own, as a page's at the top is).
+  const heads = sections.flatMap(({ box }) =>
+    box
+      ? [
+          {
+            x: box.x,
+            y: box.y - SECTION_HEADER_BAND,
+            width: Math.max(box.width, SECTION_MIN_WIDTH),
+            height: box.height + SECTION_HEADER_BAND,
+          },
+        ]
+      : [],
+  );
+  const all = boundsOf([...laid, ...heads]);
+  const shift = (rect: CanvasRect): CanvasRect => ({
+    ...rect,
+    x: rect.x - all.x,
+    y: rect.y - all.y,
+  });
+  return {
+    positions: laid.map((box) => ({ x: box.x - all.x, y: box.y - all.y })),
+    width: all.width,
+    height: all.height,
+    origin: { x: all.x, y: all.y },
+    sections: sections.map((section) => ({
+      ...section,
+      bounds: shift(
+        boundsOf([section.bounds, ...(section.box ? [section.box] : [])]),
+      ),
+      box: section.box && shift(section.box),
+    })),
+  };
+}
+
+/** A section's pages in their two rows, its top-left at (0, 0): the wide
+ *  ones, then the phones'. In the order of `group`. */
+function sectionRows(
+  pages: readonly CanvasPageBox[],
+  group: readonly number[],
+): LaidBox[] {
+  const rows = new Map<number, LaidBox>();
+  let y = 0;
+  for (const phone of [false, true]) {
+    const row = group.filter(
+      (index) => pages[index]!.width < CANVAS_PHONE_MAX_WIDTH === phone,
+    );
+    let x = 0;
+    for (const index of row) {
+      const { width, height, hasToolbar } = pages[index]!;
+      rows.set(index, { x, rawX: x, y, width, height, hasToolbar });
+      x += width + horizontalGap(hasToolbar);
+    }
+    if (row.length > 0)
+      y +=
+        Math.max(...row.map((index) => pages[index]!.height)) +
+        CANVAS_PAGE_CLEARANCE;
+  }
+  return group.map((index) => rows.get(index)!);
+}
+
+/** Where a section's heading is drawn at `scale`, in content px: just above
+ *  its first row's labels, as the Scratchpad's is (`scratchpadHeaderTop`). */
+export function sectionHeaderTop(box: CanvasRect, scale: number): number {
+  const at = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  return (
+    box.y - Math.min(SECTION_HEAD_BAND, (SECTION_HEADER + CANVAS_LABEL) / at)
+  );
+}
+
+/**
+ * How wide a section's heading may be, in screen px at `scale`: up to the
+ * next page or section beside it, never past what the canvas shows of its
+ * content's end, and never wider than the canvas shows from where Fit puts it
+ * (`sectionView`, with the same `scrolls`): its count and Fit mark are then on
+ * screen, and a long name gives way.
+ */
+export function sectionHeadingRoom(
+  section: CanvasSection,
+  layout: CanvasLayout,
+  pages: readonly CanvasRect[],
+  metrics: CanvasMetrics,
+  scale: number,
+  scrolls = false,
+): number {
+  const { box } = section;
+  if (!box) return 0;
+  const at = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const top = sectionHeaderTop(box, at);
+  const foot = top + SECTION_HEADER / at;
+  const beside = [
+    ...pages.map((page) => ({
+      x: page.x,
+      y: page.y - CANVAS_LABEL / at,
+      foot: page.y + page.height,
+    })),
+    ...(layout.sections ?? []).flatMap((other) =>
+      other.box && other !== section
+        ? [
+            {
+              x: other.box.x - SECTION_OUTSET / at,
+              y: sectionHeaderTop(other.box, at),
+              foot: other.box.y + other.box.height + SECTION_OUTSET / at,
+            },
+          ]
+        : [],
+    ),
+  ]
+    .filter(
+      (other) =>
+        other.x > box.x && other.y < foot - 0.5 && top < other.foot - 0.5,
+    )
+    .map((other) => (other.x - box.x) * at - SECTION_OUTSET);
+  // Centred, a canvas wider than its content shows half of what is left over.
+  const over =
+    metrics.viewWidth -
+    2 * CANVAS_PAD -
+    (metrics.insetRight ?? 0) -
+    layout.width * at;
+  const end =
+    (layout.width - box.x) * at +
+    (metrics.insetRight ?? 0) +
+    Math.max(0, over / 2);
+  const fitted = sectionView(section.bounds, metrics, scrolls);
+  const start =
+    Math.abs(fitted.scale - at) < 0.001 ? fitted.x + box.x * at : CANVAS_PAD;
+  const from = (left: number) =>
+    metrics.viewWidth - CANVAS_PAD - Math.max(CANVAS_PAD, left);
+  // Off to the right there, as its first page was moved far to its left, it is
+  // as wide as anywhere: the person pans to it.
+  const shown = from(
+    start < CANVAS_PAD || from(start) < SECTION_HEADING_LEAST
+      ? CANVAS_PAD
+      : start,
+  );
+  return Math.max(0, Math.min(end, shown, ...beside));
+}
+
+/** The height a finger wants of a heading, in screen px. */
+const SECTION_TOUCH = 44;
+
+/**
+ * How far above its heading a section takes a finger's tap, in screen px at
+ * `scale`: what makes it `SECTION_TOUCH` tall, less where a page above, with
+ * its side toolbar, is near. It stays `SECTION_OUTSET` off that: a tap at a
+ * page's edge is the page's. `room` is the heading's (`sectionHeadingRoom`);
+ * `foot`, in content px, is that of the Scratchpad's header above a draft's.
+ */
+export function sectionTouchReach(
+  section: CanvasSection,
+  pages: readonly CanvasRect[],
+  scale: number,
+  room: number,
+  foot = -Infinity,
+): number {
+  const { box } = section;
+  if (!box) return 0;
+  const at = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const top = sectionHeaderTop(box, at);
+  const toolbar = toolbarRightReserve(true) / at;
+  const right = box.x + room / at;
+  const gaps = pages
+    .filter(
+      (page) =>
+        page.y < top && page.x < right && box.x < page.x + page.width + toolbar,
+    )
+    .map(
+      (page) =>
+        (top - Math.max(page.y + page.height, page.y + toolbar)) * at -
+        SECTION_OUTSET,
+    );
+  gaps.push((top - foot) * at - SECTION_OUTSET);
+  return Math.max(0, Math.min(SECTION_TOUCH - SECTION_HEADER, ...gaps));
 }
 
 // ── The Scratchpad area (#31179) ────────────────────────────────────────────
@@ -561,7 +1069,9 @@ export function layoutCanvasAreas(
   const base = layoutPages(final);
   if (drafts.length === 0) return { ...base, scratchpad: null };
   const own = layoutPages(drafts);
-  const top = final.length > 0 ? base.height + CANVAS_GAP : 0;
+  // A section's box is drawn past its pages (#34777).
+  const foot = base.sections ? base.height + SECTION_MARGIN : base.height;
+  const top = final.length > 0 ? foot + CANVAS_GAP : 0;
   if (!open) {
     const width = final.length > 0 ? base.width : own.width;
     const height = top + SCRATCHPAD_HEADER / CANVAS_MIN_SCALE;
@@ -595,6 +1105,22 @@ export function layoutCanvasAreas(
     width,
     height: draftsTop + own.height,
     origin: base.origin,
+    ...(base.sections || own.sections
+      ? {
+          sections: [
+            ...(base.sections ?? []),
+            ...(own.sections ?? []).map((section) => ({
+              ...section,
+              pages: section.pages.map((index) => index + final.length),
+              bounds: { ...section.bounds, y: section.bounds.y + draftsTop },
+              box: section.box && {
+                ...section.box,
+                y: section.box.y + draftsTop,
+              },
+            })),
+          ],
+        }
+      : {}),
     scratchpad: {
       top: draftsTop - SCRATCHPAD_HEAD_BAND,
       draftsTop,
@@ -735,6 +1261,13 @@ export interface CanvasPageMove {
  * after the move. Null when it cannot land so: the free spot, or a page it
  * would pin, lies past `CANVAS_PLACEMENT_MAX`, where clamping it would overlap
  * or move a page.
+ *
+ * With sections (#34777) it lands at the nearest free spot on any side,
+ * clear of the others' headings too, and never moves to make room for its own. The rest of a section's box is a background:
+ * a page dropped there stays. A page moved
+ * out of its section leaves its place there empty, so nothing is pinned; one
+ * whose move would shift the sections (a page without one that now reaches
+ * further) pins their pages.
  */
 export function movePage(
   pages: readonly CanvasPageBox[],
@@ -761,21 +1294,76 @@ export function movePage(
       hasToolbar: page.hasToolbar,
     });
   });
+  // Its own section's heading is over the pages left in their rows, if any: as
+  // the section is laid out again without this one.
+  const headings = (layout.sections ?? []).flatMap(({ box, pages: held }) => {
+    if (!box) return [];
+    const at = raw(box);
+    if (!held.includes(index)) return [headingBox(at.x, at.y, box.width)];
+    const left = held.filter(
+      (each) => each !== index && !pages[each]!.placement,
+    );
+    if (left.length === 0) return [];
+    const right = Math.max(
+      ...left.map((each) => layout.positions[each]!.x + pages[each]!.width),
+    );
+    return [headingBox(at.x, at.y, right - box.x)];
+  });
   const page = pages[index];
   const dropped = raw(to);
-  const settled = settleBelow(
-    { x: clamp(dropped.x), y: clamp(dropped.y) },
-    page?.width ?? 0,
-    page?.height ?? 0,
-    others,
-    page?.hasToolbar === true,
-  );
+  const from = { x: clamp(dropped.x), y: clamp(dropped.y) };
+  const width = page?.width ?? 0;
+  const height = page?.height ?? 0;
+  const down = (y: number, met: readonly LaidBox[], x = from.x) =>
+    settleBelow({ x, y }, width, height, met, page?.hasToolbar === true);
+  const all = [...others, ...headings];
+  // Its place counts before its own heading, which is not drawn without room.
+  let settled = down(from.y, all);
+  // With sections, it goes to the nearest free spot on any side: below, that
+  // can be past every section. The nearest is always in line with the drop or
+  // with an edge of what is there. An empty list is a canvas whose only
+  // sections are the Scratchpad's.
+  const hasSections = (layout.sections?.length ?? 0) > 0;
+  if (hasSections && settled.y > from.y) {
+    const toolbar = page?.hasToolbar === true;
+    // Nearest first, so most are never tried.
+    const spots = (start: number, edges: number[]) =>
+      [...new Set([start, ...edges])]
+        .filter((at) => at >= 0 && at <= CANVAS_PLACEMENT_MAX)
+        .sort((a, b) => Math.abs(a - start) - Math.abs(b - start));
+    const xs = spots(
+      from.x,
+      all.flatMap((each) => [
+        Math.floor(each.x - horizontalGap(toolbar) - width),
+        Math.ceil(each.x + each.width + horizontalGap(each.hasToolbar)),
+      ]),
+    );
+    const ys = spots(
+      from.y,
+      all.flatMap((each) => [
+        Math.floor(each.y - CANVAS_PAGE_CLEARANCE - height),
+        Math.ceil(each.y + each.height + CANVAS_PAGE_CLEARANCE),
+      ]),
+    );
+    let nearest = settled.y - from.y;
+    for (const x of xs) {
+      if (Math.abs(x - from.x) >= nearest) break;
+      for (const y of ys) {
+        const away = Math.hypot(x - from.x, y - from.y);
+        if (away >= nearest) break;
+        if (down(y, all, x).y !== y) continue;
+        nearest = away;
+        settled = { x, y };
+        break;
+      }
+    }
+  }
   const carried: CanvasPageMove["carried"] = [];
   let outOfRange =
     settled.x > CANVAS_PLACEMENT_MAX || settled.y > CANVAS_PLACEMENT_MAX;
   pages.forEach((each, at) => {
     const drawn = layout.positions[at];
-    if (at <= index || !drawn) return;
+    if (at <= index || !drawn || hasSections) return;
     const where = raw(drawn);
     const own = each.placement ?? null;
     if (where.x > CANVAS_PLACEMENT_MAX || where.y > CANVAS_PLACEMENT_MAX)
@@ -792,6 +1380,40 @@ export function movePage(
       from: own ? { x: own.x, y: own.y } : null,
     });
   });
+  if (hasSections && page) {
+    // What the move would shift is pinned, until nothing else does: laid out
+    // again with it, as the canvas will.
+    const next = pages.map((each) => ({ ...each }));
+    next[index]!.placement = settled;
+    for (;;) {
+      const after = layoutPages(next);
+      const shifted = pages.flatMap((_, at) => {
+        const was = layout.positions[at];
+        const now = after.positions[at];
+        if (at === index || !was || !now) return [];
+        const where = raw(was);
+        return (Math.abs(now.x + after.origin.x - where.x) < 1 &&
+          Math.abs(now.y + after.origin.y - where.y) < 1) ||
+          carried.some((each) => each.index === at)
+          ? []
+          : [{ at, where }];
+      });
+      if (shifted.length === 0) break;
+      for (const { at, where } of shifted) {
+        if (where.x > CANVAS_PLACEMENT_MAX || where.y > CANVAS_PLACEMENT_MAX)
+          outOfRange = true;
+        const own = pages[at]!.placement ?? null;
+        const placement = { x: clamp(where.x), y: clamp(where.y) };
+        next[at]!.placement = placement;
+        carried.push({
+          index: at,
+          placement,
+          from: own ? { x: own.x, y: own.y } : null,
+        });
+      }
+    }
+    carried.sort((a, b) => a.index - b.index);
+  }
   if (outOfRange) return null;
   return { placement: settled, carried };
 }

@@ -59,6 +59,13 @@ const {
   scratchpadBelowView,
   scratchpadFoldView,
   scratchpadRevealView,
+  SECTION_HEADER,
+  SECTION_OUTSET,
+  SECTION_HEAD_BAND,
+  sectionHeaderTop,
+  sectionHeadingRoom,
+  sectionTouchReach,
+  sectionView,
 } = await loadCanvas();
 
 /** #22281: a page dropped on the canvas, against the layout it was drawn in. */
@@ -1706,5 +1713,829 @@ describe("scratchpadFoldView", () => {
       folded.scratchpad,
     );
     expect(onScreen(shown, folded)).toBeCloseTo(onScreen(view, open), 6);
+  });
+});
+
+/** #34777: pages with a section are arranged in labelled blocks. */
+describe("sections", () => {
+  const page = (width, height, section, more = {}) => ({
+    width,
+    height,
+    placement: null,
+    hasToolbar: true,
+    section,
+    ...more,
+  });
+  /** A plan page, then two parts of a product and a lone phone page. */
+  const plan = (width, height = 3_000) => [
+    page(width, height),
+    page(1280, 800, "Dispatches"),
+    page(390, 844, "Dispatches"),
+    page(1280, 800, "Tags"),
+    page(1280, 1_100, "Dispatches"),
+    page(390, 844, "Driver's app"),
+  ];
+  const meet = (a, b) =>
+    a.x < b.x + b.width - 0.01 &&
+    b.x < a.x + a.width - 0.01 &&
+    a.y < b.y + b.height - 0.01 &&
+    b.y < a.y + a.height - 0.01;
+  /** Every page (its label and toolbar with it), heading and section box, as
+   *  drawn at `scale`, in content px: no two of a kind that must not meet do. */
+  const expectClear = (pages, laid, scale) => {
+    const px = 1 / scale;
+    const boxes = laid.positions.map((at, index) => ({
+      x: at.x,
+      y: at.y - CANVAS_LABEL * px,
+      width:
+        pages[index].width +
+        (pages[index].hasToolbar
+          ? (PLAN_TOOLBAR_GAP + toolbarWidth(false, scale)) * px
+          : 0),
+      height: pages[index].height + CANVAS_LABEL * px,
+    }));
+    const drawn = laid.sections.filter((section) => section.box);
+    const heads = drawn.map(({ box }) => ({
+      x: box.x,
+      y: sectionHeaderTop(box, scale),
+      width: box.width,
+      height: SECTION_HEADER * px,
+    }));
+    const areas = drawn.map(({ box }, index) => ({
+      x: box.x - SECTION_OUTSET * px,
+      y: heads[index].y,
+      width:
+        box.width +
+        (2 * SECTION_OUTSET +
+          (drawn[index].boxToolbar ? toolbarRightReserve(true) : 0)) *
+          px,
+      height: box.y + box.height + SECTION_OUTSET * px - heads[index].y,
+    }));
+    for (const group of [[...boxes, ...heads], areas])
+      group.forEach((a, i) =>
+        group.slice(i + 1).forEach((b) => expect(meet(a, b)).toBe(false)),
+      );
+  };
+  const place = (laid, index) => ({
+    x: laid.positions[index].x + laid.origin.x,
+    y: laid.positions[index].y + laid.origin.y,
+  });
+  const after = (pages, index, move) =>
+    layoutPages(
+      pages.map((each, at) => ({
+        ...each,
+        placement:
+          at === index
+            ? move.placement
+            : (move.carried.find((one) => one.index === at)?.placement ??
+              each.placement),
+      })),
+    );
+
+  it.each([342, 1_196, 1_516, 2_476])(
+    "stay right of a %i px plan page and clear of each other, also once it has grown",
+    (width) => {
+      for (const pages of [plan(width), plan(width + 700, 9_000)]) {
+        const laid = layoutPages(pages);
+        const [own, today, phone, tags, next, driver] = laid.positions;
+        expect(own).toEqual({ x: 0, y: 0 });
+        for (const at of [today, phone, tags, next, driver])
+          expect(at.x).toBeGreaterThan(pages[0].width);
+        // "Today" and "After" share a row, the phone page is in the next.
+        expect(next.y).toBe(today.y);
+        expect(next.x).toBe(
+          today.x + 1280 + CANVAS_GAP + CANVAS_TOOLBAR_GUTTER,
+        );
+        expect(phone.x).toBe(today.x);
+        expect(phone.y).toBe(today.y + 1_100 + CANVAS_PAGE_CLEARANCE);
+        expect(laid.sections.map(({ name, pages: of }) => [name, of])).toEqual([
+          ["Dispatches", [1, 2, 4]],
+          ["Tags", [3]],
+          ["Driver's app", [5]],
+        ]);
+        expect(phone.y).toBeLessThan(tags.y);
+        expect(tags.y).toBeLessThan(driver.y);
+        for (const scale of [0.25, 0.34, 0.5, 1, 2])
+          expectClear(pages, laid, scale);
+      }
+    },
+  );
+
+  it("lay the other pages out as if the sections were not there", () => {
+    const pages = [
+      page(900, 700),
+      page(1280, 800, "Tags"),
+      page(400, 300),
+      page(500, 300, undefined, { placement: { x: 200, y: 100 } }),
+      page(300, 300, "  "),
+    ];
+    const laid = layoutPages(pages);
+    const alone = layoutPages(pages.filter((_, index) => index !== 1));
+    expect([0, 2, 3, 4].map((index) => laid.positions[index])).toEqual(
+      alone.positions,
+    );
+    expect("sections" in alone).toBe(false);
+  });
+
+  it("without a page outside them, or with one page alone, start at the content's top-left", () => {
+    const pages = [page(390, 844, "Driver's app")];
+    const laid = layoutPages(pages);
+    expect(laid.positions).toEqual([{ x: 0, y: SECTION_HEADER * 4 }]);
+    expect(laid.height).toBe(SECTION_HEADER * 4 + 844);
+    // At the least zoom the heading is within the canvas's own top room.
+    expect(
+      sectionHeaderTop(laid.sections[0].box, CANVAS_MIN_SCALE) *
+        CANVAS_MIN_SCALE,
+    ).toBe(-CANVAS_LABEL);
+  });
+
+  it("a page moved out of its section stays put, under its section, and moves no other", () => {
+    const pages = plan(1_196);
+    const laid = layoutPages(pages);
+    const to = { x: laid.positions[1].x + 4_000, y: 200 };
+    const move = movePage(pages, laid, 1, to);
+    expect(move.carried).toEqual([]);
+    const next = after(pages, 1, move);
+    expect(place(next, 1)).toEqual(move.placement);
+    for (const index of [0, 2, 3, 4, 5])
+      expect(place(next, index)).toEqual(place(laid, index));
+    expect(next.sections[0].pages).toEqual([1, 2, 4]);
+    // The box stays with the pages that stayed; Fit reaches the moved one.
+    expect(next.sections[0].bounds.width).toBeGreaterThan(4_000);
+    expect(next.sections[0].box.width).toBeLessThan(4_000);
+    // The plan page growing moves the sections, not the page.
+    const grown = pages.map((each, index) => ({
+      ...each,
+      ...(index === 0 ? { width: 1_900 } : {}),
+      ...(index === 1 ? { placement: move.placement } : {}),
+    }));
+    const wide = layoutPages(grown);
+    expect(place(wide, 1)).toEqual(move.placement);
+    expect(wide.positions[4].x).toBeGreaterThan(laid.positions[4].x);
+    expectClear(grown, wide, CANVAS_MIN_SCALE);
+  });
+
+  it("a page dropped on another section, its heading included, lands clear and moves nothing", () => {
+    const pages = plan(1_196);
+    const laid = layoutPages(pages);
+    const tags = laid.positions[3];
+    for (const dy of [-1_000, -150, -60, 0, 500]) {
+      const move = movePage(pages, laid, 2, {
+        x: tags.x + 300,
+        y: tags.y + dy,
+      });
+      const next = after(pages, 2, move);
+      for (const index of [0, 1, 3, 4, 5])
+        expect(place(next, index)).toEqual(place(laid, index));
+      expect(place(next, 2)).toEqual(move.placement);
+      const moved = { ...place(next, 2), width: 390, height: 844 };
+      for (const { box } of laid.sections)
+        expect(
+          meet(moved, {
+            x: box.x + laid.origin.x,
+            y: sectionHeaderTop(box, CANVAS_MIN_SCALE) + laid.origin.y,
+            width: box.width,
+            height: SECTION_HEADER / CANVAS_MIN_SCALE,
+          }),
+        ).toBe(false);
+    }
+  });
+
+  it("moving a page that is in no section moves no section, even past them all", () => {
+    const pages = [...plan(1_196), page(600, 400)];
+    const laid = layoutPages(pages);
+    const move = movePage(pages, laid, 6, { x: 9_000, y: 100 });
+    const next = after(pages, 6, move);
+    for (const index of [0, 1, 2, 3, 4, 5])
+      expect(place(next, index)).toEqual(place(laid, index));
+    expect(place(next, 6)).toEqual(move.placement);
+    const raw = ({ sections, origin }) =>
+      sections.map(({ box }) => ({
+        ...box,
+        x: box.x + origin.x,
+        y: box.y + origin.y,
+      }));
+    expect(raw(next)).toEqual(raw(laid));
+  });
+
+  it("a page dropped on empty space in another section's box stays there, also laid out again, and changes nothing else", () => {
+    const pages = [
+      page(1_196, 900),
+      page(1_280, 2_400, "Checkout"),
+      page(1_280, 600, "Checkout"),
+      page(390, 844, "Driver's app"),
+      page(390, 844, "Tags"),
+      page(390, 844, "Tags"),
+    ];
+    const laid = layoutPages(pages);
+    const drawnAt = (of) =>
+      of.sections.slice(0, 1).map(({ box, pages: held }) => ({
+        ...box,
+        x: box.x + of.origin.x,
+        y: box.y + of.origin.y,
+        held,
+      }));
+    // Alone in its section, and not.
+    for (const index of [3, 4])
+      for (const dy of [150, 1_000]) {
+        const to = {
+          x: laid.positions[2].x + 200,
+          y: laid.positions[2].y + 600 + dy,
+        };
+        const move = movePage(pages, laid, index, to);
+        expect(move.placement).toEqual({
+          x: to.x + laid.origin.x,
+          y: to.y + laid.origin.y,
+        });
+        expect(move.carried).toEqual([]);
+        const next = after(pages, index, move);
+        for (const other of [0, 1, 2, 3, 4, 5])
+          expect(place(next, other)).toEqual(
+            other === index ? move.placement : place(laid, other),
+          );
+        expect(drawnAt(next)).toEqual(drawnAt(laid));
+        expect(next.sections.map(({ pages: held }) => held)).toEqual(
+          laid.sections.map(({ pages: held }) => held),
+        );
+        for (const scale of [0.25, 0.5, 1]) expectClear(pages, next, scale);
+        // Alone, it has no heading in there, and has it again once out.
+        const own = next.sections.find(({ pages: of }) => of.includes(index));
+        expect(own.box === null).toBe(index === 3);
+        const placed = pages.map((each, at) =>
+          at === index ? { ...each, placement: move.placement } : each,
+        );
+        const out = after(
+          placed,
+          index,
+          movePage(placed, next, index, { x: to.x + 3_000, y: to.y }),
+        );
+        expect(out.sections.every(({ box }) => box !== null)).toBe(true);
+      }
+  });
+
+  it.each([
+    ["page", (box) => box.y + 100],
+    ["heading", (box) => box.y - 150],
+  ])(
+    "a page dropped on another section's %s lands just clear of it",
+    (_, y) => {
+      const pages = [
+        page(1_196, 900),
+        page(1_280, 2_400, "Checkout"),
+        page(1_280, 600, "Checkout"),
+        page(390, 844, "Driver's app"),
+      ];
+      const laid = layoutPages(pages);
+      const { box } = laid.sections[0];
+      const move = movePage(pages, laid, 3, {
+        x: laid.positions[2].x + 200,
+        y: y(box),
+      });
+      // Below the page it met, a label's and a gap's room off it.
+      expect(move.placement.y - laid.origin.y).toBe(
+        laid.positions[2].y + 600 + CANVAS_PAGE_CLEARANCE,
+      );
+      expect(move.carried).toEqual([]);
+      expectClear(pages, after(pages, 3, move), CANVAS_MIN_SCALE);
+    },
+  );
+
+  it("a section whose page grows over a page placed there moves past it, and both keep their headings", () => {
+    const pages = (height) => [
+      page(1_196, 900),
+      page(1_280, 600, "Checkout"),
+      page(1_280, height, "Checkout"),
+      page(390, 844, "Driver's app", { placement: { x: 2_900, y: 1_600 } }),
+    ];
+    const short = layoutPages(pages(600));
+    const tall = layoutPages(pages(2_400));
+    expect(place(short, 3)).toEqual({ x: 2_900, y: 1_600 });
+    expect(place(tall, 3)).toEqual({ x: 2_900, y: 1_600 });
+    expect(place(tall, 1).y).toBeGreaterThan(place(short, 1).y);
+    for (const laid of [short, tall])
+      expect(laid.sections.every(({ box }) => box !== null)).toBe(true);
+    expectClear(pages(2_400), tall, CANVAS_MIN_SCALE);
+  });
+
+  it.each([
+    ["the dropped page's section is listed last", false],
+    ["the dropped page's section is listed first", true],
+  ])(
+    "a page dropped among the placed pages of a section leaves its box as it was: %s",
+    (_, first) => {
+      const driver = page(390, 844, "Driver's app", {
+        placement: { x: 0, y: 4_400 },
+      });
+      const checkout = [
+        page(1_280, 2_400, "Checkout", { placement: { x: 0, y: 208 } }),
+        page(1_280, 900, "Checkout", { placement: { x: 1_328, y: 208 } }),
+      ];
+      const pages = first ? [driver, ...checkout] : [...checkout, driver];
+      const index = first ? 0 : 2;
+      const laid = layoutPages(pages);
+      const boxOf = (of) => {
+        const { box } = of.sections.find(({ name }) => name === "Checkout");
+        return { ...box, x: box.x + of.origin.x, y: box.y + of.origin.y };
+      };
+      expect(boxOf(laid).width).toBe(2_704);
+      const move = movePage(pages, laid, index, {
+        x: 1_800 - laid.origin.x,
+        y: 1_500 - laid.origin.y,
+      });
+      expect(move).toEqual({ placement: { x: 1_800, y: 1_500 }, carried: [] });
+      const next = after(pages, index, move);
+      expect(boxOf(next)).toEqual(boxOf(laid));
+      expect(
+        next.sections.find(({ name }) => name !== "Checkout").box,
+      ).toBeNull();
+      expectClear(pages, next, CANVAS_MIN_SCALE);
+    },
+  );
+
+  it.each([0, 10, 40, 100, 200, 260])(
+    "a phone page dropped %i below the row of another section stays, or goes just above the next heading",
+    (low) => {
+      const pages = [
+        page(1_196, 900),
+        page(1_280, 900, "Checkout"),
+        page(390, 844, "Checkout"),
+        page(1_280, 900, "Tags"),
+        page(390, 844, "Driver's app"),
+      ];
+      const laid = layoutPages(pages);
+      const row = laid.positions[2];
+      const next = laid.sections[1].box;
+      const at = { x: row.x + 600, y: row.y + low };
+      const move = movePage(pages, laid, 4, at);
+      const landed = move.placement.y - laid.origin.y;
+      const lowest = next.y - SECTION_HEAD_BAND - CANVAS_GAP - 844;
+      expect(landed).toBe(Math.min(at.y, lowest));
+      const again = after(pages, 4, move);
+      for (const other of [0, 1, 2, 3])
+        expect(place(again, other)).toEqual(place(laid, other));
+      expectClear(pages, again, CANVAS_MIN_SCALE);
+    },
+  );
+
+  it.each([-400, -100, 0, 40, 128, 200])(
+    "the only page of a section, dropped %i from the end of the section above, goes past no section",
+    (from) => {
+      const pages = [
+        page(1_196, 900),
+        page(1_280, 900, "Checkout"),
+        page(390, 844, "Checkout"),
+        page(390, 844, "Driver's app"),
+        page(1_280, 900, "Tags"),
+        page(390, 844, "Tags"),
+      ];
+      const laid = layoutPages(pages);
+      const above = laid.positions[2];
+      const move = movePage(pages, laid, 3, {
+        x: above.x + 20,
+        y: above.y + 844 + from,
+      });
+      const landed = move.placement.y - laid.origin.y;
+      expect(landed).toBeGreaterThanOrEqual(above.y);
+      expect(landed + 844).toBeLessThan(laid.sections[2].box.y);
+      const next = after(pages, 3, move);
+      for (const other of [0, 1, 2, 4, 5])
+        expect(place(next, other)).toEqual(place(laid, other));
+      expectClear(pages, next, CANVAS_MIN_SCALE);
+    },
+  );
+
+  it("a section's page dragged far off leaves the box of a section between alone", () => {
+    const pages = [
+      page(1_280, 600, "B", { placement: { x: 0, y: 208 } }),
+      page(1_280, 600, "B", { placement: { x: 1_328, y: 208 } }),
+      page(390, 600, "C", { placement: { x: 0, y: 1_500 } }),
+    ];
+    const laid = layoutPages(pages);
+    const move = movePage(pages, laid, 1, { x: 0, y: 4_000 });
+    const next = after(pages, 1, move);
+    expect(next.sections.map(({ box }) => box?.height)).toEqual([600, 600]);
+  });
+
+  it("random drags move only the dragged page, cover nothing, and leave a box they end inside as it was", () => {
+    let seed = 7;
+    const next = () =>
+      (seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) / 2_147_483_648;
+    const pick = (of) => of[Math.floor(next() * of.length)];
+    let inside = 0;
+    for (let round = 0; round < 250; round += 1) {
+      let pages = Array.from({ length: 3 + Math.floor(next() * 5) }, () =>
+        page(
+          pick([390, 1_196, 1_280]),
+          pick([600, 844, 1_500]),
+          pick([null, "A", "B", "C"]),
+          { hasToolbar: next() < 0.5 },
+        ),
+      );
+      pages[0].section = "A";
+      for (let drag = 0; drag < 4; drag += 1) {
+        const laid = layoutPages(pages);
+        const index = Math.floor(next() * pages.length);
+        const move = movePage(pages, laid, index, {
+          x: Math.round(next() * laid.width),
+          y: Math.round(next() * laid.height),
+        });
+        pages = pages.map((each, at) => ({
+          ...each,
+          placement:
+            at === index
+              ? move.placement
+              : (move.carried.find((other) => other.index === at)?.placement ??
+                each.placement),
+        }));
+        const then = layoutPages(pages);
+        pages.forEach((_, at) =>
+          expect(place(then, at)).toEqual(
+            at === index ? move.placement : place(laid, at),
+          ),
+        );
+        expectClear(pages, then, CANVAS_MIN_SCALE);
+        const { width, height } = pages[index];
+        const at = {
+          x: move.placement.x - laid.origin.x,
+          y: move.placement.y - laid.origin.y,
+        };
+        for (const { name, box, pages: held } of laid.sections) {
+          if (!box || held.includes(index) || move.carried.length > 0) continue;
+          const holds =
+            at.x >= box.x &&
+            at.y >= box.y &&
+            at.x + width <= box.x + box.width &&
+            at.y + height <= box.y + box.height;
+          if (!holds) continue;
+          inside += 1;
+          const { box: now } = then.sections.find((each) => each.name === name);
+          expect({
+            ...now,
+            x: now.x + then.origin.x,
+            y: now.y + then.origin.y,
+          }).toEqual({
+            ...box,
+            x: box.x + laid.origin.x,
+            y: box.y + laid.origin.y,
+          });
+        }
+      }
+    }
+    expect(inside).toBeGreaterThan(5);
+  });
+
+  it("a page alone in its section stays when the page above it grows, until that covers it", () => {
+    for (const height of [900, 1_000, 1_100, 1_200, 2_400]) {
+      const pages = [
+        page(1_196, height),
+        page(390, 844, "Tags", { placement: { x: 100, y: 1_200 } }),
+      ];
+      const laid = layoutPages(pages);
+      expect(place(laid, 1)).toEqual({
+        x: 100,
+        y: height + 144 <= 1_200 ? 1_200 : height + 144,
+      });
+      expect(laid.sections[0].pages).toEqual([1]);
+      expect(laid.sections[0].box === null).toBe(height > 900);
+      for (const scale of [0.25, 0.5, 1]) expectClear(pages, laid, scale);
+    }
+  });
+
+  it.each([null, { x: 0, y: 0 }])(
+    "the only page of a section, dropped where it fits but its heading does not, stays (the page above placed at %j)",
+    (placement) => {
+      const pages = [
+        page(1_196, 900, null, { placement }),
+        page(390, 844, "Driver's app"),
+        page(390, 844, "Tags", { placement: { x: 0, y: 2_200 } }),
+      ];
+      const laid = layoutPages(pages);
+      // Free from 1,044: only a drop that crowds the page above moves.
+      for (const [y, landed] of [
+        [1_000, 1_044],
+        [1_044, 1_044],
+        [1_050, 1_050],
+        [1_090, 1_090],
+        [1_100, 1_100],
+      ]) {
+        const move = movePage(pages, laid, 1, {
+          x: -laid.origin.x,
+          y: y - laid.origin.y,
+        });
+        expect(move).toEqual({ placement: { x: 0, y: landed }, carried: [] });
+        const next = after(pages, 1, move);
+        expect(next.sections[0].box).toBeNull();
+        expectClear(pages, next, CANVAS_MIN_SCALE);
+      }
+    },
+  );
+
+  it("a page dropped beside a section stays, though its box reaches there", () => {
+    const pages = plan(1_196);
+    const laid = layoutPages(pages);
+    const { box } = laid.sections[1];
+    for (const index of [2, 5])
+      for (const gap of [144, 192, 240, 272]) {
+        const at = { x: box.x + box.width + gap, y: box.y };
+        const move = movePage(pages, laid, index, at);
+        expect(move.placement).toEqual({
+          x: at.x + laid.origin.x,
+          y: at.y + laid.origin.y,
+        });
+        const next = after(pages, index, move);
+        for (const other of [0, 1, 3, 4])
+          expect(place(next, other)).toEqual(place(laid, other));
+        expectClear(pages, next, CANVAS_MIN_SCALE);
+      }
+  });
+
+  it.each([0.25, 0.34, 0.5, 1])(
+    "at %s a heading's touch area grows up, never to a page's edge",
+    (scale) => {
+      const pages = plan(342);
+      const laid = layoutPages(pages);
+      const boxes = laid.positions.map((at, index) => ({
+        ...pages[index],
+        ...at,
+      }));
+      for (const section of laid.sections) {
+        const reach = sectionTouchReach(section, boxes, scale, 300);
+        const top = sectionHeaderTop(section.box, scale) - reach / scale;
+        for (const each of boxes)
+          if (each.x + each.width > section.box.x && each.y < top)
+            expect((top - each.y - each.height) * scale).toBeGreaterThanOrEqual(
+              SECTION_OUTSET - 0.01,
+            );
+        expect(SECTION_HEADER + reach).toBeGreaterThanOrEqual(40);
+        if (scale > 0.25) expect(SECTION_HEADER + reach).toBe(44);
+      }
+      // A page right above the heading leaves it no more than its own row.
+      const [first] = laid.sections;
+      const near = {
+        ...boxes[1],
+        y: sectionHeaderTop(first.box, scale) - boxes[1].height,
+      };
+      expect(sectionTouchReach(first, [near], scale, 300)).toBe(0);
+      // Nor does the Scratchpad's header, right above its first section.
+      const areas = layoutCanvasAreas([], [page(390, 844, "Tags")], true);
+      const foot =
+        scratchpadHeaderTop(areas.scratchpad, scale) +
+        SCRATCHPAD_HEADER / scale;
+      const [draft] = areas.sections;
+      const up = sectionTouchReach(draft, [], scale, 300, foot);
+      expect(
+        sectionHeaderTop(draft.box, scale) - up / scale,
+      ).toBeGreaterThanOrEqual(foot - 0.01);
+    },
+  );
+
+  it.each([{ x: 0, y: 1_000 }, null])(
+    "a page nudged up in a section placed by hand stays there, its heading with it (placed at %j before)",
+    (placement) => {
+      const pages = [
+        page(390, 844, "Tags", { placement: { x: 1_500, y: 1_000 } }),
+        page(1_280, 600, "Tags", { placement }),
+      ];
+      const laid = layoutPages(pages);
+      const from = place(laid, 1);
+      for (const up of [40, 100, 200]) {
+        const to = { x: from.x, y: Math.max(0, from.y - up) };
+        const move = movePage(pages, laid, 1, {
+          x: to.x - laid.origin.x,
+          y: to.y - laid.origin.y,
+        });
+        expect(move).toEqual({ placement: to, carried: [] });
+        const next = after(pages, 1, move);
+        expect(place(next, 1)).toEqual(to);
+        expect(place(next, 0)).toEqual({ x: 1_500, y: 1_000 });
+        expect(next.sections[0].box).not.toBeNull();
+        expectClear(pages, next, CANVAS_MIN_SCALE);
+      }
+    },
+  );
+
+  it.each([40, 100, 200])(
+    "nudged up %i, a section's right-hand page stays, and its first one is not put on the heading",
+    (up) => {
+      const pages = [
+        page(1_196, 900),
+        page(1_280, 900, "Tags"),
+        page(1_280, 900, "Tags"),
+      ];
+      const laid = layoutPages(pages);
+      const to = (index) => ({
+        x: laid.positions[index].x,
+        y: laid.positions[index].y - up,
+      });
+      const right = movePage(pages, laid, 2, to(2));
+      expect(right).toEqual({
+        placement: { x: place(laid, 2).x, y: place(laid, 2).y - up },
+        carried: [],
+      });
+      const next = after(pages, 2, right);
+      expect(place(next, 1)).toEqual(place(laid, 1));
+      expect(place(next, 2)).toEqual(right.placement);
+      expectClear(pages, next, CANVAS_MIN_SCALE);
+      const back = movePage(pages, laid, 1, to(1));
+      expect(back).toEqual({ placement: place(laid, 1), carried: [] });
+      const first = after(pages, 1, back);
+      expect(place(first, 2)).toEqual(place(laid, 2));
+      expectClear(pages, first, CANVAS_MIN_SCALE);
+    },
+  );
+
+  it.each([4, 10, 40])(
+    "a page nudged down %i onto the phone page under it lands just above that, not past every section",
+    (by) => {
+      const pages = [
+        page(1_196, 900),
+        page(1_280, 900, "Tags"),
+        page(390, 844, "Tags"),
+        page(1_280, 900, "Invoices"),
+      ];
+      const laid = layoutPages(pages);
+      const move = movePage(pages, laid, 1, {
+        x: laid.positions[1].x,
+        y: laid.positions[1].y + by,
+      });
+      const next = after(pages, 1, move);
+      expect(Math.abs(move.placement.y - place(laid, 1).y)).toBeLessThan(
+        by + 1,
+      );
+      for (const other of [0, 2, 3])
+        expect(place(next, other)).toEqual(place(laid, other));
+      expectClear(pages, next, CANVAS_MIN_SCALE);
+    },
+  );
+
+  it.each([
+    [1, 4],
+    [1, 40],
+    [2, -4],
+    [2, -40],
+  ])(
+    "page %i of a row, nudged %i px towards the other, goes no further than back",
+    (index, by) => {
+      const pages = [
+        page(1_196, 900),
+        page(1_280, 900, "Tags"),
+        page(1_280, 900, "Tags"),
+        page(390, 844, "Tags"),
+        page(1_280, 900, "Invoices"),
+      ];
+      const laid = layoutPages(pages);
+      const to = {
+        x: laid.positions[index].x + by,
+        y: laid.positions[index].y,
+      };
+      const move = movePage(pages, laid, index, to);
+      const { x, y } = move.placement;
+      expect(
+        Math.hypot(x - to.x - laid.origin.x, y - to.y - laid.origin.y),
+      ).toBeLessThan(Math.abs(by) + 1);
+      const next = after(pages, index, move);
+      for (const other of [0, 1, 2, 3, 4])
+        if (other !== index)
+          expect(place(next, other)).toEqual(place(laid, other));
+      expectClear(pages, next, CANVAS_MIN_SCALE);
+    },
+  );
+
+  it("a draft's section in the Scratchpad does not change how a canvas without sections moves pages", () => {
+    const pages = [
+      page(1_280, 900, undefined, { placement: { x: 0, y: 2_000 } }),
+      page(390, 844),
+      page(390, 844),
+    ];
+    const laid = layoutPages(pages);
+    expect(laid.sections === undefined).toBe(true);
+    const to = { x: 0, y: 1_900 - laid.origin.y };
+    const move = movePage(pages, laid, 1, to);
+    expect(move.placement.y).toBeGreaterThan(2_900);
+    expect(movePage(pages, { ...laid, sections: [] }, 1, to)).toEqual(move);
+  });
+
+  it("a page alone in its section takes its heading with it", () => {
+    const pages = plan(1_196);
+    const laid = layoutPages(pages);
+    const move = movePage(pages, laid, 5, {
+      x: laid.positions[5].x + 2_000,
+      y: laid.positions[5].y - 90,
+    });
+    expect(move.carried).toEqual([]);
+    const next = after(pages, 5, move);
+    expect(next.sections[2].box).toEqual({
+      ...next.positions[5],
+      width: 390,
+      height: 844,
+    });
+    expectClear(pages, next, CANVAS_MIN_SCALE);
+  });
+
+  it("a page dropped beside a heading cuts it short, never under the page", () => {
+    const pages = [
+      page(1_196, 900),
+      page(390, 844, "Driver's app"),
+      page(390, 300, "Tags", { placement: { x: 2_500, y: 0 } }),
+    ];
+    const laid = layoutPages(pages);
+    const boxes = laid.positions.map((at, index) => ({
+      ...at,
+      width: pages[index].width,
+      height: pages[index].height,
+    }));
+    const metrics = {
+      ...EMPTY_CANVAS_METRICS,
+      viewWidth: 1_600,
+      viewHeight: 800,
+      contentWidth: laid.width,
+      contentHeight: laid.height,
+    };
+    const { box } = laid.sections[0];
+    const room = (scale, of = boxes) =>
+      sectionHeadingRoom(laid.sections[0], laid, of, metrics, scale);
+    expect(box.x + room(0.25) / 0.25).toBeLessThan(2_500);
+    expect(room(0.25, boxes.slice(0, 2))).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ["a desktop", 1_600, 900, false],
+    ["a phone", 390, 800, true],
+    ["a short phone", 390, 420, true],
+  ])(
+    "Fit shows a whole section on %s, or its top-left, and its heading on screen",
+    (_, w, h, touch) => {
+      const pages = plan(w === 390 ? 342 : 1_196);
+      // Its one wide page moved off its row, a section keeps its heading there.
+      const spread = [
+        page(342, 900),
+        page(1_280, 800, "Dispatches", { placement: { x: 1_300, y: 1_150 } }),
+        page(390, 844, "Dispatches"),
+      ];
+      fits(pages, w, h, touch);
+      fits(spread, w, h, touch);
+      // Moved far left of its section, the heading still has its words.
+      const left = spread.map((each, at) =>
+        at === 1 ? { ...each, placement: { x: 0, y: 1_150 } } : each,
+      );
+      left[0] = page(1_196, 900);
+      fits(left, w, h, touch, false);
+    },
+  );
+  function fits(pages, w, h, touch, whole = true) {
+    const laid = layoutPages(pages);
+    const metrics = {
+      ...EMPTY_CANVAS_METRICS,
+      viewWidth: w,
+      viewHeight: h,
+      contentWidth: laid.width,
+      contentHeight: laid.height,
+      insetRight: toolbarRightReserve(touch),
+    };
+    for (const section of laid.sections) {
+      const { bounds } = section;
+      const at = resolveView(sectionView(bounds, metrics, touch), metrics);
+      const left = at.x + bounds.x * at.scale;
+      const top = at.y + sectionHeaderTop(section.box, at.scale) * at.scale;
+      expect(left).toBeGreaterThanOrEqual(SECTION_OUTSET);
+      expect(top).toBeGreaterThanOrEqual(0);
+      const boxes = laid.positions.map((place, index) => ({
+        ...pages[index],
+        ...place,
+      }));
+      const room = sectionHeadingRoom(
+        section,
+        laid,
+        boxes,
+        metrics,
+        at.scale,
+        touch,
+      );
+      expect(room).toBeGreaterThanOrEqual(160);
+      if (whole)
+        expect(at.x + section.box.x * at.scale + room).toBeLessThanOrEqual(w);
+      const right = left + bounds.width * at.scale;
+      const foot = at.y + (bounds.y + bounds.height) * at.scale;
+      if (at.scale > CANVAS_MIN_SCALE) {
+        expect(right).toBeLessThanOrEqual(w);
+        expect(foot).toBeLessThanOrEqual(h);
+      } else {
+        expect(left).toBeLessThan(w / 2);
+        expect(top).toBeLessThan(h / 2);
+      }
+    }
+  }
+
+  it("sit above the Scratchpad, whose drafts take sections too", () => {
+    const drafts = [page(1280, 800, "Tags"), page(390, 844, "Tags")];
+    const laid = layoutCanvasAreas(plan(342, 400), drafts, true);
+    expect(laid.sections.at(-1).pages).toEqual([6, 7]);
+    const last = laid.sections[2].box;
+    const band = laid.scratchpad;
+    expect(last.y + last.height + SECTION_OUTSET / 0.25).toBeLessThan(band.top);
+    const head = sectionHeaderTop(laid.sections.at(-1).box, 0.25);
+    expect(head).toBeGreaterThanOrEqual(
+      scratchpadHeaderTop(band, 0.25) + SCRATCHPAD_HEADER / 0.25,
+    );
   });
 });

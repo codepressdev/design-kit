@@ -48,6 +48,18 @@
     var(--cpc-foreground) 3%,
     transparent
   );
+  /* #34777: a section's box behind its pages: fainter than the Scratchpad's,
+     as published pages are not set apart. */
+  --cpc-section-border: color-mix(
+    in oklab,
+    var(--cpc-foreground) 10%,
+    transparent
+  );
+  --cpc-section-tint: color-mix(
+    in oklab,
+    var(--cpc-background) 60%,
+    transparent
+  );
   /* A page being drawn now: its label's live dot. */
   --cpc-live: var(--cpc-primary);
 }
@@ -254,6 +266,76 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* #34777: a section's box behind its pages, drawn at the screen's size
+   (counter-scaled inline). It takes no pointer; its heading does. */
+.cpc-section {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 0.5rem;
+  background-color: var(--cpc-section-tint);
+  /* Inside the box, so the heading stays on its pages' left edge. */
+  box-shadow: inset 0 0 0 1px var(--cpc-section-border);
+}
+
+/* As wide as its words, past a narrow box too, up to the room beside it
+   (max-width set inline); the name gives way first. */
+.cpc-section-heading {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  width: max-content;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+  border: 0;
+  border-radius: var(--cpc-radius-md);
+  padding: 0;
+  overflow: hidden;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.25rem;
+  white-space: nowrap;
+  color: var(--cpc-muted-foreground);
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+@media (hover: hover) {
+  .cpc-section-heading:hover .cpc-section-title {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .cpc-section-heading:hover .cpc-section-fit {
+    color: var(--cpc-foreground);
+  }
+}
+
+.cpc-section-heading:focus-visible {
+  outline: 2px solid var(--cpc-ring);
+  outline-offset: 1px;
+}
+
+.cpc-section-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--cpc-foreground);
+}
+
+.cpc-section-count {
+  flex-shrink: 0;
+}
+
+.cpc-section-fit {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex-shrink: 0;
 }
 
 /* #31179: a folded Scratchpad below the view, announced at the canvas's

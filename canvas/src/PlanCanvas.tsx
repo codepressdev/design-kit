@@ -62,7 +62,14 @@ import {
   scratchpadFoldView,
   scratchpadHeaderTop,
   scratchpadRevealView,
+  type CanvasSection,
   type ScratchpadBand,
+  SECTION_HEADER,
+  SECTION_OUTSET,
+  sectionHeaderTop,
+  sectionHeadingRoom,
+  sectionTouchReach,
+  sectionView,
   scrollForView,
   scrollLayout,
   settleView,
@@ -253,6 +260,10 @@ export interface PlanCanvasPage {
   /** Its top-left in content px at 100% zoom; absent or null, after the
    *  previous page in a row (#10110). */
   placement?: { x: number; y: number } | null;
+  /** #34777: the part of the product the page shows. Pages with the same one
+   *  are arranged by the canvas in one labelled block, right of the pages
+   *  without one; `placement` is then where the person dragged the page. */
+  section?: string | null;
   /** The size the page was drawn for (#11392): its frame is exactly this
    *  wide, and this tall when `height` is given; absent or null, the
    *  canvas's width, widened once to the page's own. */
@@ -456,6 +467,8 @@ interface PendingTap {
     source: string | null;
     fit: boolean;
     focused: string | null;
+    /** Of a section, whether a draft's or not, as `focusedSectionId`. */
+    focusedSection: string | null;
     /** It asked for a read that had failed, and that is not under way yet. */
     again: boolean;
     /** The page did not open in time: the tap is made no more. */
@@ -843,9 +856,28 @@ const READER_OPS = { ...PLAN_OPS, viewAtScroll: readerViewAtScroll };
  *  page has measured itself yet, or null when it is not on the canvas: the
  *  canvas says, as it is laid out now. `measureKey` is what its measuring
  *  is kept under: its id and declared viewport (#11392), as its size is. */
-type PageFocuser = (
-  id: string,
-) => { view: CanvasView; measured: boolean; measureKey: string } | null;
+type PageFocuser = (id: string) => {
+  view: CanvasView;
+  measured: boolean;
+  measureKey: string;
+  /** For a section (`sectionFocusId`): every page of the canvas, as
+   *  `measureKey`: any of them that measures may move the section. */
+  measureKeys?: string[];
+} | null;
+
+/** #34777: a section as the canvas's focuser takes it, in place of a page's
+ *  id (which holds no line break); `draft` for one of the Scratchpad's. */
+const SECTION_FOCUS = "\nsection\n";
+const sectionFocusId = (name: string, draft = false) =>
+  `${SECTION_FOCUS}${draft ? "draft" : "final"}\n${name}`;
+const isSectionFocus = (id: string) => id.startsWith(SECTION_FOCUS);
+
+/** How many pages have measured, as a section's focus's measure key: each one
+ *  more shows the section again, where it then is, unless the view moved. */
+const measuredCount = (
+  keys: readonly string[],
+  measured: Record<string, true>,
+) => String(keys.filter((key) => measured[key]).length);
 
 /** The canvas's zoom and pan, held above it so they outlive a tab switch,
  *  with the size each page last drew at (#11220): a canvas mounted again
@@ -873,7 +905,14 @@ export type PlanCanvasController = PanZoomController<CanvasMetrics> & {
   measuredPages?: Record<string, true>;
   setMeasuredPages?: Dispatch<SetStateAction<Record<string, true>>>;
   focusPage?: (id: string) => void;
+  /** #34777: shows a whole section, by its name, as its heading does. */
+  focusSection?: (name: string) => void;
   focused?: string | null;
+  /** #34777: the section last shown whole, until the view moves. */
+  focusedSection?: string | null;
+  /** That section and no other: a draft's and a published one can share a
+   *  name. */
+  focusedSectionId?: string | null;
   /** The page to show again now that it has measured itself, or null. */
   refocus?: string | null;
   /** Shows `refocus` again, unless the view has moved since it was shown. */
@@ -990,6 +1029,8 @@ export function usePlanCanvasView(
       {},
   );
   const [measuredPages, setMeasuredPages] = useState<Record<string, true>>({});
+  const measuredRef = useRef(measuredPages);
+  measuredRef.current = measuredPages;
   const focuser = useRef<PageFocuser | null>(null);
   // `pending`: shown at the size it was laid out at before it measured.
   const [focus, setFocus] = useState<{
@@ -1007,12 +1048,18 @@ export function usePlanCanvasView(
       update(() => next.view);
       setFocus({
         id,
-        measureKey: next.measureKey,
+        measureKey: next.measureKeys
+          ? measuredCount(next.measureKeys, measuredRef.current)
+          : next.measureKey,
         view: next.view,
         pending: !next.measured,
       });
     },
     [update],
+  );
+  const focusSection = useCallback(
+    (name: string) => focusPage(sectionFocusId(name)),
+    [focusPage],
   );
   // The second showing is decided against the view as it stands when it is
   // applied: a touch pan not yet taken in, or a pan queued meanwhile, is the
@@ -1031,7 +1078,15 @@ export function usePlanCanvasView(
       // Likewise the focus: another page shown meanwhile keeps its own.
       setFocus((current) =>
         current === shown
-          ? { id, measureKey: next.measureKey, view: next.view, pending: false }
+          ? {
+              id,
+              measureKey: next.measureKeys
+                ? measuredCount(next.measureKeys, measuredRef.current)
+                : next.measureKey,
+              view: next.view,
+              // A section is shown again as each page measures.
+              pending: next.measureKeys !== undefined && !next.measured,
+            }
           : current,
       );
     },
@@ -1058,31 +1113,37 @@ export function usePlanCanvasView(
         : undefined,
     [preserveTouchPosition, update],
   );
-  const focused = focus && sameView(view.view, focus.view) ? focus.id : null;
+  const shownFocus = focus && sameView(view.view, focus.view) ? focus.id : null;
+  const onSection = shownFocus !== null && isSectionFocus(shownFocus);
+  const focused = onSection ? null : shownFocus;
+  const focusedSection = onSection
+    ? shownFocus.slice(shownFocus.indexOf("\n", SECTION_FOCUS.length) + 1)
+    : null;
+  const focusedSectionId = onSection ? shownFocus : null;
   // The page shown before it measured is shown again from its measured box,
   // once (the canvas does, once it has laid that box out); a pan, a zoom,
   // Fit or another page shown first (no longer `focused`) drops that.
   // Measured under the key it has now, as the canvas lays it out (#11392):
   // a viewport declared, changed or cleared while it was waiting to measure
   // is a new key, measured when its new frame says its size.
-  const measureKey = focus
-    ? (focuser.current?.(focus.id)?.measureKey ?? focus.measureKey)
-    : null;
+  const target = focus ? (focuser.current?.(focus.id) ?? null) : null;
+  const measureKey = focus ? (target?.measureKey ?? focus.measureKey) : null;
   const refocus =
     focus?.pending &&
-    focused === focus.id &&
-    measureKey !== null &&
-    measuredPages[measureKey]
+    shownFocus === focus.id &&
+    (target?.measureKeys
+      ? measuredCount(target.measureKeys, measuredPages) !== focus.measureKey
+      : measureKey !== null && measuredPages[measureKey])
       ? focus.id
       : null;
   // The view leaving the one the page was shown at drops that for good: a
   // view that later comes back never shows the page again by itself.
   useEffect(() => {
-    if (focus?.pending && focused !== focus.id)
+    if (focus?.pending && shownFocus !== focus.id)
       setFocus((current) =>
         current === focus ? { ...current, pending: false } : current,
       );
-  }, [focus, focused]);
+  }, [focus, shownFocus]);
   return useMemo(
     () => ({
       ...view,
@@ -1095,7 +1156,10 @@ export function usePlanCanvasView(
       measuredPages,
       setMeasuredPages,
       focusPage,
+      focusSection,
       focused,
+      focusedSection,
+      focusedSectionId,
       refocus,
       refocusPage,
       focuser,
@@ -1108,8 +1172,11 @@ export function usePlanCanvasView(
       pageSizes,
       measuredPages,
       focusPage,
+      focusSection,
       refocusPage,
       focused,
+      focusedSection,
+      focusedSectionId,
       refocus,
       linked,
     ],
@@ -2182,6 +2249,7 @@ export function PlanCanvas({
     ...sizeOf(page),
     placement: placementOf(page),
     hasToolbar: Boolean(page.actions),
+    section: page.section,
   }));
   const layout = layoutCanvasAreas(
     layoutInput.slice(0, finalCount),
@@ -2192,6 +2260,7 @@ export function PlanCanvas({
         : scratchpadPages.map((page) => ({
             ...sizeOf(page),
             placement: page.placement,
+            section: page.section,
           })),
     scratchpadOpen,
   );
@@ -2200,6 +2269,9 @@ export function PlanCanvas({
   const finalLayout = {
     ...layout,
     positions: layout.positions.slice(0, finalCount),
+    ...(layout.sections && {
+      sections: layout.sections.filter(({ pages }) => pages[0]! < finalCount),
+    }),
   };
   // A move the host has since placed otherwise is dropped (drawn from the
   // host's placement already, above).
@@ -3033,6 +3105,8 @@ export function PlanCanvas({
   fitRef.current = controller.view.fit;
   const focusedRef = useRef(controller.focused ?? null);
   focusedRef.current = controller.focused ?? null;
+  const focusedSectionRef = useRef(controller.focusedSectionId ?? null);
+  focusedSectionRef.current = controller.focusedSectionId ?? null;
   useEffect(() => {
     if (lastScale.current === drawn.scale) return;
     lastScale.current = drawn.scale;
@@ -4031,6 +4105,7 @@ export function PlanCanvas({
                 source: (!point.controls && sourceOf(page)) || null,
                 fit: fitRef.current,
                 focused: focusedRef.current,
+                focusedSection: focusedSectionRef.current,
                 again: !!page.onReadAgain,
                 late: false,
                 mouse,
@@ -4057,6 +4132,8 @@ export function PlanCanvas({
         sourceOf(page) !== opening.source) ||
       (controller.view.fit && !opening.fit) ||
       (controller.focused && controller.focused !== opening.focused) ||
+      (controller.focusedSectionId &&
+        controller.focusedSectionId !== opening.focusedSection) ||
       (!!page.onReadAgain && !opening.again)
       ? null
       : madeTap;
@@ -4469,6 +4546,31 @@ export function PlanCanvas({
   const ownFocuser = useRef<PageFocuser | null>(null);
   const focuser = controller.focuser ?? ownFocuser;
   focuser.current = (id) => {
+    if (isSectionFocus(id)) {
+      const section = layout.sections?.find(
+        ({ name, pages: held }) =>
+          sectionFocusId(name, held[0]! >= finalCount) === id,
+      );
+      if (!laidOut || !section) return null;
+      const measureKeys = pages.map((page) =>
+        pageSizeKey(idOf(page), page.viewport),
+      );
+      return {
+        view: sectionView(
+          section.bounds,
+          {
+            ...metrics,
+            contentWidth: layout.width,
+            contentHeight: layout.height,
+            insetRight,
+          },
+          touch,
+        ),
+        measured: measureKeys.every((key) => measuredPages[key] === true),
+        measureKey: id,
+        measureKeys,
+      };
+    }
     const index = pages.findIndex((page) => (page.id ?? page.key) === id);
     const box = boxes[index];
     const measureKey = pageSizeKey(id, pages[index]?.viewport);
@@ -5040,6 +5142,49 @@ export function PlanCanvas({
             onToggle={toggleScratchpad}
           />
         ) : null}
+        {layout.sections?.map((section) => {
+          const id = sectionFocusId(
+            section.name,
+            section.pages[0]! >= finalCount,
+          );
+          const room = laidOut
+            ? sectionHeadingRoom(
+                section,
+                layout,
+                boxes,
+                scrollMetrics,
+                drawn.scale,
+                touch,
+              )
+            : Infinity;
+          return section.box ? (
+            <SectionArea
+              key={id}
+              section={section}
+              box={section.box}
+              scale={drawn.scale}
+              pageScale={pageScale}
+              room={room}
+              reach={
+                touch && laidOut
+                  ? sectionTouchReach(
+                      section,
+                      boxes,
+                      drawn.scale,
+                      room,
+                      layout.scratchpad && section.pages[0]! >= finalCount
+                        ? scratchpadHeaderTop(layout.scratchpad, drawn.scale) +
+                            SCRATCHPAD_HEADER / drawn.scale
+                        : undefined,
+                    )
+                  : 0
+              }
+              toolbar={section.boxToolbar ? toolbarRightReserve(touch) : 0}
+              allowed={tapAllowed}
+              onFit={() => onFocusPage(id)}
+            />
+          ) : null;
+        })}
         {pages.map((page, index) =>
           leftOut[index] ? null : (
             <CanvasPage
@@ -5353,6 +5498,99 @@ export function PlanCanvas({
           }}
         />
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * #34777: a section's faint box behind its pages, and above them its heading:
+ * the name, how many pages it has and a Fit mark. Like the Scratchpad's, both
+ * are drawn at the screen's size whatever the zoom, and only the heading takes
+ * a pointer. Pressing it shows the whole section.
+ *
+ * A mouse press on it starts no pan. A finger's pan or pinch from it is the
+ * canvas's (`allowed` is false after a pinch), and fits nothing. The press
+ * takes the focus itself, as a button in WebKit does not: typing in a page
+ * then ends with its text kept, before the view leaves that page (#34646).
+ */
+function SectionArea({
+  section,
+  box,
+  scale,
+  pageScale,
+  room,
+  reach,
+  toolbar,
+  allowed,
+  onFit,
+}: {
+  section: CanvasSection;
+  box: CanvasRect;
+  scale: number;
+  pageScale: number;
+  /** The most the heading may take across, in screen px. */
+  room: number;
+  /** How far above itself it takes a finger's tap, in screen px. */
+  reach: number;
+  /** What a side toolbar at the box's right edge takes, in screen px. */
+  toolbar: number;
+  allowed: () => boolean;
+  onFit: () => void;
+}) {
+  const at = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const top = sectionHeaderTop(box, at);
+  const count = section.pages.length;
+  const pages = `${count} ${count === 1 ? "page" : "pages"}`;
+  return (
+    <div
+      data-testid="plan-canvas-section"
+      data-section={section.name}
+      className="cpc-section"
+      style={{
+        left: (box.x - SECTION_OUTSET / at) * pageScale,
+        top: top * pageScale,
+        width: box.width * at + 2 * SECTION_OUTSET + toolbar,
+        height: (box.y + box.height - top) * at + SECTION_OUTSET,
+        transform: `scale(${pageScale / at})`,
+        transformOrigin: "0 0",
+      }}
+    >
+      <button
+        type="button"
+        data-testid="plan-canvas-section-heading"
+        aria-label={`Fit ${section.name}, ${pages}`}
+        title={section.name}
+        onPointerDown={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          // A key's click counts no presses.
+          if (event.detail !== 0 && !allowed()) return;
+          event.currentTarget.focus({ preventScroll: true });
+          onFit();
+        }}
+        className="cpc-section-heading"
+        style={{
+          left: SECTION_OUTSET,
+          top: -reach,
+          height: SECTION_HEADER + reach,
+          paddingTop: reach,
+          maxWidth: Number.isFinite(room) ? room : undefined,
+        }}
+      >
+        <span className="cpc-section-title">{section.name}</span>
+        <span className="cpc-section-count">{pages}</span>
+        <svg aria-hidden="true" viewBox="0 0 16 16" className="cpc-section-fit">
+          <path
+            d="M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </button>
     </div>
   );
 }
