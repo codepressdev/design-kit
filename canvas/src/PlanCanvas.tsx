@@ -5290,6 +5290,7 @@ export function PlanCanvas({
                 const snapshot = snapshotOf(page);
                 return snapshot?.useHtml ? snapshot : null;
               })()}
+              copy={touch ? null : (snapshotOf(page) ?? null)}
               kitGroups={kitGroupsOf(twinHtml[index] ?? null, keyOfHtml)}
               onKitState={onKitState}
               flatTwin={touch && webkit && lowZoom}
@@ -6047,6 +6048,7 @@ function CanvasPageCard({
   onLeftInUse,
   unusedFrame,
   pendingTap = null,
+  copy = null,
   onTapDone,
   onTwinTap,
   leftFor = () => false,
@@ -6088,6 +6090,8 @@ function CanvasPageCard({
     PlanDomSnapshot,
     "html" | "settled" | "look" | "kitStates" | "scroll" | "fields" | "place"
   > | null;
+  /** #34653: with a mouse, what its still copy looks like. */
+  copy?: Pick<PlanDomSnapshot, "settled" | "paint"> | null;
   /** #30658: its state groups as its twin's HTML shows them: its strip's,
    *  until its frame says its own. */
   kitGroups?: PlanKitGroup[] | null;
@@ -6415,6 +6419,7 @@ function CanvasPageCard({
   useEffect(() => {
     setFrameLoaded(false);
     setLoadFallback(false);
+    setAlike(false);
   }, [source]);
   if (!mounted && (frameLoaded || loadFallback)) {
     setFrameLoaded(false);
@@ -6429,6 +6434,12 @@ function CanvasPageCard({
   // taken back its state (`planRestore`) and made the tap that promoted it
   // (`planReplayTap`), so the swap draws the same pixels; each waits at most
   // `PLAN_TAP_REPLAY_MS` for the page to say so.
+  // #34653: or as soon as it draws just what its copy does (`paint`), though it
+  // still loads. In doubt it waits.
+  const [alike, setAlike] = useState(false);
+  if (alike && !mounted) setAlike(false);
+  const copyRef = useRef(copy);
+  copyRef.current = copy?.settled ? copy : null;
   const [awaitRestore, setAwaitRestore] = useState(false);
   const [awaitTap, setAwaitTap] = useState<number | null>(null);
   const awaitTapRef = useRef(awaitTap);
@@ -6465,7 +6476,7 @@ function CanvasPageCard({
     loadFallback,
     fallbackMs,
   ]);
-  const loadReady = !backed || frameLoaded || loadFallback;
+  const loadReady = !backed || frameLoaded || loadFallback || alike;
   // #33435: with a mouse, a page the pointer only rests on stays behind its
   // finished copy while it draws what it went on from before (its loading
   // screen), for `BEHIND_MAX_MS` at most. One the person reaches for, or edits,
@@ -6589,18 +6600,30 @@ function CanvasPageCard({
     },
     [stir],
   );
+  // #34653: how it is drawn is read while it loads only once it was clicked,
+  // and at rest only where its copy does not say it yet: it takes the page some
+  // milliseconds.
+  const askDom = useRef(() => planCapture());
+  askDom.current = () =>
+    planCapture(
+      !!unusedFrame && !bakingRef.current,
+      !coarse,
+      coarse
+        ? undefined
+        : pendingTapRef.current && !bakingRef.current
+          ? "now"
+          : copyRef.current?.paint === undefined
+            ? "rest"
+            : undefined,
+    );
   useEffect(() => {
     if (later === null || moving) return;
     const timer = setTimeout(() => {
       setLater(null);
-      const target = frameRef.current?.contentWindow;
-      target?.postMessage(
-        planCapture(!!unusedFrame && !bakingRef.current, !coarse),
-        "*",
-      );
+      frameRef.current?.contentWindow?.postMessage(askDom.current(), "*");
     }, later);
     return () => clearTimeout(timer);
-  }, [later, moving, unusedFrame, coarse]);
+  }, [later, moving]);
   /** #33435: the person pressed in this frame: what it draws from then on may
    *  be its answer, however late. */
   const pressed = useRef(false);
@@ -6801,9 +6824,20 @@ function CanvasPageCard({
       );
     onTapDoneRef.current?.(step, all);
   }, []);
+  const paintAsked = useRef(false);
   const sendTap = useCallback(() => {
     const target = frameRef.current?.contentWindow;
     const newest = pendingTapRef.current;
+    // Clicked while it loads.
+    if (
+      newest &&
+      bridgeSent.current &&
+      !paintAsked.current &&
+      !shownRef.current
+    ) {
+      paintAsked.current = true;
+      if (!coarse) target?.postMessage(askDom.current(), "*");
+    }
     if (!target || !bridgeSent.current || !newest) return;
     const [first = newest, second = newest] = newest.before ?? [];
     // The first press of a double click goes with the second, if it can.
@@ -6886,7 +6920,7 @@ function CanvasPageCard({
     pressed.current = true;
     wanted();
     setAwaitTap(tap.step);
-  }, [memory, wanted]);
+  }, [memory, wanted, coarse]);
   // The document its clicks were sent to is gone: none is made in the next one,
   // neither again nor for the first time (#33435).
   const dropSentTaps = () => {
@@ -6950,13 +6984,12 @@ function CanvasPageCard({
     // Until it says what it draws.
     if (!bakingRef.current && !wantedRef.current && earlyOfCopy().length > 0)
       setBehind(true);
-    target.postMessage(
-      planCapture(!!unusedFrame && !bakingRef.current, !coarse),
-      "*",
-    );
+    const asked = askDom.current();
+    paintAsked.current = asked.paint === "now";
+    target.postMessage(asked, "*");
     sendTap();
     readyProxy();
-  }, [sendTap, readyProxy, unusedFrame, memory, earlyOfCopy, coarse]);
+  }, [sendTap, readyProxy, memory, earlyOfCopy, coarse]);
   // A clipped frame moved to the part of the page tapped scrolls there; a
   // frame no longer clipped (zoomed past the clip, or a larger budget) has
   // its page scrolled back, at once, to where it was before it went live.
@@ -7057,6 +7090,7 @@ function CanvasPageCard({
     setRevealed(false);
     setFrameLoaded(false);
     setLoadFallback(false);
+    setAlike(false);
     setAttempt((current) => current + 1);
   }, []);
   // The size the page drew at before its frame restarted (a new key, or a
@@ -7115,7 +7149,10 @@ function CanvasPageCard({
         if (!message.changed) {
           // The first one's word can come after its frame loaded, and the taps
           // sent then are its own.
-          if (documentsRef.current > 0) dropSentTaps();
+          if (documentsRef.current > 0) {
+            dropSentTaps();
+            setAlike(false);
+          }
           startAnew();
           // One that loads itself again before it ever finished is started
           // again, or it would never say it has (#33435). Once: one that goes
@@ -7269,6 +7306,10 @@ function CanvasPageCard({
               drawing,
               !changedRef.current && !kitChanged && !pressed.current,
             );
+          }
+          if (!coarse && !bakingRef.current) {
+            const paint = copyRef.current?.paint;
+            if (paint !== undefined && message.paint === paint) setAlike(true);
           }
           if (shownRef.current) wantedRef.current = true;
           if (!wantedRef.current && !bakingRef.current) setBehind(isBehind);
@@ -7638,6 +7679,7 @@ function CanvasPageCard({
       if (frame === null) {
         setFrameLoaded(false);
         setLoadFallback(false);
+        setAlike(false);
         setFrameKitGroups(null);
       }
     },
@@ -8036,6 +8078,9 @@ function CanvasPageCard({
   // its label is drawn in there too.
   const hiddenClip =
     textProxyWanted && twinStandsIn && !lifted ? "inset(50%)" : undefined;
+  /** The keyboard brought the focus to its twin, not a click (#34653): one
+   *  that types on after a click is `:focus-visible` too. */
+  const keyed = useRef(false);
   const twinHostRef = useRef<HTMLDivElement | null>(null);
   // #33435: the keyboard's focus went from its twin to its frame, where
   // nothing has it yet: the box keeps the ring until something does, and
@@ -8080,7 +8125,12 @@ function CanvasPageCard({
         "aria-hidden": undefined,
         onFocus: (event: ReactFocusEvent<HTMLDivElement>) => {
           if (proxyRef.current.owns(event.nativeEvent)) return;
-          if (Date.now() - twinPointerAt.current > 1_000) reachTwin();
+          if (Date.now() - twinPointerAt.current <= 1_000) {
+            keyed.current = false;
+            return;
+          }
+          keyed.current = event.currentTarget.matches(":focus-visible");
+          reachTwin();
         },
         onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => {
           // Typed in the proxy field: its own.
@@ -8110,7 +8160,7 @@ function CanvasPageCard({
       !tapLost.current &&
       !proxyRef.current.isActive()
     ) {
-      setKeyRing(host.matches(":focus-visible") ? "on" : null);
+      setKeyRing(keyed.current && host.matches(":focus-visible") ? "on" : null);
       frameRef.current?.focus();
     }
   }, [showing, mounted]);

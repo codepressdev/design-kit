@@ -923,7 +923,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   var SNAPSHOT_MAX = 2000000, SNAPSHOT_DEBOUNCE = 120, SNAPSHOT_MAX_WAIT = 1000;
   var capture = { armed: false, until: 0, timer: null, first: 0, last: "",
     observer: null, root: null, loaded: false, settled: false,
-    settleTimer: null, settleBy: 0, told: false };
+    settleTimer: null, settleBy: 0, told: false, paint: "", painted: null };
   // Settled (#30016): loaded, then no change for SETTLE_QUIET ms (what a
   // load-time timer, fetch or mount adds is in), or SETTLE_MAX ms after load
   // whatever changes.
@@ -1514,12 +1514,115 @@ ${CLICKED_ON_SCRIPT}
   // What a person sees of the page (#33435), as a hash: its text, pictures and
   // filled or framed boxes, each with its size. Not what is hidden, however it
   // is, nor a name, a state or a place: closing a tooltip leaves some behind.
-  function look() {
+  // With it, how all that is drawn (\`paint\`, #34653): each thing's place, colors,
+  // font and picture. A page that is the same in this too can stand where its
+  // copy did, though it still loads: none while something in it may be missing.
+  // It costs more than the rest, so it is read only where it is asked for, and
+  // of each thing only what it has.
+  var PAINTED = ["backgroundColor", "backgroundImage", "boxShadow", "transform",
+    "filter", "clipPath", "zIndex", "overflow"];
+  var PLACED = ["backgroundPosition", "backgroundSize"];
+  var EDGED = ["borderTopWidth", "borderRightWidth", "borderBottomWidth",
+    "borderLeftWidth", "borderTopStyle", "borderBottomStyle", "borderTopColor",
+    "borderBottomColor"];
+  var CORNERS = ["borderTopLeftRadius", "borderBottomRightRadius"];
+  var WRITTEN = ["color", "fontFamily", "fontSize", "fontWeight", "fontStyle",
+    "textDecorationLine", "textAlign", "lineHeight", "letterSpacing"];
+  var FILLED = ["fill", "stroke"];
+  var BESIDE = ["content", "display", "visibility", "opacity", "position", "top",
+    "left", "width", "height"].concat(PAINTED, PLACED, EDGED, CORNERS, WRITTEN);
+  // What is inside an SVG is drawn by its style as well as its attributes.
+  var DRAWN = ["display", "visibility", "opacity", "transform", "strokeWidth",
+    "strokeDasharray", "strokeDashoffset"].concat(FILLED);
+  var PICTURED = ["backgroundImage", "maskImage", "webkitMaskImage",
+    "borderImageSource", "listStyleImage", "content"];
+  function comes(style) {
+    return PICTURED.some(function (name) {
+      return /url\\((?!["']?(data:|#))/i.test(style[name] || ""); });
+  }
+  function missing(el, name, style) {
+    if (name === "img") return !el.complete;
+    if (name === "svg" && Array.prototype.some.call(
+      el.querySelectorAll("image, feImage, foreignObject, use"), function (each) {
+        return each.localName !== "use" || missing(each, "use", style); })) return true;
+    // (Nor can it be read how full a bar is drawn, or a control of the browser's.)
+    return /^(image|video|audio|canvas|iframe|object|embed|progress|meter)$/.test(name) ||
+      (name === "use" && !/^#/.test(el.getAttribute("href") ||
+        el.getAttribute("xlink:href") || "#")) ||
+      (name === "input" && /^(image|range|color|file|date|time|month|week)/.test(el.type)) ||
+      comes(style);
+  }
+  function othersCome() {
+    var coming = false;
+    if (document.fonts) document.fonts.forEach(function (face) {
+      coming = coming || face.status === "loading"; });
+    // (One SVG may draw a picture that is in another.)
+    return coming || !!document.querySelector("svg image, svg feImage, svg foreignObject") ||
+      Array.prototype.some.call(
+      document.querySelectorAll("link[rel~=stylesheet]"), function (link) {
+        return !link.disabled && !link.sheet; });
+  }
+  function look(painting) {
     var hash = 0, count = 0, ends = new Map();
-    function add(what) {
+    var paint = 0, whole = true, loads = document.readyState !== "complete";
+    function mix(into, what) {
       for (var i = 0; i < what.length; i++)
-        hash = (hash * 31 + what.charCodeAt(i)) | 0;
+        into = (into * 31 + what.charCodeAt(i)) | 0;
+      return into;
+    }
+    function add(what) {
+      hash = mix(hash, what);
       count++;
+    }
+    // (What is smaller than 4 px is no picture a person would miss.)
+    function said(style, names) {
+      var all = "";
+      for (var n = 0; n < names.length; n++) {
+        var value = String(style[names[n]]);
+        all += "|" + (value.length > 400 ? value.length + value.slice(0, 400) : value);
+      }
+      return all;
+    }
+    function mixIn(style, names, what) { paint = mix(paint, what + said(style, names)); }
+    function draw(el, name, style, words) {
+      // What it has before and after it can be larger than itself: a cover.
+      ["::before", "::after"].concat(name === "dialog" || el.popover ? "::backdrop" : [])
+        .forEach(function (each) {
+          var beside = getComputedStyle(el, each);
+          if (each !== "::backdrop" && /^(none|normal|)$/.test(beside.content)) return;
+          if (loads && comes(beside)) whole = false;
+          mixIn(beside, BESIDE, each);
+        });
+      if (style.display === "list-item") {
+        mixIn(style, ["listStyleType", "listStylePosition"], "li" + el.value);
+        mixIn(getComputedStyle(el, "::marker"), ["content", "color", "fontSize"], "");
+      }
+      if (el.placeholder && !el.value)
+        mixIn(getComputedStyle(el, "::placeholder"), ["color", "opacity"], "");
+      var box = el.getBoundingClientRect();
+      if (box.width < 4 || box.height < 4) return;
+      if (loads && missing(el, name, style)) whole = false;
+      var all = name + "|" + words + "|" + Math.round(box.left + window.scrollX) +
+        "|" + Math.round(box.top + window.scrollY) + "|" + Math.round(box.width) +
+        "|" + Math.round(box.height) + "|" + style.opacity;
+      function read(names) { all += said(style, names); }
+      read(PAINTED);
+      if (style.backgroundImage !== "none") read(PLACED);
+      var edged = el.clientTop || el.clientLeft || el.offsetWidth !== el.clientWidth ||
+        el.offsetHeight !== el.clientHeight;
+      if (edged) read(EDGED);
+      if (edged || !/, 0\\)$/.test(style.backgroundColor)) read(CORNERS);
+      if (words || /^(svg|input|textarea|select)$/.test(name)) read(WRITTEN);
+      if (name === "svg") read(FILLED);
+      paint = mix(paint, all +
+        (name === "img" ? el.currentSrc || el.src : name === "svg" ? el.outerHTML : "") +
+        (/^(input|textarea|select)$/.test(name) ?
+          [el.type === "password" ? el.value.length : el.value, el.checked,
+            el.indeterminate, el.placeholder] : "") +
+        (name !== "select" ? "" : Array.prototype.map.call(el.options, function (each) {
+          return each.selected + each.text; })));
+      if (name === "svg") Array.prototype.forEach.call(el.querySelectorAll("*"), function (each) {
+        mixIn(getComputedStyle(each), DRAWN, ""); });
     }
     // A fade counts as over: what it goes to is what stays.
     try {
@@ -1527,6 +1630,8 @@ ${CLICKED_ON_SCRIPT}
         var name = each.transitionProperty, at = each.effect && each.effect.target;
         if ((name !== "opacity" && name !== "visibility") || !at ||
           each.effect.pseudoElement) return;
+        // (Not for \`paint\`: a cover that fades away still covers.)
+        if (loads) whole = false;
         var to = ends.get(at) || {};
         to[name] = each.effect.getKeyframes().pop()[name];
         ends.set(at, to);
@@ -1542,6 +1647,7 @@ ${CLICKED_ON_SCRIPT}
         for (var node = el.firstChild; node; node = node.nextSibling)
           if (node.nodeType === 3) words += node.data;
         words = words.replace(/\\s+/g, " ").trim();
+        if (painting) draw(el, name, style, words);
         var box = picture || (!words && !el.firstElementChild &&
           (style.backgroundImage !== "none" || style.boxShadow !== "none" ||
             !/^(transparent|rgba\\(.*, 0\\))$/.test(style.backgroundColor) ||
@@ -1562,7 +1668,14 @@ ${CLICKED_ON_SCRIPT}
           if (child.assignedSlot) walk(child);
     }
     if (document.body) walk(document.body);
-    return count + ":" + hash;
+    if (painting) {
+      draw(document.documentElement, "html", getComputedStyle(document.documentElement), "");
+      // What these have behind them fills the page, whatever their own size.
+      if (loads) [document.documentElement, document.body].forEach(function (each) {
+        if (each && missing(each, "", getComputedStyle(each))) whole = false; });
+    }
+    return { look: count + ":" + hash,
+      paint: painting && whole && !(loads && othersCome()) ? String(paint) : "" };
   }
   function snapshot() {
     capture.timer = null;
@@ -1584,10 +1697,18 @@ ${CLICKED_ON_SCRIPT}
     try { fields = JSON.stringify(changedFields()); } catch (error) {}
     var hasFields = fields !== "[]" && html.length + fields.length <= SNAPSHOT_MAX;
     var unlike = capture.settled && unlikeCopy(scroll);
-    var seen = "";
-    if (capture.look) try { seen = look(); } catch (error) {}
+    var seen = null;
+    if (capture.look) try {
+      // "now", while it loads: it was clicked. Else once, as it comes to rest.
+      var painting = capture.settled ? !!capture.paint && !capture.painted :
+        capture.paint === "now" && !capture.loaded;
+      seen = look(painting);
+      var as = seen.look + html;
+      if (painting && capture.settled) capture.painted = { as: as, paint: seen.paint };
+      else if (capture.painted && capture.painted.as === as) seen.paint = capture.painted.paint;
+    } catch (error) {}
     var key = html + JSON.stringify(states) + JSON.stringify([scroll, left]) +
-      fields + seen +
+      fields + (seen ? seen.look + seen.paint : "") +
       (capture.settled ? "|settled" : "") + (unlike ? "|unlike" : "");
     noteShot(key !== capture.last);
     if (key === capture.last) return;
@@ -1599,7 +1720,8 @@ ${CLICKED_ON_SCRIPT}
       settled: capture.settled, shot: shotBase + shotCount
     };
     if (unlike) message.unlike = true;
-    if (seen) message.look = seen;
+    if (seen) message.look = seen.look;
+    if (seen && seen.paint) message.paint = seen.paint;
     if (hasFields) message.fields = JSON.parse(fields);
     if (left) message.place = left;
     // A filled effect (such as a finished fade-in) still changes what the
@@ -1685,6 +1807,7 @@ ${CLICKED_ON_SCRIPT}
     if (nested) return;
     capture.checkAnimations = asked.checkAnimations === true;
     capture.look = asked.look === true;
+    capture.paint = asked.paint;
     var first = !capture.armed;
     capture.armed = true;
     capture.until = Math.max(capture.until, Date.now() + (first ? 3000 : 0));
@@ -3331,6 +3454,9 @@ export interface PlanDomSnapshot {
   /** A hash of what a person sees of it (#33435), when it was asked for: the
    *  same for two drawings that differ only in what is hidden. */
   look?: string;
+  /** How it is drawn, as a hash (#34653), where it was asked for: absent while
+   *  a picture, a font or a style sheet it may show is still to come. */
+  paint?: string;
   /** Positive confirmation from the live document, including filled effects. */
   animationFree?: boolean;
   /** The fields the person changed (#33634); absent when there are none, or
@@ -3349,19 +3475,23 @@ export interface PlanDomSnapshot {
 export const PLAN_SNAPSHOT_MAX_CHARS = 2_000_000;
 
 /** What the canvas asks a page's bridge for its DOM with (#30016): from then
- *  on the page says it after each use. */
+ *  on the page says it after each use. `paint` (#34653): with how it is drawn,
+ *  while it loads (`now`), or only once it is at rest. */
 export function planCapture(
   checkAnimations = false,
   look = false,
+  paint?: "now" | "rest",
 ): {
   type: "cp-plan-capture";
   checkAnimations?: boolean;
   look?: boolean;
+  paint?: "now" | "rest";
 } {
   return {
     type: "cp-plan-capture",
     ...(checkAnimations ? { checkAnimations } : {}),
     ...(look ? { look } : {}),
+    ...(paint ? { paint } : {}),
   };
 }
 
@@ -3934,6 +4064,9 @@ export function parsePlanBridgeMessage(
         : {}),
       ...(typeof message.look === "string" && message.look.length <= 32
         ? { look: message.look }
+        : {}),
+      ...(typeof message.paint === "string" && message.paint.length <= 32
+        ? { paint: message.paint }
         : {}),
       ...(message.animationFree === true ? { animationFree: true } : {}),
       ...(fields ? { fields } : {}),
