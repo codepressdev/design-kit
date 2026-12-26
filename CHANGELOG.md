@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.6
+
+### Patch Changes
+
+- b4abd77: On a phone, going back from Designs to the thread no longer causes a jump in memory use. When you return to Designs, your page, zoom and place are kept, and the design can look slightly less sharp for a moment, until it is interactive again.
+
 ## 0.39.5
 
 ### Patch Changes
