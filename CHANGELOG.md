@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.7
+
+### Patch Changes
+
+- 8d9ec1a: Click a design on the canvas and go straight on: with a mouse, a design that is not interactive yet becomes so as soon as its page looks finished, without waiting for the rest of it to load. A design you clicked and typed in no longer keeps a dark frame around it.
+
 ## 0.39.6
 
 ### Patch Changes
