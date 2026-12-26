@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.5
+
+### Patch Changes
+
+- df49a9f: `PlanCanvasPage.section` groups pages: the canvas arranges each section in a labelled block right of the pages without one, with a heading that shows the whole section. The controller gets `focusSection` and `focusedSection`. Pages without a section keep their places.
+
 ## 0.39.4
 
 ### Patch Changes
