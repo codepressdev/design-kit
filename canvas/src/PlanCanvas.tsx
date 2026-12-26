@@ -201,6 +201,7 @@ import {
   listedCssSize,
   pictureSizeFor,
   pictureSizeUnder,
+  samePicturedPage,
   usablePictureSizes,
   type PlanPagePicture,
   type PlanPictureSize,
@@ -3589,9 +3590,9 @@ export function PlanCanvas({
   // #34790: a live page whose place is to go to another, and which is still on
   // screen, stays live until its largest picture is there, so that it is never
   // seen from the one under it. The person waits no longer than a moment for a
-  // page they reached for.
+  // page they reached for. Put away (#35311), nobody sees it go.
   const leaving =
-    touch && mayTakePool
+    touch && mayTakePool && active && !viewHidden
       ? pagesOnScreen(boxes, visible).map((onScreen, index) => {
           const id = idOf(pages[index]!);
           const picture = pictures[index];
@@ -5353,6 +5354,7 @@ export function PlanCanvas({
               fallbackMs={fallbackMs}
               stillLoadingMs={stillLoadingMs ?? planStillLoadingMs()}
               paused={viewHidden}
+              putAway={!active || viewHidden}
               onLoaded={onLoaded}
               onMeasured={onMeasured}
               onFocusPage={onFocusPage}
@@ -5989,6 +5991,7 @@ function CanvasPageCard({
   fallbackMs,
   stillLoadingMs,
   paused,
+  putAway,
   onLoaded,
   onMeasured,
   onFocusPage,
@@ -6250,6 +6253,9 @@ function CanvasPageCard({
   /** Its view is hidden (#11454): the fallback waits until it shows, so a
    *  frame started there (a new publish) keeps its known size meanwhile. */
   paused: boolean;
+  /** The canvas is not on screen: its host has put it away, or its view is
+   *  hidden. No picture is then replaced by a larger one (#35311). */
+  putAway: boolean;
   /** The page has said its size, so it has loaded. */
   onLoaded: () => void;
   /** The page has measured itself: said its size, or given up on it. */
@@ -7708,6 +7714,10 @@ function CanvasPageCard({
   const pictureFieldsRef = useRef<HTMLDivElement | null>(null);
   // The size its picture is drawn at.
   const pictureScale = useRef<number | null>(null);
+  // And the picture that is of: a new version's may not be drawn yet (#35311).
+  const pictureDrawnOf = useRef<Pick<CanvasPicture, "picture" | "size"> | null>(
+    null,
+  );
   // The height its `vh` lengths are read at: its declared viewport's, else
   // the height its box first had, so the twin never compiles again as the
   // page measures itself.
@@ -8183,7 +8193,9 @@ function CanvasPageCard({
   // the largest stays so until then, and one whose frame is slow gets it.
   const opens = picture?.opens === true && picture.under !== null;
   const [slowToOpen, setSlowToOpen] = useState(false);
-  const waitsToOpen = opens && !twinCovered;
+  // #35311: a canvas put away has no frame to be slow, so its time there does
+  // not count, and the wait starts afresh once it is shown.
+  const waitsToOpen = opens && !twinCovered && !putAway;
   if (!waitsToOpen && slowToOpen) setSlowToOpen(false);
   useEffect(() => {
     if (!waitsToOpen) return;
@@ -8192,10 +8204,18 @@ function CanvasPageCard({
   }, [waitsToOpen]);
   // While its place is being given up it is neither: its largest size is
   // drawn under the frame, which then goes.
+  // #35311: nor does any page of a canvas put away get its largest size. One
+  // drawn from it already keeps it, but not for another version of the page.
+  const drawnOf = pictureDrawnOf.current;
+  const drawnLargest =
+    picture !== null &&
+    pictureScale.current === picture.size.scale &&
+    (!putAway || (drawnOf !== null && samePicturedPage(drawnOf, picture)));
   const pictureSpared =
-    opens &&
-    (twinCovered ||
-      (!slowToOpen && pictureScale.current !== picture.size.scale));
+    picture !== null &&
+    picture.under !== null &&
+    ((opens && twinCovered) ||
+      ((putAway || (opens && !slowToOpen)) && !drawnLargest));
 
   // #31247: its box, where a layered toolbar is put while it is not raised;
   // and whether its toolbar is in use (its menu open, or the focus in it),
@@ -8449,6 +8469,7 @@ function CanvasPageCard({
           onFail={() => onPictureFail?.(pressId, picture.picture)}
           onHeader={(header) => {
             pictureScale.current = header?.scale ?? null;
+            pictureDrawnOf.current = header && picture;
             onPictureDrawn?.(pressId, pictureScale.current);
           }}
           waiting={
