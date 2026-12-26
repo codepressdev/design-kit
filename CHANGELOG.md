@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.8
+
+### Patch Changes
+
+- 9102a38: A plan with many designs fills the window sooner when you open it.
+
 ## 0.39.7
 
 ### Patch Changes
