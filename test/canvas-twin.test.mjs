@@ -46,6 +46,7 @@ const {
   PLAN_TOUCH_VIEW_TWIN_CAP,
   rasterCost,
   sliceTwinMounts,
+  twinsPerTurn,
   PLAN_HOVER_HALO_PX,
   twinFlatLayers,
   pagesNearPointer,
@@ -1061,6 +1062,48 @@ test("twins mount at most four per step, nearest the centre first; one no longer
   );
   assert.equal(gone[0], false);
   assert.equal(gone.filter(Boolean).length, 19);
+});
+
+const turnOf = (now) =>
+  twinsPerTurn({
+    touch: false,
+    waits: false,
+    paced: false,
+    moves: false,
+    ...now,
+  });
+
+test("with a mouse a turn mounts up to four twins while the canvas rests and one while it moves, and none while it waits (#35582)", () => {
+  assert.equal(turnOf({}), PLAN_TWINS_PER_FRAME);
+  assert.equal(turnOf({ moves: true }), 1);
+  assert.equal(turnOf({ waits: true }), 0);
+  assert.equal(turnOf({ waits: true, moves: true }), 0);
+});
+
+test("a touch screen's turns are as they were, moving or not: four twins, one over pictures (#35582)", () => {
+  for (const moves of [false, true]) {
+    assert.equal(turnOf({ touch: true, moves }), PLAN_TWINS_PER_FRAME);
+    assert.equal(turnOf({ touch: true, paced: true, moves }), 1);
+    assert.equal(turnOf({ touch: true, waits: true, moves }), 0);
+  }
+});
+
+test("negative: a canvas that starts to move in the middle of a turn mounts one twin the next turn, and four again once it rests (#35582)", () => {
+  const view = { x: 0, y: 0, width: 2500, height: 1600 };
+  let mounted = [];
+  const turn = (now) => {
+    const before = mounted.filter(Boolean).length;
+    mounted = sliceTwinMounts(all, mounted, GRID, view, {
+      perFrame: turnOf(now),
+    });
+    return mounted.filter(Boolean).length - before;
+  };
+  assert.equal(turn({}), 4);
+  // It starts to move while React still draws those four.
+  assert.equal(turn({ waits: true, moves: true }), 0);
+  assert.equal(turn({ moves: true }), 1);
+  assert.equal(turn({ moves: true }), 1);
+  assert.equal(turn({}), 4);
 });
 
 test("held twins (#30586): a mounted twin within the keep window stays past the twin window and goes past two viewports; one never mounted is not mounted for it, and with nothing held (touch) it goes at the twin window", () => {

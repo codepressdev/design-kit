@@ -81,7 +81,6 @@ import {
   PLAN_DESKTOP_LIVE_MOST,
   PLAN_DESKTOP_LIVE_POOL,
   PLAN_DESKTOP_TWIN_CAP,
-  PLAN_TWINS_PER_FRAME,
   PLAN_HOVER_PROMOTE_MS,
   PLAN_POOL_SETTLE_MS,
   PLAN_TOUCH_HOVER_PROMOTE_MS,
@@ -112,6 +111,7 @@ import {
   PLAN_TOUCH_TWINS_KEPT_CHARS,
   PLAN_TOUCH_VIEW_TWIN_CAP,
   sliceTwinMounts,
+  twinsPerTurn,
   twinWindow,
   PLAN_TOUCH_LOAD_SETTLE_MS,
   PLAN_TOUCH_LOW_ZOOM_BUDGET,
@@ -3268,14 +3268,12 @@ export function PlanCanvas({
               }
             : {}),
       // #33879: a jump mounts no new twin but its target's this commit.
-      // #33435: with a mouse one at a time, so a zoom begun as the canvas
-      // opens waits for one twin at most, not for four.
-      perFrame:
-        pacingFocus || twinsNew || (pacesTwins && twinPainting)
-          ? 0
-          : touch && !pacesTwins
-            ? PLAN_TWINS_PER_FRAME
-            : Math.min(1, PLAN_TWINS_PER_FRAME),
+      perFrame: twinsPerTurn({
+        touch,
+        waits: pacingFocus || twinsNew || (pacesTwins && twinPainting),
+        paced: pacesTwins,
+        moves: moving || carried,
+      }),
     },
   );
   if (

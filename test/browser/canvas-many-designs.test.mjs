@@ -4,9 +4,10 @@
  *
  * Each still copy waits until React has drawn what the one before left behind
  * (`AfterUpdates` in PlanCanvas.tsx). A copy drawn together with that leaves
- * its own, and React throws at the 51st in a row, which empties the canvas. It
- * takes more than 50 designs, each longer to draw than a frame lasts. The unit
- * test of the same is packages/ui's PlanCanvas.manyPages.test.tsx.
+ * its own, and React throws at the 51st in a row, which empties the canvas. With
+ * up to four copies a turn (#35582) it takes more than 100 designs, each longer
+ * to draw than a frame lasts. The unit test of the same is packages/ui's
+ * PlanCanvas.manyPages.test.tsx.
  *
  * Run with `pnpm test:browser`.
  */
@@ -17,10 +18,10 @@ import { chromium } from "@playwright/test";
 
 import { mount } from "../helpers/twin-canvas.mjs";
 
-const COUNT = 60;
+const COUNT = 120;
 const ROWS = "<div><span>Order</span><b>1</b></div>".repeat(2_500);
 
-test("Chromium: 60 large designs opened at once are each drawn, once, with no page error (#33436)", async () => {
+test("Chromium: 120 large designs opened at once are each drawn, once, with no page error (#33436)", async () => {
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage({
@@ -42,9 +43,9 @@ test("Chromium: 60 large designs opened at once are each drawn, once, with no pa
       title: `Design ${n}`,
       html: `<!doctype html><html><body><h2>Design ${n}</h2>${ROWS}</body></html>`,
       viewport: { width: 300, height: 200 },
-      placement: { x: (n % 10) * 340, y: Math.floor(n / 10) * 260 },
+      placement: { x: (n % 20) * 340, y: Math.floor(n / 20) * 260 },
     }));
-    const opened = mount(page, { pages }, undefined, 0.3);
+    const opened = mount(page, { pages }, undefined, 0.25);
     const drawn = page.waitForFunction(
       (count) => {
         let whole = 0;

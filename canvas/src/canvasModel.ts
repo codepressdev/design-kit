@@ -1925,8 +1925,30 @@ export const PLAN_DESKTOP_LIVE_MOST = 6;
 export const PLAN_TOUCH_LIVE_POOL = 1;
 
 /** How many twins mount in one animation frame (#30016), nearest first; with
- *  a mouse one does (#33435). */
+ *  a mouse one does while the canvas moves (`twinsPerTurn`). */
 export const PLAN_TWINS_PER_FRAME = 4;
+
+/** How many twins the next turn may mount. `waits`: none until something else
+ *  is done. `paced`: a touch screen's twins over pictures, one at a time.
+ *  With a mouse (#33435, #35582): up to `PLAN_TWINS_PER_FRAME` while the
+ *  canvas rests, so many designs fill the window soon, and one while it
+ *  `moves`, so a zoom begun as it opens waits for one batch at most. */
+export function twinsPerTurn({
+  touch,
+  waits,
+  paced,
+  moves,
+}: {
+  touch: boolean;
+  waits: boolean;
+  paced: boolean;
+  moves: boolean;
+}): number {
+  if (waits) return 0;
+  return (touch ? paced : moves)
+    ? Math.min(1, PLAN_TWINS_PER_FRAME)
+    : PLAN_TWINS_PER_FRAME;
+}
 
 /** Maximum number of already-mounted twins retained on desktop via LRU
  *  (#30711): covers every 12-page Orchestrator plan with zero eviction on
