@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.10
+
+### Patch Changes
+
+- 3add51c: A plan with many designs fills the window sooner and from the middle outwards, and a zoom or a pan begun just after opening it is smoother. While the canvas moves, the designs on screen are drawn before any outside it.
+
 ## 0.39.9
 
 ### Patch Changes
