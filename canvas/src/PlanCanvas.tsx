@@ -6481,7 +6481,83 @@ function CanvasPageCard({
   // does not.
   const [behind, setBehind] = useState(false);
   if (behind && !(mounted && twinShown)) setBehind(false);
-  const showing =
+  // #35654: a mouse button is down on its copy. The frame loads on behind the
+  // copy, but is not shown until the press has ended: one that went down on the
+  // copy and came up on the frame is a click in neither.
+  // Drawn again after a press only if that kept it back: a large design takes
+  // long to, and what the person types next would wait for it.
+  const pressing = useRef(false);
+  const heldBack = useRef(false);
+  const [, setReleases] = useState(0);
+  const release = useCallback(() => {
+    pressing.current = false;
+    if (heldBack.current) setReleases((count) => count + 1);
+  }, []);
+  const pressHeard = useRef<AbortController | null>(null);
+  const pressTimer = useRef<number | undefined>(undefined);
+  // In a task of its own: the click it made is then sent and waited for
+  // (`awaitTap`) before the frame can be shown.
+  const endPress = useCallback(() => {
+    if (!pressHeard.current) return;
+    pressHeard.current.abort();
+    pressHeard.current = null;
+    pressTimer.current = window.setTimeout(release, 0);
+  }, [release]);
+  // A canvas hidden in the middle of a press keeps its state: when it is shown
+  // again, no press goes on.
+  useEffect(() => {
+    release();
+    return () => {
+      pressHeard.current?.abort();
+      pressHeard.current = null;
+      window.clearTimeout(pressTimer.current);
+    };
+  }, [release]);
+  // The press ends with the button, wherever that comes up, or once the pointer
+  // leaves the page or the person the window.
+  const holdPress = useCallback(
+    (pointerId: number, box: Element | null) => {
+      pressHeard.current?.abort();
+      window.clearTimeout(pressTimer.current);
+      const heard = (pressHeard.current = new AbortController());
+      const onPointer = (event: PointerEvent) => {
+        if (event.pointerId !== pointerId) return;
+        if (event.type === "pointercancel" || !(event.buttons & 1)) endPress();
+      };
+      const onOut = (event: PointerEvent) => {
+        const to = event.relatedTarget;
+        if (
+          event.pointerId === pointerId &&
+          !(to instanceof Node && box?.contains(to))
+        )
+          endPress();
+      };
+      const early = { capture: true, signal: heard.signal };
+      window.addEventListener("pointerup", onPointer, early);
+      window.addEventListener("pointercancel", onPointer, early);
+      window.addEventListener("pointermove", onPointer, early);
+      window.addEventListener("pointerout", onOut, early);
+      // The window also loses the focus to a frame in it, as to the page's own
+      // when that focuses a field as it loads.
+      window.addEventListener(
+        "blur",
+        () => {
+          if (!document.hasFocus()) endPress();
+        },
+        { signal: heard.signal },
+      );
+      document.addEventListener(
+        "visibilitychange",
+        () => {
+          if (document.hidden) endPress();
+        },
+        { signal: heard.signal },
+      );
+      pressing.current = true;
+    },
+    [endPress],
+  );
+  const ready =
     revealed &&
     loadReady &&
     !awaitRestore &&
@@ -6491,6 +6567,8 @@ function CanvasPageCard({
     !(pendingTap?.before && !pendingTap.opens?.late) &&
     !baking &&
     (!behind || page.pinnedLive === true);
+  heldBack.current = ready && backed && pressing.current;
+  const showing = ready && !heldBack.current;
   const shownRef = useRef(showing);
   shownRef.current = showing;
   // A twin that is the page as its picture shows it.
@@ -6826,12 +6904,14 @@ function CanvasPageCard({
   const sendTap = useCallback(() => {
     const target = frameRef.current?.contentWindow;
     const newest = pendingTapRef.current;
-    // Clicked while it loads.
+    // Clicked while it loads. One that only the press keeps back (#35654) does
+    // not: asked again, a large page would answer the click later.
     if (
       newest &&
       bridgeSent.current &&
       !paintAsked.current &&
-      !shownRef.current
+      !shownRef.current &&
+      !heldBack.current
     ) {
       paintAsked.current = true;
       if (!coarse) target?.postMessage(askDom.current(), "*");
@@ -7811,6 +7891,15 @@ function CanvasPageCard({
   const twinHandlers = {
     onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
       twinPointerAt.current = Date.now();
+      if (
+        event.pointerType === "mouse" &&
+        event.button === 0 &&
+        !shownRef.current
+      )
+        holdPress(
+          event.pointerId,
+          event.currentTarget.closest("[data-page-key]"),
+        );
       // On the proxy field itself: its own caret moves.
       if (proxyRef.current.owns(event.nativeEvent)) {
         twinTap.current = null;
@@ -7897,6 +7986,8 @@ function CanvasPageCard({
         on: clickedOn(hit),
         shot: twinShot(host),
       });
+      // Its click is made: there is none to lose at the release (#35654).
+      endPress();
     },
     onPointerUp: (event: ReactPointerEvent<HTMLDivElement>) => {
       const pressed = twinTap.current?.on;
