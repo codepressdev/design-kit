@@ -1950,6 +1950,21 @@ export function twinsPerTurn({
     : PLAN_TWINS_PER_FRAME;
 }
 
+/** With a mouse, how long after one new twin the next may mount while the
+ *  canvas zooms, in ms: each takes a frame or more, and these leave the
+ *  others to the zoom. */
+export const PLAN_TWIN_ZOOM_GAP_MS = 100;
+
+/** The same while it only pans, which leaves more frames free: at a longer gap
+ *  a fast pan ends on designs not drawn yet. */
+export const PLAN_TWIN_PAN_GAP_MS = 33;
+
+/** With a mouse, how long hidden frames wait at most for the pages in the view
+ *  to have their twins, in ms. 48 large pages have theirs within about 3 s;
+ *  past that something is wrong with one (its HTML never comes), or the canvas
+ *  keeps moving, and the others are no longer held up. */
+export const PLAN_BAKES_WAIT_MS = 3_000;
+
 /** Maximum number of already-mounted twins retained on desktop via LRU
  *  (#30711): covers every 12-page Orchestrator plan with zero eviction on
  *  zoom/pan, fits inside `ShadowTwinView`'s `MAX_COMPILED` (24) cache, and
@@ -2113,7 +2128,11 @@ export function capTwins(
  * The twins mounted next (#30016), from those `mounted` now: a page no
  * longer `wanted` unmounts at once, and at most `perFrame` new ones mount,
  * the nearest the view's centre first, so a fling across many designs never
- * builds them all in one frame.
+ * builds them all in one frame. With `onScreen` (what is on screen while the
+ * canvas moves with a mouse, when they come one by one: a held pan or zoom is
+ * drawn ahead of `visible`), those in it come before any outside it. With
+ * `toward`, the way a pan moves the view, the furthest that way come first of
+ * them: they stay in the window longest.
  *
  * #30586: a page `held` (on a fine pointer, a twin page within
  * `keepWindow`) that is mounted stays mounted though no longer `wanted`, so
@@ -2136,6 +2155,8 @@ export function sliceTwinMounts(
   visible: CanvasRect,
   {
     perFrame = PLAN_TWINS_PER_FRAME,
+    onScreen,
+    toward,
     held,
     lru,
     maxMounted,
@@ -2143,6 +2164,8 @@ export function sliceTwinMounts(
     maxSize = Infinity,
   }: {
     perFrame?: number;
+    onScreen?: CanvasRect;
+    toward?: { x: number; y: number };
     held?: readonly boolean[];
     lru?: readonly number[];
     maxMounted?: number;
@@ -2153,18 +2176,35 @@ export function sliceTwinMounts(
   const next = wanted.map(
     (on, index) => (on || held?.[index] === true) && mounted[index] === true,
   );
-  const centre = {
-    x: visible.x + visible.width / 2,
-    y: visible.y + visible.height / 2,
-  };
+  const centreOf = (rect: CanvasRect) => ({
+    x: rect.x + rect.width / 2,
+    y: rect.y + rect.height / 2,
+  });
+  const centre = centreOf(visible);
   wanted
     .map((on, index) => ({ on, index }))
     .filter(({ on, index }) => on && !next[index])
-    .map(({ index }) => ({
-      index,
-      distance: distanceTo(boxes[index]!, centre),
-    }))
-    .sort((a, b) => a.distance - b.distance || a.index - b.index)
+    .map(({ index }) => {
+      const box = boxes[index]!;
+      const outside = onScreen !== undefined && !rectsOverlap(box, onScreen);
+      return {
+        index,
+        outside: outside ? 1 : 0,
+        along:
+          toward && !outside
+            ? (box.x + box.width / 2) * toward.x +
+              (box.y + box.height / 2) * toward.y
+            : 0,
+        distance: distanceTo(box, onScreen ? centreOf(onScreen) : centre),
+      };
+    })
+    .sort(
+      (a, b) =>
+        a.outside - b.outside ||
+        b.along - a.along ||
+        a.distance - b.distance ||
+        a.index - b.index,
+    )
     .slice(0, Math.max(0, perFrame))
     .forEach(({ index }) => {
       next[index] = true;

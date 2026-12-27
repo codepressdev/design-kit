@@ -1064,6 +1064,58 @@ test("twins mount at most four per step, nearest the centre first; one no longer
   assert.equal(gone.filter(Boolean).length, 19);
 });
 
+/** The order the twins of `boxes` mount in, one a turn. */
+const mountOrder = (boxes, view, options) => {
+  const came = [];
+  let mounted = [];
+  while (came.length < boxes.length) {
+    const next = sliceTwinMounts(
+      boxes.map(() => true),
+      mounted,
+      boxes,
+      view,
+      { perFrame: 1, ...options },
+    );
+    came.push(next.findIndex((on, index) => on && !mounted[index]));
+    mounted = next;
+  }
+  return came;
+};
+
+test("while the canvas moves a twin in view mounts before a nearer one outside it, at its edge too; at rest the nearest does (#33857)", () => {
+  const view = { x: 0, y: 0, width: 1600, height: 400 };
+  const size = { width: 200, height: 100 };
+  const boxes = [
+    // Just above the view.
+    { x: 700, y: -110, ...size },
+    // At its far ends, the second with only its edge in it.
+    { x: 0, y: 150, ...size },
+    { x: 1590, y: 150, ...size },
+  ];
+  const at = (options) => mountOrder(boxes, view, options);
+  assert.deepEqual(at({ onScreen: view }), [1, 2, 0]);
+  assert.deepEqual(at({}), [0, 1, 2]);
+});
+
+test("while a pan moves the view, the twins on screen furthest along it mount first, and what is on screen is not what was last drawn (#33857)", () => {
+  const size = { width: 200, height: 100 };
+  const boxes = [0, 400, 800, 1200, 1600].map((x) => ({ x, y: 150, ...size }));
+  const drawn = { x: 0, y: 0, width: 1000, height: 400 };
+  const onScreen = { ...drawn, x: 700 };
+  // Right: those on screen from its far end, then the others nearest first.
+  assert.deepEqual(
+    mountOrder(boxes, drawn, { onScreen, toward: { x: 700, y: 0 } }),
+    [4, 3, 2, 1, 0],
+  );
+  // Left, over the same designs.
+  assert.deepEqual(
+    mountOrder(boxes, drawn, { onScreen, toward: { x: -300, y: 0 } }),
+    [2, 3, 4, 1, 0],
+  );
+  // A zoom goes no way: nearest the centre of what is on screen.
+  assert.deepEqual(mountOrder(boxes, drawn, { onScreen }), [3, 2, 4, 1, 0]);
+});
+
 const turnOf = (now) =>
   twinsPerTurn({
     touch: false,

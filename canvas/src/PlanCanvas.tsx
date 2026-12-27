@@ -81,6 +81,7 @@ import {
   PLAN_DESKTOP_LIVE_MOST,
   PLAN_DESKTOP_LIVE_POOL,
   PLAN_DESKTOP_TWIN_CAP,
+  PLAN_BAKES_WAIT_MS,
   PLAN_HOVER_PROMOTE_MS,
   PLAN_POOL_SETTLE_MS,
   PLAN_TOUCH_HOVER_PROMOTE_MS,
@@ -111,6 +112,8 @@ import {
   PLAN_TOUCH_TWINS_KEPT_CHARS,
   PLAN_TOUCH_VIEW_TWIN_CAP,
   sliceTwinMounts,
+  PLAN_TWIN_PAN_GAP_MS,
+  PLAN_TWIN_ZOOM_GAP_MS,
   twinsPerTurn,
   twinWindow,
   PLAN_TOUCH_LOAD_SETTLE_MS,
@@ -705,6 +708,12 @@ function nextAnimationFrame(act: () => void): () => void {
   const frame = requestAnimationFrame(run);
   const timer = setTimeout(run, FRAME_WAIT_MS);
   return cancel;
+}
+
+/** `act` after `ms`; returns the cancel. */
+function timeout(act: () => void, ms: number): () => void {
+  const timer = setTimeout(act, ms);
+  return () => clearTimeout(timer);
 }
 
 /** #33435: how long the next twin waits at most for React to turn to an update
@@ -1858,12 +1867,16 @@ export function PlanCanvas({
     }
   }, []);
   useEffect(() => cancelHover, [cancelHover]);
+  // The page the mouse was last moved over, until it leaves the canvas or the
+  // canvas moves under it. A ref: it is read when the canvas next draws.
+  const pointedKey = useRef<string | null>(null);
   // The canvas moved since the pointer last did (#33435).
   const slid = useRef(false);
   const pointerUnheard = useRef(false);
   const markGesture = useCallback(() => {
     cancelHover();
     slid.current = true;
+    pointedKey.current = null;
     sayGesture();
     setGesturing(true);
     if (gestureTimer.current !== null)
@@ -2054,6 +2067,7 @@ export function PlanCanvas({
       return;
     lastView.current = drawn;
     slid.current = true;
+    pointedKey.current = null;
     if (!settling && asked) cancelHover();
   });
 
@@ -3157,7 +3171,17 @@ export function PlanCanvas({
   // state would draw the canvas twice for each new twin.
   const twinsDrawnRef = useRef<ReadonlySet<string>>(new Set());
   // The twins `twinsMounted` is to hold from the next animation frame.
-  const twinsNextRef = useRef<{ key: string; cancel: () => void } | null>(null);
+  // `since`: while the canvas moves, when the last one came; the next may mount
+  // a `gap` after it.
+  const twinsNextRef = useRef<{
+    key: string;
+    since: number | null;
+    gap: number;
+    cancel: () => void;
+  } | null>(null);
+  // This move of the canvas has zoomed: it counts as a zoom to its end. `scale`
+  // tells a zoom drawn step by step (one with a page carried).
+  const zoomedRef = useRef({ zoomed: false, scale: drawn.scale });
   const afterUpdatesRef = useRef<((act: () => void) => void) | null>(null);
   // #33879: a jump to a page (the Pages menu, a `?node=` link) draws that
   // page first: its twin and its live frame mount in the jump's own commit,
@@ -3242,6 +3266,17 @@ export function PlanCanvas({
   // each page keeps its picture.
   const pacesTwins = touch && pictures.some(Boolean);
   const [twinPainting, setTwinPainting] = useState(false);
+  // While the canvas moves: what is on screen, which a held pan or zoom draws
+  // ahead of `drawn`, and the way a pan has gone since `drawn`. Any other move
+  // draws each step, and `layerView` is a step behind in its render.
+  const movingView = () => {
+    const now = panning || zooming ? layerView.current : drawn;
+    const onScreen = visibleContent(now, now.scale, metrics);
+    const toward = { x: onScreen.x - visible.x, y: onScreen.y - visible.y };
+    return now.scale === drawn.scale && (toward.x !== 0 || toward.y !== 0)
+      ? { onScreen, toward }
+      : { onScreen };
+  };
   const twinSlice = sliceTwinMounts(
     twinWanted,
     pages.map(
@@ -3254,6 +3289,7 @@ export function PlanCanvas({
     {
       ...(!touch
         ? {
+            ...(moving || carried ? movingView() : {}),
             held: twinHeld,
             lru: twinLruIndexes,
             maxMounted: PLAN_DESKTOP_TWIN_CAP,
@@ -3753,6 +3789,51 @@ export function PlanCanvas({
   // drawn from that; until then the twin is its HTML's. A page live, or with
   // a DOM a frame of it said (with a mouse, settled or as the person left it),
   // is not baked; the page being baked waits for a settled one. Keyed by the HTML that failed, so a new publish is baked.
+  // With a mouse, no hidden frame starts until the pages in the view have their
+  // twins: loading a few large pages at once holds up all the others, and theirs
+  // came first wherever they are. They start in the very draw that has the last
+  // twin (`twinSlice`). Not for ever (`PLAN_BAKES_WAIT_MS`), and never the page
+  // under the pointer or in use, which may be about to go live.
+  const onScreen = (index: number) =>
+    !laidOut || rectsOverlap(boxes[index]!, visible);
+  const twinsToDraw =
+    !touch &&
+    pages.some(
+      (_, index) =>
+        twinWanted[index] &&
+        !twinSlice[index] &&
+        !livePool[index] &&
+        onScreen(index),
+    );
+  const twinsMissing =
+    twinsToDraw ||
+    (!touch &&
+      pages.some(
+        (page, index) =>
+          !twinWanted[index] &&
+          page.loading === true &&
+          !hasPageHtml(page.html) &&
+          onScreen(index),
+      ));
+  const [bakesWaited, setBakesWaited] = useState(false);
+  useEffect(() => {
+    if (!twinsMissing) {
+      setBakesWaited(false);
+      return;
+    }
+    const timer = setTimeout(() => setBakesWaited(true), PLAN_BAKES_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [twinsMissing]);
+  // With every twin drawn that can be, nothing draws the canvas by itself: a
+  // pointer moved over another page then does, for that page not to wait.
+  const bakesWaitForHtml = useRef(false);
+  bakesWaitForHtml.current = twinsMissing && !twinsToDraw && !bakesWaited;
+  const [, setPointedAnew] = useState(0);
+  const mayStartBake = (index: number) =>
+    !twinsMissing ||
+    bakesWaited ||
+    heldPages[index] === true ||
+    pointedKey.current === pages[index]!.key;
   const [bakingKey, setBakingKey] = useState<string | null>(null);
   const bakingIndex = pages.findIndex((page) => page.key === bakingKey);
   // #33476: its bake has begun and nothing has finished the page since.
@@ -3794,7 +3875,9 @@ export function PlanCanvas({
   ) {
     const next = nearestFirst(
       pages.flatMap((page, index) =>
-        !keptBlankBakes.includes(page.key) && needsBake(page, index)
+        !keptBlankBakes.includes(page.key) &&
+        mayStartBake(index) &&
+        needsBake(page, index)
           ? [index]
           : [],
       ),
@@ -3903,6 +3986,7 @@ export function PlanCanvas({
           pages.flatMap((page, index) =>
             index !== bakingIndex &&
             !stay.includes(page.key) &&
+            mayStartBake(index) &&
             inView(index) &&
             (undrawn[index] || scriptInfoOf(page.html!, keyOfHtml).runsAtStart)
               ? [index]
@@ -3954,16 +4038,35 @@ export function PlanCanvas({
   // #33879: the next twins (at most `PLAN_TWINS_PER_FRAME`) mount on the
   // next animation frame, not in a commit run straight after this one, so a
   // canvas of cold twins paints between batches. No dependency list: a render
-  // React throws away would take the change of one with it.
+  // React throws away would take the change of one with it. While the canvas
+  // moves they come `PLAN_TWIN_ZOOM_GAP_MS` apart, or `PLAN_TWIN_PAN_GAP_MS`
+  // when it only pans, however often the pages drawn change meanwhile; once it
+  // stops, on the next frame.
   const twinsNextKey = pages
     .filter((_, index) => !touch && drawsTwin(index))
     .map(idOf)
     .join("\n");
   useEffect(() => {
-    if (touch || twinsNextRef.current?.key === twinsNextKey) return;
-    twinsNextRef.current?.cancel();
+    const last = twinsNextRef.current;
+    const spaced = moving || carried;
+    if (touch) return;
+    const was = zoomedRef.current;
+    const zoomed =
+      zooming ||
+      pinching ||
+      (spaced && (was.zoomed || was.scale !== drawn.scale));
+    zoomedRef.current = { zoomed, scale: drawn.scale };
+    const pans = (panning || dragging || carried) && !zoomed;
+    const gap = pans ? PLAN_TWIN_PAN_GAP_MS : PLAN_TWIN_ZOOM_GAP_MS;
+    if (
+      last?.key === twinsNextKey &&
+      (last.since === null || (spaced && last.gap === gap))
+    )
+      return;
+    last?.cancel();
     const mount = () => {
       if (twinsNextRef.current !== next) return;
+      next.since = null;
       const ids = twinsNextKey ? twinsNextKey.split("\n") : [];
       setTwinsMounted((current) =>
         sameList(Object.keys(current), ids)
@@ -3971,9 +4074,19 @@ export function PlanCanvas({
           : Object.fromEntries(ids.map((id) => [id, true as const])),
       );
     };
+    const turn = () => afterUpdatesRef.current?.(mount);
+    // Counted from the last twin that came, not from one that went.
+    const had = new Set(last?.key.split("\n"));
+    const came = twinsNextKey.split("\n").some((id) => !had.has(id));
+    const since = spaced ? ((came ? null : last?.since) ?? Date.now()) : null;
     const next = {
       key: twinsNextKey,
-      cancel: nextAnimationFrame(() => afterUpdatesRef.current?.(mount)),
+      since,
+      gap,
+      cancel:
+        since === null
+          ? nextAnimationFrame(turn)
+          : timeout(turn, Math.min(since + gap - Date.now(), gap)),
     };
     twinsNextRef.current = next;
   });
@@ -4359,6 +4472,14 @@ export function PlanCanvas({
       }
       if (slid.current && same) return;
       slid.current = false;
+      const over =
+        (event.target as Element).closest<HTMLElement>("[data-page-key]")
+          ?.dataset.pageKey ?? null;
+      if (over !== pointedKey.current) {
+        pointedKey.current = over;
+        if (over !== null && bakesWaitForHtml.current)
+          setPointedAnew((count) => count + 1);
+      }
       // The rest starts over, also while a pan or a zoom settles: the next
       // step of one cancels it (`markGesture`).
       cancelHover();
@@ -4375,6 +4496,7 @@ export function PlanCanvas({
       if (!(event.target instanceof HTMLIFrameElement)) return;
       const wasInFrame = inFrame.current;
       inFrame.current = true;
+      pointedKey.current = null;
       cancelHover();
       const { clientX, clientY } = event;
       const last = lastMove.current;
@@ -5016,6 +5138,7 @@ export function PlanCanvas({
           ? undefined
           : () => {
               inFrame.current = false;
+              pointedKey.current = null;
               cancelHover();
             }
       }
