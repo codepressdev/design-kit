@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.9
+
+### Patch Changes
+
+- e8ee144: A button in a design is pressed the first time you click it, also while the canvas is still drawing the other designs.
+
 ## 0.39.8
 
 ### Patch Changes
