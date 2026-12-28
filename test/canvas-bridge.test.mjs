@@ -31,6 +31,9 @@ const {
   pageInView,
   pageSizeKey,
   pageStartSize,
+  htmlScreenViewport,
+  holdPlanPageHtml,
+  pageHtmlScreenViewport,
   viewportLabel,
   visibleContent,
   panBy,
@@ -44,6 +47,8 @@ const {
   zoomStep,
   zoomTo,
 } = await loadCanvas();
+const { htmlScreenViewport: nodeScreenViewport } =
+  await import("../src/canvas/screen-viewport.mjs");
 
 /**
  * The plan canvas (#10088) before any of it becomes layout: the bridge the
@@ -302,14 +307,14 @@ test("sizes are clamped, malformed messages are refused", () => {
     { type: "size", width: 1401, height: 40_000 },
   );
   assert.equal(PLAN_PAGE_MAX_HEIGHT, 40_000);
-  assert.deepEqual(
-    parsePlanBridgeMessage({ type: "cp-plan-size", width: -5, height: 0 }),
-    { type: "size", width: 1, height: 1 },
-  );
   for (const bad of [
     null,
     "cp-plan-size",
     { type: "cp-plan-size", width: "900", height: 10 },
+    // A frame not laid out yet: 1px of it would hold a 100dvh page at 1px.
+    { type: "cp-plan-size", width: 0, height: 0 },
+    { type: "cp-plan-size", width: 390, height: 0 },
+    { type: "cp-plan-size", width: -5, height: 10 },
     { type: "cp-plan-size", width: Number.NaN, height: 10 },
     { type: "cp-plan-size", width: 10, height: Number.POSITIVE_INFINITY },
     { type: "cp-plan-wheel", deltaX: 0, deltaY: 1 },
@@ -911,19 +916,25 @@ test("a declared viewport (#11392) is a page's start size, and its label", () =>
     width: 812,
     height: 640,
   });
-  // Its width, never the column's; its height, or the fill height.
+  // Its width, never the column's; its height, or its screen's (#36159).
   assert.deepEqual(pageStartSize({ width: 390, height: 844 }, 812, 640), {
     width: 390,
     height: 844,
   });
-  assert.deepEqual(pageStartSize({ width: 1280 }, 812, 640), {
-    width: 1280,
-    height: 640,
-  });
-  assert.deepEqual(pageStartSize({ width: 1280, height: null }, 812, 640), {
-    width: 1280,
-    height: 640,
-  });
+  for (const [viewport, height] of [
+    [{ width: 1280 }, 800],
+    [{ width: 1280, height: null }, 800],
+    [{ width: 1024 }, 800],
+    [{ width: 1440 }, 900],
+    [{ width: 640 }, 800],
+    [{ width: 639 }, 844],
+    [{ width: 390 }, 844],
+  ])
+    for (const fill of [240, 3312])
+      assert.deepEqual(pageStartSize(viewport, 812, fill), {
+        width: viewport.width,
+        height,
+      });
   // The layout puts the declared sizes in a row, and Fit fits their width.
   const layout = layoutPages([
     { width: 812, height: 640, placement: null },
@@ -956,6 +967,50 @@ test("a page's size is kept under its declared viewport (#11392), so a cleared o
   assert.notEqual(
     pageSizeKey("phone", { width: 390, height: 844 }),
     pageSizeKey("phone", { width: 390 }),
+  );
+});
+
+test("a composed page says on its root which screen it was drawn for (#36159), also once its text is let go", () => {
+  const page = (attrs, body = "") =>
+    `<!doctype html>\n<html lang="en"${attrs}><head></head><body>${body}</body></html>`;
+  for (const [html, viewport] of [
+    [page(' data-kit-id="route:chat@1280"'), { width: 1280 }],
+    [page(" data-kit-id='route:chat@390'"), { width: 390 }],
+    [page(' data-kit-viewport="1280x800"'), { width: 1280, height: 800 }],
+    [
+      page(' data-kit-id="route:chat@390" data-kit-viewport="1440"'),
+      { width: 1440 },
+    ],
+    // What no screen is, is passed over.
+    [
+      page(' data-kit-viewport="9x9" data-kit-id="route:chat@390"'),
+      { width: 390 },
+    ],
+    [page(' data-kit-id="route:chat@99999"'), null],
+    [page(' data-kit-id="button--primary"'), null],
+    // A `>` or another attribute's name inside a value is only text.
+    [page(' title="a > b" data-kit-id="route:chat@1280"'), { width: 1280 }],
+    [page(` title="data-kit-id='route:chat@1280'"`), null],
+    // A figure, or a page in a frame, is not the page's own root.
+    [page("", '<cp-page-html data-kit-id="route:chat@1280">'), null],
+    [`<iframe srcdoc="<html data-kit-id='a@1280'>"></iframe>`, null],
+    [`<!-- <html data-kit-id="a@1280"> -->${page("")}`, null],
+    [page(""), null],
+    ["", null],
+  ]) {
+    assert.deepEqual(htmlScreenViewport(html), viewport, html);
+    assert.deepEqual(nodeScreenViewport(html), viewport, `CLI: ${html}`);
+    assert.deepEqual(pageHtmlScreenViewport(html), viewport);
+    const held = holdPlanPageHtml(html);
+    held.release();
+    assert.equal(held.read(), null);
+    assert.deepEqual(pageHtmlScreenViewport(held), viewport);
+  }
+  // No text to tell by is not the same as a page that says nothing.
+  assert.equal(pageHtmlScreenViewport(undefined), undefined);
+  assert.equal(
+    pageHtmlScreenViewport({ key: "0:0", read: () => null }),
+    undefined,
   );
 });
 

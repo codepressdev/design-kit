@@ -48,6 +48,7 @@ import {
   movePage,
   mountWindow,
   panBy,
+  CANVAS_DEFAULT_DESKTOP_HEIGHT,
   pageBaseWidth,
   pageInView,
   rectsOverlap,
@@ -171,6 +172,7 @@ import {
   hasPageHtml,
   isPlanPageHtml,
   pageHtmlLength,
+  pageHtmlScreenViewport,
   pageHtmlSource,
   planHtmlKey,
   readPageHtml,
@@ -1399,8 +1401,8 @@ function acceptForwardedWheel(
  * host records it, and a move it could not record goes back.
  */
 export function PlanCanvas({
-  pages: finalPages,
-  scratchpad = null,
+  pages: givenPages,
+  scratchpad: givenScratchpad = null,
   view: heldView,
   fallbackMs = 2_000,
   stillLoadingMs,
@@ -1478,6 +1480,30 @@ export function PlanCanvas({
    *  the rest are twins. */
   desktopLivePool?: number;
 }) {
+  // #36159: a page that declares no viewport but says on its root which screen
+  // it was drawn for is laid out as if it declared that one. Kept by page, as
+  // a host may give the page without its HTML again (#33479).
+  const screens = useRef(new Map<string, PageViewport | null>()).current;
+  const finalPages = useMemo(
+    () => withScreens(givenPages, screens),
+    [givenPages, screens],
+  );
+  const scratchpad = useMemo(
+    () =>
+      givenScratchpad && {
+        ...givenScratchpad,
+        pages: withScreens(givenScratchpad.pages, screens),
+      },
+    [givenScratchpad, screens],
+  );
+  useEffect(() => {
+    const drawn = givenPages.length + (givenScratchpad?.pages.length ?? 0);
+    if (screens.size <= drawn) return;
+    const keys = new Set(
+      [...givenPages, ...(givenScratchpad?.pages ?? [])].map(({ key }) => key),
+    );
+    for (const key of screens.keys()) if (!keys.has(key)) screens.delete(key);
+  }, [givenPages, givenScratchpad, screens]);
   // #31179: the pages drawn: the published pages, then, while the Scratchpad
   // is open, its drafts. Everything indexed by page below covers both; only
   // the published pages are ever moved.
@@ -2084,11 +2110,18 @@ export function PlanCanvas({
   );
 
   const baseWidth = pageBaseWidth(metrics);
-  // A page that has not said its size fills the canvas's height.
-  const fillHeight = Math.max(
-    240,
-    (metrics.viewHeight - 2 * CANVAS_PAD - CANVAS_LABEL) / drawn.scale,
-  );
+  const laidOut = metrics.viewWidth > 0 && metrics.viewHeight > 0;
+  const roomHeight = metrics.viewHeight - 2 * CANVAS_PAD - CANVAS_LABEL;
+  // A page with no viewport that has not said its size fills the canvas's
+  // height.
+  const fillHeight = laidOut
+    ? Math.max(240, roomHeight / drawn.scale)
+    : CANVAS_DEFAULT_DESKTOP_HEIGHT;
+  // The screen such a page's `vh` is read at (#36159): the canvas's own, at
+  // 100% whatever the zoom, and never a sliver of one.
+  const fillReference = laidOut
+    ? Math.max(CANVAS_DEFAULT_DESKTOP_HEIGHT, Math.round(roomHeight))
+    : CANVAS_DEFAULT_DESKTOP_HEIGHT;
   // Each page says the size it draws at; until it has, it is laid out at the
   // size it starts at. The sizes are held with the view when it is held, so
   // they outlive this canvas too.
@@ -2147,8 +2180,17 @@ export function PlanCanvas({
     if (!memory) {
       const known =
         sizes[pageSizeKey(page.id ?? page.key, page.viewport)] ?? null;
-      memory = newPageMemory(known, known?.height ?? fillHeight);
+      memory = newPageMemory(
+        known,
+        page.viewport
+          ? startSize(page).height
+          : (known?.height ?? fillReference),
+      );
+      memory.referenceProvisional = !page.viewport && !known && !laidOut;
       pageMemory.set(key, memory);
+    } else if (memory.referenceProvisional && laidOut) {
+      memory.referenceProvisional = false;
+      if (memory.state.kind === "measuring") memory.reference = fillReference;
     }
     return memory;
   };
@@ -2227,7 +2269,11 @@ export function PlanCanvas({
     const said = sizes[pageSizeKey(page.id ?? page.key, page.viewport)];
     if (!leavesFarOut || memory.mounted || !leavable(page))
       return said ?? startSize(page);
-    const shared = { viewport: page.viewport ?? null, baseWidth, fillHeight };
+    const shared = {
+      viewport: page.viewport ?? null,
+      baseWidth,
+      fillHeight: startSize(page).height,
+    };
     const { width } = drawnPageSize({ ...shared, memory });
     const pictureSizes = listedSizes(page, width);
     const css = listedSizeOf(page, pictureSizes);
@@ -2371,7 +2417,6 @@ export function PlanCanvas({
   // the raw offset when pages resize, including during a fling.
   // Use the same bounds for anchoring, the native sizer and the visible
   // window in this commit. The observer's metrics are one layout behind.
-  const laidOut = metrics.viewWidth > 0 && metrics.viewHeight > 0;
   const scrollMetrics =
     reader && laidOut
       ? {
@@ -3216,7 +3261,12 @@ export function PlanCanvas({
             (twinsMounted[idOf(pages[index]!)] === true &&
               !picturesReady[idOf(pages[index]!)])),
       )
-    : boxes.map((_, index) => measured && twinBacked[index] === true);
+    : // In a hidden view (#36159): a page with no viewport waits for the width
+      // it is to be drawn at, and is not measured at a guess.
+      boxes.map(
+        (_, index) =>
+          measured && twinBacked[index] === true && !!pages[index]!.viewport,
+      );
   // #33476: below 50% on a touch screen the twins share a cap by area, the
   // pages in view first. The room one hidden render (a bake) may take, a
   // frame's most, is set aside of it.
@@ -5889,6 +5939,8 @@ interface PageMemory {
   known: PageSize | null;
   /** The height its twin reads `vh` at. */
   reference: number;
+  /** That was taken before the canvas had a size (#36159). */
+  referenceProvisional: boolean;
   /** The canvas width a frame of the page's HTML said its size at. */
   frameSizedAt: number | null;
   /** Which HTML that was: its key, never the text. This record outlives the
@@ -5926,6 +5978,7 @@ const newPageMemory = (
   state: { kind: "measuring" },
   known,
   reference,
+  referenceProvisional: false,
   frameSizedAt: null,
   sizedHtml: undefined,
   pictured: null,
@@ -5944,6 +5997,26 @@ const newPageMemory = (
  *  or is given later. The state of any other is its frame's alone. */
 const leavable = (page: PlanCanvasPage) =>
   hasPageHtml(page.html) || page.loading === true || !!page.onReadAgain;
+
+/** `pages`, each that declares no viewport given the one its HTML says it was
+ *  drawn for (`pageHtmlScreenViewport`), or said when it last had any. The
+ *  same array when none does. */
+function withScreens(
+  pages: PlanCanvasPage[],
+  screens: Map<string, PageViewport | null>,
+): PlanCanvasPage[] {
+  let found = false;
+  const drawn = pages.map((page) => {
+    if (page.viewport) return page;
+    const said = pageHtmlScreenViewport(page.html);
+    if (said !== undefined) screens.set(page.key, said);
+    const viewport = said ?? screens.get(page.key) ?? null;
+    if (!viewport) return page;
+    found = true;
+    return { ...page, viewport };
+  });
+  return found ? drawn : pages;
+}
 
 /** What names the HTML the page has: a snapshot, a failed bake and a size
  *  said are each of one. */
@@ -7961,8 +8034,8 @@ function CanvasPageCard({
   const pictureDrawnOf = useRef<Pick<CanvasPicture, "picture" | "size"> | null>(
     null,
   );
-  // The height its `vh` lengths are read at: its declared viewport's, else
-  // the height its box first had, so the twin never compiles again as the
+  // The height its `vh` lengths are read at: its declared viewport's, its
+  // screen's when that has a width alone, else the canvas's as it was, so the twin never compiles again as the
   // page measures itself.
   const twinReference = memory.reference;
   // A tap on the twin (one finger, down and up in place, the box not moved

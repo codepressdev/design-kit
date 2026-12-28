@@ -164,10 +164,80 @@ export interface PageViewport {
   height?: number | null;
 }
 
+/** The screen heights a page drawn for a width alone reads its `vh` at. */
+export const CANVAS_DEFAULT_DESKTOP_HEIGHT = 800;
+export const CANVAS_DEFAULT_PHONE_HEIGHT = 844;
+
+/**
+ * The height of the screen a page `width` wide was drawn for, when it does
+ * not say (#36159): a phone's under `CANVAS_PHONE_MAX_WIDTH`, else a 16:10
+ * desktop's, at least 800. What `100dvh` is there, never how tall the page
+ * may be: a stacked page is taller and a small mockup shorter.
+ */
+export function defaultViewportHeight(width: number): number {
+  return width < CANVAS_PHONE_MAX_WIDTH
+    ? CANVAS_DEFAULT_PHONE_HEIGHT
+    : Math.max(CANVAS_DEFAULT_DESKTOP_HEIGHT, Math.round(width * 0.625));
+}
+
+/** How much of a page's HTML is looked at for its root's tag. */
+const ROOT_TAG_CHARS = 4_096;
+
+/** `digits` as a whole number from `least` to `most`, else null. */
+function pxWithin(
+  digits: string | undefined,
+  least: number,
+  most: number,
+): number | null {
+  const px = Number(digits);
+  return Number.isInteger(px) && px >= least && px <= most ? px : null;
+}
+
+/**
+ * The screen a composed page says it was drawn for (#36159), on its own
+ * `<html>` tag: `data-kit-viewport="1280"` or `"1280x800"`, else the width
+ * that ends the `data-kit-id` the design kit stamps (`route:chat@1280`).
+ * Null for any other page. A kit figure inside a page is not its root, so a
+ * plan that shows one keeps the canvas's width.
+ *
+ * `src/canvas/screen-viewport.mjs` is the same for the Node CLI, which
+ * cannot import TypeScript; a test holds the two together.
+ */
+export function htmlScreenViewport(
+  html: string,
+): { width: number; height?: number } | null {
+  const tag =
+    /^\s*(?:<!doctype[^>]*>\s*)?<html(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>/i.exec(
+      html.slice(0, ROOT_TAG_CHARS).replace(/<!--[\s\S]*?(?:-->|$)/g, ""),
+    );
+  if (!tag) return null;
+  const said = new Map<string, string>();
+  for (const [, name, double, single, bare] of tag[1]!.matchAll(
+    /([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g,
+  )) {
+    const key = name!.toLowerCase();
+    if (!said.has(key)) said.set(key, double ?? single ?? bare ?? "");
+  }
+  const size = /^(\d+)(?:x(\d+))?$/.exec(said.get("data-kit-viewport") ?? "");
+  if (size) {
+    const width = pxWithin(size[1], 240, 3_840);
+    const height = pxWithin(size[2], 240, 8_000);
+    if (width !== null && size[2] === undefined) return { width };
+    if (width !== null && height !== null) return { width, height };
+  }
+  const width = pxWithin(
+    /@(\d+)$/.exec(said.get("data-kit-id") ?? "")?.[1],
+    240,
+    3_840,
+  );
+  return width === null ? null : { width };
+}
+
 /**
  * A page's frame size before it reports its own (#11392): a declared
- * viewport's width, and its height when it gives one; otherwise the
- * canvas's base width and `fillHeight`. The layout, and so Fit, use it.
+ * viewport's width, and its height when it gives one, else its screen's
+ * (`defaultViewportHeight`); with no viewport the canvas's base width and
+ * `fillHeight`. The layout, and so Fit, use it.
  */
 export function pageStartSize(
   viewport: PageViewport | null | undefined,
@@ -175,7 +245,10 @@ export function pageStartSize(
   fillHeight: number,
 ): { width: number; height: number } {
   if (!viewport) return { width: baseWidth, height: fillHeight };
-  return { width: viewport.width, height: viewport.height ?? fillHeight };
+  return {
+    width: viewport.width,
+    height: viewport.height ?? defaultViewportHeight(viewport.width),
+  };
 }
 
 /**

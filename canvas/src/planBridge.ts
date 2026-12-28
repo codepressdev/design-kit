@@ -3907,6 +3907,9 @@ export function parsePlanBridgeMessage(
     const width = num(message.width, 1, PLAN_PAGE_MAX_WIDTH);
     const height = num(message.height, 1, PLAN_PAGE_MAX_HEIGHT);
     if (width === null || height === null) return null;
+    // A frame not laid out yet says 0x0 (#36159). Drawn 1px tall, a 100dvh
+    // page would then measure 1px and stay there.
+    if (Number(message.width) <= 0 || Number(message.height) <= 0) return null;
     return { type: "size", width: Math.ceil(width), height: Math.ceil(height) };
   }
   if (message.type === "cp-plan-wheel") {

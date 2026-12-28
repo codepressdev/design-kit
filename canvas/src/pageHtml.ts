@@ -8,6 +8,7 @@
  *
  * Framework-free, so `node --test` can assert it.
  */
+import { htmlScreenViewport, type PageViewport } from "./canvasModel.ts";
 import { forgetPlanBridge } from "./planBridge.ts";
 import { planPagePaper, twinHash, type PlanPagePaper } from "./shadowTwin.ts";
 
@@ -18,6 +19,9 @@ export interface PlanPageHtml {
   readonly key: string;
   /** The text, or null once the host let it go. */
   read(): string | null;
+  /** The screen the text says it was drawn for (`htmlScreenViewport`), known
+   *  after the text is let go too. Absent, it is read from the text. */
+  readonly screenViewport?: PageViewport | null;
 }
 
 /** The host's end of it. */
@@ -25,6 +29,7 @@ export interface HeldPlanPageHtml extends PlanPageHtml {
   /** The paper its live frame and its twin are drawn on (`planPagePaper`),
    *  worked out once: it reads all of the page's CSS. */
   readonly paper: PlanPagePaper;
+  readonly screenViewport: PageViewport | null;
   /** Lets the text go, for everyone who was lent it. */
   release(): void;
 }
@@ -44,6 +49,10 @@ export function holdPlanPageHtml(html: string): HeldPlanPageHtml {
   let text: string | null = html;
   let key: string | null = null;
   let paper: PlanPagePaper | null = null;
+  // Undefined until asked for: null is an answer.
+  let screen: PageViewport | null | undefined;
+  const screenOf = () =>
+    screen === undefined ? (screen = htmlScreenViewport(text ?? "")) : screen;
   return {
     get key() {
       return (key ??= planHtmlKey(text ?? ""));
@@ -51,11 +60,15 @@ export function holdPlanPageHtml(html: string): HeldPlanPageHtml {
     get paper() {
       return (paper ??= planPagePaper(text));
     },
+    get screenViewport() {
+      return screenOf();
+    },
     read: () => text,
     release: () => {
       // Named before it goes, so its name never changes.
       key ??= planHtmlKey(text ?? "");
       paper ??= planPagePaper(text);
+      screenOf();
       if (text !== null) forgetPlanBridge(text);
       text = null;
     },
@@ -79,3 +92,15 @@ export const pageHtmlSource = (html: PageHtml): string | null | undefined =>
 /** The text itself. Read where it is used and never kept. */
 export const readPageHtml = (html: string | PlanPageHtml): string =>
   typeof html === "string" ? html : (html.read() ?? "");
+
+/** The screen the page says it was drawn for (`htmlScreenViewport`): null
+ *  when it says none, undefined when there is no text left to tell by. */
+export function pageHtmlScreenViewport(
+  html: PageHtml,
+): PageViewport | null | undefined {
+  if (!hasPageHtml(html)) return undefined;
+  if (typeof html === "string") return htmlScreenViewport(html);
+  if (html.screenViewport !== undefined) return html.screenViewport;
+  const text = html.read();
+  return text === null ? undefined : htmlScreenViewport(text);
+}

@@ -1676,6 +1676,122 @@ test("Chromium: a page let go keeps its frame's size, but takes its twin's once 
   }
 });
 
+test("Chromium: a page drawn for a width alone reads vh at that screen's height, opened hidden, in a short window or at 25%, as a twin and live (#36159)", async () => {
+  const browser = await chromium.launch();
+  try {
+    const doc = (body, attrs = "") =>
+      `<!doctype html><html${attrs}><head><style>body{margin:0}.app{height:100dvh;overflow:hidden}</style></head><body>${body}</body></html>`;
+    const app = '<div class="app">App</div>';
+    const pages = [
+      ["desktop", doc(app), { width: 1280 }],
+      ["phone", doc(app), { width: 390 }],
+      ["wide", doc(app), { width: 1440 }],
+      [
+        "stacked",
+        doc(`${app}<div style="height:700px"></div>`),
+        { width: 1280 },
+      ],
+      ["short", doc('<div style="height:600px"></div>'), { width: 1280 }],
+      ["composed", doc(app, ' data-kit-id="route:chat@1280"'), null],
+      ["composed-phone", doc(app, ' data-kit-id="route:chat@390"'), null],
+      ["prose", doc('<p style="margin:0;height:900px">Plan</p>'), null],
+    ].map(([key, html, viewport], at) => ({
+      key,
+      title: key,
+      html,
+      viewport,
+      placement: { x: at * 1600, y: 0 },
+    }));
+    const want = {
+      desktop: [1280, 800],
+      phone: [390, 844],
+      wide: [1440, 900],
+      stacked: [1280, 1500],
+      short: [1280, 600],
+      composed: [1280, 800],
+      "composed-phone": [390, 844],
+    };
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 500 },
+    });
+    const sizes = () =>
+      page.evaluate(() =>
+        Object.fromEntries(
+          [...document.querySelectorAll("[data-page-key]")].map((box) => [
+            box.dataset.pageKey,
+            [box.offsetWidth, box.offsetHeight],
+          ]),
+        ),
+      );
+    // Opened in a tab that is not in front, then shown.
+    await page.goto(pageUrl);
+    await page.evaluate(
+      (config) => {
+        document.getElementById("app").style.display = "none";
+        window.__mount(config);
+      },
+      { pool: 1, pages },
+    );
+    await page.waitForSelector('[data-testid="plan-canvas"]', {
+      state: "attached",
+    });
+    await page.evaluate(() => {
+      document.getElementById("app").style.display = "";
+    });
+    await page.evaluate(() =>
+      window.__view.update(() => ({ fit: false, scale: 0.25, x: 0, y: 40 })),
+    );
+    await page.waitForSelector(
+      '[data-testid="plan-canvas"][data-scale="0.25"]',
+    );
+    for (const { key } of pages) {
+      // Each is brought into view, where its twin is drawn and measured.
+      await page.evaluate(
+        (x) =>
+          window.__view.update(() => ({ fit: false, scale: 0.25, x, y: 40 })),
+        -0.25 * pages.find((each) => each.key === key).placement.x,
+      );
+      await page.waitForSelector(settledTwin(key));
+      const [width, height] = (await sizes())[key];
+      if (key !== "prose") assert.deepEqual([width, height], want[key], key);
+      else {
+        // With no screen of its own it keeps the canvas's width.
+        assert.ok(width < 1280 && width > 1000, `prose ${width} wide`);
+        assert.equal(height, 900);
+      }
+    }
+    // And live, one at a time: the frame says the same size.
+    for (const key of ["desktop", "phone", "composed", "composed-phone"]) {
+      await page.evaluate(
+        (x) =>
+          window.__view.update(() => ({ fit: false, scale: 0.25, x, y: 40 })),
+        -0.25 * pages.find((each) => each.key === key).placement.x,
+      );
+      const box = await page.locator(`[data-page-key="${key}"]`).boundingBox();
+      await page.mouse.move(box.x + 20, box.y + 20);
+      const live = await page.waitForSelector(
+        `[data-page-key="${key}"][data-revealed="true"] iframe`,
+      );
+      const frame = await live.contentFrame();
+      assert.equal(await frame.evaluate(() => innerHeight), want[key][1], key);
+      assert.deepEqual((await sizes())[key], want[key], `${key} live`);
+      // A frame not laid out yet says 0x0: no size to draw the page at, or
+      // its 100dvh would be measured at 1px and stay there.
+      await frame.evaluate(() =>
+        parent.postMessage({ type: "cp-plan-size", width: 0, height: 0 }, "*"),
+      );
+      await page.evaluate(async () => {
+        for (let at = 0; at < 10; at++)
+          await new Promise((done) => requestAnimationFrame(done));
+      });
+      assert.deepEqual((await sizes())[key], want[key], `${key} after 0x0`);
+      await page.mouse.move(5, 490);
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 const ROWS = `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif;background:#fff} button{margin:20px} .row{height:300px;background:#eef}</style></head><body><button id="add">Add row</button><div id="rows"></div><script>document.getElementById("add").addEventListener("click", () => { const row = document.createElement("div"); row.className = "row"; row.textContent = "Row " + (document.querySelectorAll(".row").length + 1); document.getElementById("rows").appendChild(row); });</script></body></html>`;
 
 test("Chromium: a page its script grew is let go as its grown twin, and a new frame (which a restore cannot grow again) does not shrink the box at the swap (#30016)", async () => {

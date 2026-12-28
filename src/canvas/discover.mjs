@@ -20,6 +20,7 @@ import nodePath from "node:path";
 
 import { isPrivatePath } from "./account.mjs";
 import { isInside, toKey } from "./paths.mjs";
+import { htmlScreenViewport } from "./screen-viewport.mjs";
 import { EXPORT_MARK } from "./viewer-shell.mjs";
 
 /** The file extensions that are pages, and what kind each is. */
@@ -222,7 +223,7 @@ export function describeFile(file, kind) {
     case "html":
       return {
         title: htmlTitle(text) ?? baseTitle(file),
-        viewport: null,
+        viewport: htmlScreenViewport(text),
         exported: text.includes(`name="${EXPORT_MARK}"`),
       };
     case "svg":

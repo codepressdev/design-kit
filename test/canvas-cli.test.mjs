@@ -158,6 +158,26 @@ test("a folder's HTML, SVG, image, Markdown and .url files are its pages; others
   });
 });
 
+test("a composed page is found at the screen it was drawn for; a plan that shows one, and a plain page, at none (#36159)", () => {
+  const dir = sampleFolder();
+  const write = (name, html) => writeFileSync(nodePath.join(dir, name), html);
+  write("wide.html", '<html data-kit-id="route:chat@1280"></html>');
+  write("phone.html", '<html data-kit-id="route:chat@390"></html>');
+  write("whole.html", '<html data-kit-viewport="1280x800"></html>');
+  write(
+    "figure.html",
+    '<html lang="en"><body><cp-page-html data-kit-id="route:chat@1280"></cp-page-html></body></html>',
+  );
+  const { roots, urls } = resolveRoots([dir]);
+  const { pages } = discoverPages({ roots, urls });
+  const viewportOf = (key) => pages.find((page) => page.key === key).viewport;
+  assert.deepEqual(viewportOf("wide.html"), { width: 1280 });
+  assert.deepEqual(viewportOf("phone.html"), { width: 390 });
+  assert.deepEqual(viewportOf("whole.html"), { width: 1280, height: 800 });
+  assert.equal(viewportOf("figure.html") ?? null, null);
+  assert.equal(viewportOf("plan.html") ?? null, null);
+});
+
 test("URLs on the command line are link pages, and do not change the files' keys", () => {
   const dir = sampleFolder();
   const { roots, urls } = resolveRoots(
