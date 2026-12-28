@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.11
+
+### Patch Changes
+
+- 22ec2ba: Designs on the canvas are drawn at the size of the screen they were made for. A desktop or phone screen given only a width is no longer cut to a thin strip or stretched when you zoom out, and a screen composed from the design kit keeps its own width in a narrow pane.
+
 ## 0.39.10
 
 ### Patch Changes
