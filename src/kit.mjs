@@ -2126,9 +2126,12 @@ function prunedCss(nodes, names, context, seen, counter) {
  * class and id the page can have.
  */
 export function pruneCss(css, names) {
-  return prunedCss(parseCssList(css, 0, css.length), names, "", new Set(), {
-    n: 0,
-  }).join("\n");
+  return prunedSheet(parseCssList(css, 0, css.length), names);
+}
+
+/** `pruneCss` on parsed rules, which it only reads: many pages share them. */
+function prunedSheet(nodes, names) {
+  return prunedCss(nodes, names, "", new Set(), { n: 0 }).join("\n");
 }
 
 /**
@@ -2161,6 +2164,47 @@ function pageNames(elementList, scripts, theme) {
 }
 
 // ── compose ─────────────────────────────────────────────────────────────────
+
+/** How many sets of stylesheets a loaded kit keeps ready (see kitStyles). */
+const STYLE_SETS = 4;
+
+/**
+ * Per loaded kit, its stylesheet sets as compose uses them. Held by the
+ * object loadKit returned, so a kit read again starts empty, no kit sees
+ * another's, and they go when the kit does.
+ */
+const STYLES = new WeakMap();
+
+/**
+ * The stylesheets at `files`, joined in that order with their assets inlined
+ * and sanitized: `css`, and its parsed rules from `nodes()` (shared, so never
+ * changed). The STYLE_SETS most recently used sets are kept.
+ */
+function kitStyles(kit, files) {
+  let sets = STYLES.get(kit);
+  if (!sets) STYLES.set(kit, (sets = new Map()));
+  const key = files.join("\u0000");
+  let styles = sets.get(key);
+  if (!styles) {
+    const css = sanitizeCss(
+      files
+        .map((file) =>
+          inlineAssets(kit, readFileSync(file, "utf8"), dirname(file)),
+        )
+        .join("\n"),
+    );
+    let nodes;
+    styles = {
+      css,
+      nodes: () => (nodes ??= parseCssList(css, 0, css.length)),
+    };
+  }
+  // Last in the map is the most recently used.
+  sets.delete(key);
+  sets.set(key, styles);
+  if (sets.size > STYLE_SETS) sets.delete(sets.keys().next().value);
+  return styles;
+}
 
 /**
  * `data-kit-snippet="<id>"` on each top-level element of a snippet's markup,
@@ -2490,7 +2534,7 @@ export function compose(
 
   // Stories' sheet first, then the route sheets, as before page sources.
   const storiesCss = cssFile(kit, "stories");
-  const css = [...used]
+  const cssFiles = [...used]
     .sort((a, b) =>
       a === storiesCss ? -1 : b === storiesCss ? 1 : a < b ? -1 : a > b ? 1 : 0,
     )
@@ -2501,9 +2545,8 @@ export function compose(
       }
       if (!inKit(kit, file))
         throw new KitError(`${name} for ${frame} is not in the kit`);
-      return inlineAssets(kit, readFileSync(file, "utf8"), dirname(file));
-    })
-    .join("\n");
+      return file;
+    });
   const showNewCss =
     (showNew
       ? "\n[data-kit-new]{outline:2px dashed #e5484d !important;outline-offset:2px}"
@@ -2535,12 +2578,12 @@ export function compose(
   );
   // The kit's CSS, cut to the rules this page's classes and ids can use
   // (`css: "full"` keeps every rule).
-  const safeCss = sanitizeCss(css);
+  const styles = kitStyles(kit, cssFiles);
   const pageCss =
     cssMode === "full"
-      ? safeCss
-      : pruneCss(
-          safeCss,
+      ? styles.css
+      : prunedSheet(
+          styles.nodes(),
           pageNames(
             [
               ...bodyElements,
