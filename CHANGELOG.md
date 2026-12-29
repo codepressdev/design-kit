@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.15
+
+### Patch Changes
+
+- bbd9f94: When a design's live page shows clearly more than the still copy it rested on, such as one that said "Loading", the canvas says so on `window` (`codepress:interaction-surface`, signal `rest_stale`), as counts and times only. With nothing listening, nothing happens. What the canvas shows does not change.
+
 ## 0.39.14
 
 ### Patch Changes
