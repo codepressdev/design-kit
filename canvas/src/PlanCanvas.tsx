@@ -718,6 +718,39 @@ function timeout(act: () => void, ms: number): () => void {
   return () => clearTimeout(timer);
 }
 
+/** The next frame after a new twin was drawn while the canvas moves, and how
+ *  long the canvas then rests before the next one: the `drew` ms it took to draw
+ *  the twin and what that frame took. The time between the two is not counted.
+ *  It is the frame that shows the twin, but for one drawn in a pan's own frame:
+ *  that one shows it, and the frame after it is timed. Ends also when no frame
+ *  comes (`FRAME_WAIT_MS`), and the rest is never longer than that: `drew`
+ *  counts the time a canvas was hidden when its twin was drawn meanwhile. */
+interface TwinFrame {
+  /** When the frame was over; null until then. */
+  over: number | null;
+  rest: number;
+  /** What to do once it is over. */
+  waiting: (() => void) | null;
+  cancel: () => void;
+}
+function measureTwinFrame(drew: number): TwinFrame {
+  let cancel = nextAnimationFrame(() => {
+    const began = Date.now();
+    cancel = timeout(() => {
+      frame.over = Date.now();
+      frame.rest = Math.min(drew + frame.over - began, FRAME_WAIT_MS);
+      frame.waiting?.();
+    }, 0);
+  });
+  const frame: TwinFrame = {
+    over: null,
+    rest: 0,
+    waiting: null,
+    cancel: () => cancel(),
+  };
+  return frame;
+}
+
 /** #33435: how long the next twin waits at most for React to turn to an update
  *  that can wait. While a hand zooms or a host draws itself all the time, on a
  *  slow machine, there can be something more urgent for seconds. */
@@ -3227,6 +3260,9 @@ export function PlanCanvas({
   // This move of the canvas has zoomed: it counts as a zoom to its end. `scale`
   // tells a zoom drawn step by step (one with a page carried).
   const zoomedRef = useRef({ zoomed: false, scale: drawn.scale });
+  // In a pan, the next twin waits for the last one's frame and a rest.
+  const twinFrameRef = useRef<TwinFrame | null>(null);
+  const drawBegan = Date.now();
   const afterUpdatesRef = useRef<((act: () => void) => void) | null>(null);
   // #33879: a jump to a page (the Pages menu, a `?node=` link) draws that
   // page first: its twin and its live frame mount in the jump's own commit,
@@ -4081,9 +4117,12 @@ export function PlanCanvas({
       (livePool[index] === true && !pictureStands(index)) ||
       bakes(index));
   useLayoutEffect(() => {
-    twinsDrawnRef.current = new Set(
-      pages.filter((_, index) => drawsTwin(index)).map(idOf),
-    );
+    const had = twinsDrawnRef.current;
+    const ids = pages.filter((_, index) => drawsTwin(index)).map(idOf);
+    twinsDrawnRef.current = new Set(ids);
+    if (touch || !(moving || carried) || ids.every((id) => had.has(id))) return;
+    twinFrameRef.current?.cancel();
+    twinFrameRef.current = measureTwinFrame(Date.now() - drawBegan);
   });
   // #33879: the next twins (at most `PLAN_TWINS_PER_FRAME`) mount on the
   // next animation frame, not in a commit run straight after this one, so a
@@ -4091,7 +4130,8 @@ export function PlanCanvas({
   // React throws away would take the change of one with it. While the canvas
   // moves they come `PLAN_TWIN_ZOOM_GAP_MS` apart, or `PLAN_TWIN_PAN_GAP_MS`
   // when it only pans, however often the pages drawn change meanwhile; once it
-  // stops, on the next frame.
+  // stops, on the next frame. In a pan a twin that took long is followed by a
+  // rest as long (`TwinFrame`).
   const twinsNextKey = pages
     .filter((_, index) => !touch && drawsTwin(index))
     .map(idOf)
@@ -4124,7 +4164,23 @@ export function PlanCanvas({
           : Object.fromEntries(ids.map((id) => [id, true as const])),
       );
     };
-    const turn = () => afterUpdatesRef.current?.(mount);
+    const turn = () => {
+      const frame = pans ? twinFrameRef.current : null;
+      if (frame?.over === null) {
+        frame.waiting = turn;
+        next.cancel = () => {
+          frame.waiting = null;
+        };
+        return;
+      }
+      const left = frame
+        ? Math.min(frame.over + frame.rest - Date.now(), frame.rest)
+        : 0;
+      const come = () => afterUpdatesRef.current?.(mount);
+      // Not asked again: a clock set back meanwhile would start the rest anew.
+      if (left > 0) next.cancel = timeout(come, left);
+      else come();
+    };
     // Counted from the last twin that came, not from one that went.
     const had = new Set(last?.key.split("\n"));
     const came = twinsNextKey.split("\n").some((id) => !had.has(id));
@@ -4144,6 +4200,10 @@ export function PlanCanvas({
     () => () => {
       twinsNextRef.current?.cancel();
       twinsNextRef.current = null;
+      // A canvas hidden and shown again keeps its refs: one that was cancelled
+      // never ends, and the next twin would wait for it.
+      twinFrameRef.current?.cancel();
+      twinFrameRef.current = null;
     },
     [],
   );
