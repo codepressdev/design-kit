@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.14
+
+### Patch Changes
+
+- 70ba81d: Composing many pages from one kit is much faster: pages that use the same stylesheets now share the work of reading and preparing them. `design-kit canvas build --kit` gains the most on kits with large stylesheets or fonts. The composed pages are unchanged.
+
 ## 0.39.13
 
 ### Patch Changes
