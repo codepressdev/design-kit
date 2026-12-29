@@ -559,6 +559,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function (setTimeout, clearTimeout) {
   // What the canvas asks of this page, in the order it asks.
   function take(data) {
     if (data.type === "cp-plan-capture") startCapture(data);
+    else if (data.type === "cp-plan-look") sayLook(data);
     else if (data.type === "cp-plan-restore") restore(data);
     else if (data.type === "cp-plan-name-controls") nameAhead(data);
     else if (data.type === "cp-plan-replay-tap") replayTap(data);
@@ -1670,7 +1671,7 @@ ${CLICKED_ON_SCRIPT}
         return !link.disabled && !link.sheet; });
   }
   function look(painting) {
-    var hash = 0, count = 0, ends = new Map();
+    var hash = 0, count = 0, chars = 0, ends = new Map();
     var paint = 0, whole = true, loads = document.readyState !== "complete";
     function mix(into, what) {
       for (var i = 0; i < what.length; i++)
@@ -1763,9 +1764,11 @@ ${CLICKED_ON_SCRIPT}
         if (words || box) {
           var size = el.offsetWidth === undefined ? el.getBoundingClientRect() :
             { width: el.offsetWidth, height: el.offsetHeight };
-          if (style.display === "contents" || (size.width > 1 && size.height > 1))
+          if (style.display === "contents" || (size.width > 1 && size.height > 1)) {
+            chars += words.length;
             add((picture ? name : "") + "|" + words + "|" + (box ?
               Math.round(size.width) + "x" + Math.round(size.height) : ""));
+          }
         }
       }
       if (picture) return;
@@ -1782,8 +1785,18 @@ ${CLICKED_ON_SCRIPT}
       if (loads) [document.documentElement, document.body].forEach(function (each) {
         if (each && missing(each, "", getComputedStyle(each))) whole = false; });
     }
-    return { look: count + ":" + hash,
+    return { look: count + ":" + hash, chars: chars,
       paint: painting && whole && !(loads && othersCome()) ? String(paint) : "" };
+  }
+  // #36475: how much is seen now, for a check of the canvas's alone. Nothing of
+  // it is noted: what the page says of its DOM, and when, stays as it was.
+  function sayLook(asked) {
+    if (!capture.armed || !capture.look) return;
+    try {
+      var seen = look(false);
+      post({ type: "cp-plan-looked", question: asked.question, look: seen.look,
+        chars: seen.chars, settled: capture.settled, waiting: capture.waiting });
+    } catch (error) {}
   }
   function snapshot() {
     capture.timer = null;
@@ -1831,7 +1844,7 @@ ${CLICKED_ON_SCRIPT}
     };
     if (unlike) message.unlike = true;
     if (capture.waiting) message.waiting = true;
-    if (seen) message.look = seen.look;
+    if (seen) { message.look = seen.look; message.chars = seen.chars; }
     if (seen && seen.paint) message.paint = seen.paint;
     if (hasFields) message.fields = JSON.parse(fields);
     if (left) message.place = left;
@@ -3480,6 +3493,15 @@ export type PlanBridgeMessage =
   | { type: "fields-lost" }
   /** Its DOM changed after it had settled, and is not said yet. */
   | { type: "later" }
+  /** How much is seen of it now, as it was asked (`planLook`, #36475). */
+  | {
+      type: "looked";
+      question: number;
+      look: string;
+      chars: number;
+      settled: boolean;
+      waiting: boolean;
+    }
   /** The page's `data-kit-state` groups (#30658): at load, and after each
    *  change. */
   | { type: "kit-states"; groups: PlanKitGroup[] };
@@ -3582,6 +3604,9 @@ export interface PlanDomSnapshot {
   /** A hash of what a person sees of it (#33435), when it was asked for: the
    *  same for two drawings that differ only in what is hidden. */
   look?: string;
+  /** How many characters of text a person sees of it, said with `look`
+   *  (#36475). */
+  chars?: number;
   /** How it is drawn, as a hash (#34653), where it was asked for: absent while
    *  a picture, a font or a style sheet it may show is still to come. */
   paint?: string;
@@ -3622,6 +3647,13 @@ export function planCapture(
     ...(paint ? { paint } : {}),
   };
 }
+
+/** What the canvas asks a page that has said its DOM how much is seen of it now
+ *  with (#36475). It says the number back, and is otherwise as if not asked. */
+export const planLook = (question: number) => ({
+  type: "cp-plan-look" as const,
+  question,
+});
 
 /** What the canvas gives a new frame of a page it had let go (#30016): the
  *  kit's parts, the scroll and the fields the person changed (#33634), as the
@@ -4160,6 +4192,24 @@ export function parsePlanBridgeMessage(
   }
   if (message.type === "cp-plan-fields-lost") return { type: "fields-lost" };
   if (message.type === "cp-plan-later") return { type: "later" };
+  if (message.type === "cp-plan-looked") {
+    const question = num(message.question, 1, Number.MAX_SAFE_INTEGER);
+    const chars = num(message.chars, 0, PLAN_SNAPSHOT_MAX_CHARS);
+    const { look } = message;
+    return question === null ||
+      chars === null ||
+      typeof look !== "string" ||
+      look.length > 32
+      ? null
+      : {
+          type: "looked",
+          question,
+          look,
+          chars: Math.round(chars),
+          settled: message.settled === true,
+          waiting: message.waiting === true,
+        };
+  }
   if (message.type === "cp-plan-scrolled")
     return { type: "scrolled", scroll: scrollState(message.scroll) };
   if (message.type === "cp-plan-dom-snapshot") {
@@ -4173,6 +4223,7 @@ export function parsePlanBridgeMessage(
     ) as Record<string, unknown>;
     const width = num(message.width, 1, PLAN_PAGE_MAX_WIDTH);
     const height = num(message.height, 1, PLAN_PAGE_MAX_HEIGHT);
+    const chars = num(message.chars, 0, PLAN_SNAPSHOT_MAX_CHARS);
     const fields = changedFields(
       message.fields,
       PLAN_SNAPSHOT_MAX_CHARS - html.length,
@@ -4199,6 +4250,7 @@ export function parsePlanBridgeMessage(
       ...(typeof message.look === "string" && message.look.length <= 32
         ? { look: message.look }
         : {}),
+      ...(chars !== null ? { chars: Math.round(chars) } : {}),
       ...(typeof message.paint === "string" && message.paint.length <= 32
         ? { paint: message.paint }
         : {}),

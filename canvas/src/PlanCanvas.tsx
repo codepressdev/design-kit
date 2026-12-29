@@ -148,6 +148,7 @@ import {
   PLAN_WHEEL_LATCH_MS,
   parsePlanBridgeMessage,
   planCapture,
+  planLook,
   planFrameHeight,
   planPinchDrawn,
   type PlanPinchScreen,
@@ -214,6 +215,7 @@ import {
 } from "./pictureModel.ts";
 import { pictureRefused } from "./pictureFonts.ts";
 import { createPictureStore, type PictureStore } from "./pictureStore.ts";
+import { REST_ASK_MS, REST_ASK_SOON_MS, RestCheck } from "./restCheck.ts";
 import { TypedCheck } from "./typedCheck.ts";
 import {
   planTextProxyWanted,
@@ -2926,6 +2928,7 @@ export function PlanCanvas({
       unusedFrame.current = null;
       setDeferredPage(null);
       const memory = pageMemory.get(pageSizeKey(page.key, page.viewport));
+      memory?.restCheck.cancel();
       if (memory && change.group === null && change.state === null) {
         memory.fields = null;
         memory.typedCheck.forget();
@@ -6153,6 +6156,8 @@ interface PageMemory {
   fieldsLost: boolean;
   /** Whether what was typed is there again in a new frame (#34168). */
   typedCheck: TypedCheck;
+  /** Whether its still copy misses what its live page shows (#36475). */
+  restCheck: RestCheck;
   /** What the person typed on its picture and no frame has had yet. */
   typedAhead: PlanTypedAhead[];
   drawings: EarlyDrawings;
@@ -6177,6 +6182,7 @@ const newPageMemory = (
   fields: null,
   fieldsLost: false,
   typedCheck: new TypedCheck(),
+  restCheck: new RestCheck(),
   typedAhead: [],
   drawings: noDrawings(),
 });
@@ -7044,25 +7050,43 @@ function CanvasPageCard({
   const laterHeld = useRef(false);
   const stirred = useRef(false);
   const leftAt = useRef(-Infinity);
+  /** Its frame stays for `LEAVING_MS` after the pointer left it. */
+  const staysOn = useRef(false);
   const onPointerLeftRef = useRef(onPointerLeft);
   onPointerLeftRef.current = onPointerLeft;
   // Its page changed under the pointer, or right after it left.
   const stir = useCallback(() => {
     if (pointed.current) stirred.current = true;
-    else if (Date.now() - leftAt.current < LEAVING_MS)
+    else if (Date.now() - leftAt.current < LEAVING_MS) {
+      staysOn.current = true;
       onPointerLeftRef.current?.(pressIdRef.current);
+    }
   }, []);
+  // #36475: a page that shows more than its copy did is asked whether it still
+  // does, once that can be no tooltip and the canvas holds still. The number of
+  // that question.
+  const [question, setQuestion] = useState<number | null>(null);
+  /** The last frame that said something: a canvas hidden and shown again has it
+   *  again, with what the person did in it. */
+  const heardFrame = useRef<HTMLIFrameElement | null>(null);
+  const askIfMore = useCallback(() => {
+    if (pointed.current) memory.restCheck.pointerIn();
+    else memory.restCheck.ask();
+    setQuestion(memory.restCheck.question);
+  }, [memory]);
   const onFramePointer = useCallback(
     (event: PointerEvent) => {
       pointed.current = event.type === "pointerenter";
+      askIfMore();
       if (pointed.current) return;
       leftAt.current = Date.now();
+      staysOn.current = false;
       laterWait.current = LATER_MS;
       if (laterHeld.current) setLater(LATER_MS);
       if (stirred.current) stir();
       laterHeld.current = stirred.current = false;
     },
-    [stir],
+    [stir, askIfMore],
   );
   // #34653: how it is drawn is read while it loads only once it was clicked,
   // and at rest only where its copy does not say it yet: it takes the page some
@@ -7088,6 +7112,17 @@ function CanvasPageCard({
     }, later);
     return () => clearTimeout(timer);
   }, [later, moving]);
+  useEffect(() => {
+    if (question === null || moving) return;
+    const timer = setTimeout(
+      () => {
+        if (memory.restCheck.question !== question) return;
+        frameRef.current?.contentWindow?.postMessage(planLook(question), "*");
+      },
+      staysOn.current ? REST_ASK_MS : REST_ASK_SOON_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [question, moving, memory]);
   /** #33435: the person pressed in this frame: what it draws from then on may
    *  be its answer, however late. */
   const pressed = useRef(false);
@@ -7216,7 +7251,8 @@ function CanvasPageCard({
   sourceRef.current = source;
   useEffect(() => {
     if (hasPageHtml(htmlRef.current))
-      memory.typedCheck.htmlIs(() => sizedHtmlKey(htmlRef.current));
+      for (const check of [memory.typedCheck, memory.restCheck])
+        check.htmlIs(() => sizedHtmlKey(htmlRef.current));
   }, [source, memory]);
   // The HTML its frame's bridge was started with. A `srcdoc` frame takes new
   // HTML in place, so what it says of its fields is of that one only
@@ -7243,6 +7279,7 @@ function CanvasPageCard({
     // The person types on: the frame's fields are no longer what it held.
     onGive: (before) => {
       memory.typedCheck.cancel();
+      memory.restCheck.cancel();
       // Typed after a click that was given up: the page answers it unseen.
       if (before && !showing) sentUnseen.current = true;
     },
@@ -7386,6 +7423,7 @@ function CanvasPageCard({
     interactedRef.current = true;
     usedRef.current = true;
     memory.typedCheck.cancel();
+    memory.restCheck.cancel();
     pressed.current = true;
     wanted();
     setAwaitTap(tap.step);
@@ -7598,6 +7636,7 @@ function CanvasPageCard({
       // #22712), not the canvas's.
       if (!message || message.type === "key" || message.type === "dblclick")
         return;
+      heardFrame.current = frame;
       if (
         message.type === "proxy-ready" ||
         message.type === "proxy-sync" ||
@@ -7611,6 +7650,7 @@ function CanvasPageCard({
         interactedRef.current = true;
         lastUseRef.current = Date.now();
         memory.typedCheck.cancel();
+        memory.restCheck.cancel();
         proxyRef.current.frameUsed();
         return;
       }
@@ -7641,6 +7681,7 @@ function CanvasPageCard({
           }
         }
         changedRef.current = message.changed;
+        if (message.changed) memory.restCheck.cancel();
         onFrameChangedRef.current?.(pressId, message.changed);
         return;
       }
@@ -7661,6 +7702,7 @@ function CanvasPageCard({
         interactedRef.current = true;
         lastUseRef.current = Date.now();
         pressed.current = true;
+        memory.restCheck.cancel();
         proxyRef.current.frameUsed();
         if (message.type === "press") {
           setKeyRing(null);
@@ -7678,6 +7720,11 @@ function CanvasPageCard({
           memory.typedCheck.cancel();
           releaseFloor();
         }
+        return;
+      }
+      if (message.type === "looked") {
+        memory.restCheck.answered(message, leastWidthRef.current);
+        askIfMore();
         return;
       }
       if (message.type === "later") {
@@ -7700,6 +7747,8 @@ function CanvasPageCard({
       }
       if (message.type === "scrolled") {
         if (!engineRef.current || bakingRef.current) return;
+        // What a page brings as it is scrolled is the person's doing.
+        memory.restCheck.cancel();
         giveScroll(false);
         if (unusedFrame) unusedFrame.current = null;
         const y = clipOwnsScroll.current ? ownScroll().y : message.scroll.y;
@@ -7793,6 +7842,12 @@ function CanvasPageCard({
             settled: message.settled === true,
             length: message.html.length,
           });
+          memory.restCheck.said(
+            message,
+            leastWidthRef.current,
+            pointed.current,
+          );
+          askIfMore();
           const scriptOnly =
             hasPageHtml(sourceHtml) && scriptOnlyOf(sourceHtml);
           // #33435: nor does its HTML stand for a page still not drawn (an
@@ -7873,6 +7928,7 @@ function CanvasPageCard({
           if (shownRef.current) {
             usedRef.current = true;
             memory.typedCheck.cancel();
+            memory.restCheck.cancel();
           }
           proxyRef.current.frameUsed();
           onFrameFocusRef.current?.(pressId, true, message.typing);
@@ -8000,7 +8056,11 @@ function CanvasPageCard({
           return;
         // A scroll area in the page has this gesture (#15779): the page
         // scrolls itself, the canvas stays. (A pinch is never a page's.)
-        if (message.owner === "page" && !zoom) return;
+        if (message.owner === "page" && !zoom) {
+          // (A page hears no scroll in a component of its own.)
+          memory.restCheck.cancel();
+          return;
+        }
         onWheel({
           deltaX: message.deltaX,
           deltaY: message.deltaY,
@@ -8107,6 +8167,19 @@ function CanvasPageCard({
         if (frame && engineRef.current)
           memory.typedCheck.frameStarts(() => sizedHtmlKey(htmlRef.current));
         else memory.typedCheck.cancel();
+        if (
+          frame &&
+          frame !== heardFrame.current &&
+          engineRef.current &&
+          !bakingRef.current
+        )
+          memory.restCheck.frameStarts(
+            fieldsHeld(memory, htmlRef.current) ? null : copyRef.current,
+            leastWidthRef.current,
+            () => sizedHtmlKey(htmlRef.current),
+          );
+        else memory.restCheck.frameGoes();
+        setQuestion(null);
         dropSentTaps();
         sentTap.current = null;
         clipOwnsScroll.current = false;
@@ -8128,6 +8201,7 @@ function CanvasPageCard({
           frame?.addEventListener(type, onFramePointer);
         pointed.current = laterHeld.current = stirred.current = false;
         leftAt.current = -Infinity;
+        staysOn.current = false;
         pressed.current = typedIn.current = false;
         loadRef.current = nextLoad();
         laterWait.current = LATER_MS;

@@ -57,6 +57,7 @@ const {
   PLAN_PAGE_MAX_HEIGHT,
   parsePlanBridgeMessage,
   planCapture,
+  planLook,
   planReplayTap,
   planRestore,
 } = await loadCanvas();
@@ -2261,6 +2262,67 @@ test("a page that changes long after it settled says so once, and its DOM when a
   assert.equal(said("cp-plan-dom-snapshot").at(-1).animationFree, true);
   mutate();
   assert.equal(said("cp-plan-later").length, 2);
+});
+
+test("a page asked how much is seen of it says that and the number back, and its DOM as if it was not asked (#36475)", () => {
+  /** What a page says that changes after it settled, and is asked for its DOM. */
+  const said = (...questions) => {
+    let now = 0;
+    let mutate;
+    const bridge = runTwinBridge({
+      now: () => now,
+      MutationObserver: class {
+        constructor(changed) {
+          mutate = changed;
+        }
+        observe() {}
+      },
+    });
+    const ask = () =>
+      questions.forEach((question) => bridge.hear(planLook(question)));
+    // Before it is asked for its DOM it has nothing to be compared with.
+    ask();
+    bridge.hear(planCapture(false, true));
+    bridge.runTimers();
+    now = 10_000;
+    ask();
+    bridge.kitEls[1].hidden = false;
+    mutate();
+    ask();
+    mutate();
+    bridge.runTimers();
+    bridge.hear(planCapture(false, true));
+    ask();
+    bridge.hear(planCapture(false, true));
+    // (A copy's number begins at random for each page. And each page runs in a
+    // realm of its own.)
+    return JSON.parse(JSON.stringify(bridge.posted)).map(
+      ({ shot, ...message }) => parsePlanBridgeMessage(message),
+    );
+  };
+  const isLook = (message) => message?.type === "looked";
+  const asked = said(7);
+  assert.deepEqual(
+    asked.filter((each) => !isLook(each)),
+    said(),
+  );
+  const snapshots = asked.filter((each) => each?.type === "dom-snapshot");
+  assert.ok(asked.some((each) => each?.type === "later"));
+  const looks = asked.filter(isLook);
+  assert.equal(looks.length, 3);
+  for (const each of looks)
+    assert.deepEqual(each, {
+      type: "looked",
+      question: 7,
+      look: snapshots.at(-1).look,
+      chars: snapshots.at(-1).chars,
+      settled: true,
+      waiting: false,
+    });
+  const good = { type: "cp-plan-looked", question: 7, look: "1:2", chars: 3 };
+  assert.ok(parsePlanBridgeMessage(good));
+  for (const bad of [{ question: "7" }, { look: 1 }, { chars: null }])
+    assert.equal(parsePlanBridgeMessage({ ...good, ...bad }), null);
 });
 
 test("the place a page still loading is owed outlives a mouse press, moved a little or not; a key or a touch ends it (#33435)", () => {

@@ -9,6 +9,10 @@
  * nothing else is left to wait for (page-clock.mjs), but in one test: a browser
  * may run a hidden frame's timers late, so that one is in the browser's time.
  *
+ * One that a request fills rests on its loading state, and the canvas says so
+ * once a person has pointed at it (#36475); the rest of that check is in
+ * packages/ui's restCheck.test.ts.
+ *
  * Run with `node --test test/browser/canvas-late-content.test.mjs`.
  */
 import assert from "node:assert/strict";
@@ -76,6 +80,15 @@ const OWN_TIME = [
   ["a component filled after 1 s", component(1000)],
   ["one filled by a timer another set", chained],
 ];
+
+/** Filled by a request, which the test answers. */
+const requested = doc(
+  `<ul id="list"><li>Loading</li></ul><script>fetch("https://data.test/list").then((r) => r.json()).then((rows) => { document.getElementById("list").innerHTML = rows.map((each) => "<li>" + each + "</li>").join(""); });</script>`,
+);
+/** Shows more only under the pointer, and takes a moment to close. */
+const tooltip = doc(
+  `<style>body{height:200px}</style><p>Complete</p><script>const root = document.documentElement; root.onpointerenter = () => { document.body.insertAdjacentHTML("beforeend", "<p id='tip'>One more line, only under the pointer</p>"); }; root.onpointerleave = () => setTimeout(() => document.getElementById("tip").remove(), 200);</script>`,
+);
 
 const row = (designs) =>
   designs.map(([title, html, kitState], n) => ({
@@ -510,6 +523,95 @@ for (const [name, engine] of ENGINES) {
   test(`${name}: designs whose content comes late rest with it in the browser's own time (#34110)`, async () => {
     filled(OWN_TIME, await rested(engine, OWN_TIME));
   });
+
+  // In the browser's own time: whether the canvas asks before the tooltip has
+  // closed, or after, is what it is about.
+  test(`${name}: a design whose request is answered under the pointer is said to have rested on less, once the pointer has left it; one with a tooltip is not (#36475)`, () =>
+    stage(engine, { width: 1280, height: 800 }, async (canvas, page) => {
+      let answer;
+      await page.route("https://data.test/list", (route) => {
+        answer = () =>
+          route.fulfill({
+            json: ["One", "Two", "Three"],
+            headers: { "access-control-allow-origin": "*" },
+          });
+      });
+      await canvas.mount(
+        {
+          pages: row([
+            ["filled by a request", requested],
+            ["with a tooltip", tooltip],
+          ]),
+        },
+        {
+          ...CORNER,
+          theme: () =>
+            page.evaluate(() => {
+              window.__checks = [];
+              addEventListener("codepress:interaction-surface", ({ detail }) =>
+                window.__checks.push(detail),
+              );
+            }),
+        },
+      );
+      await canvas.rested("d0", "d1");
+      for (const key of ["d0", "d1"]) await canvas.letGo(key);
+      assert.equal(
+        await canvas.copy("d0", (root) => root.querySelector("li").textContent),
+        "Loading",
+      );
+
+      /** Points at a design, and leaves it once its live page says `words`. */
+      const visit = async (key, words, meanwhile) => {
+        const from = await canvas.heard();
+        const says = (text) =>
+          canvas.untilSaid(
+            text,
+            (said, given) =>
+              said.type === "dom-snapshot" &&
+              said.settled &&
+              said.key === given.key &&
+              said.html.includes(given.text),
+            { key, text },
+            from,
+          );
+        await canvas.reach(key, 90, 90);
+        await canvas.point(key, 92, 90);
+        await meanwhile?.(says);
+        await says(words);
+        await page.mouse.move(1200, 700);
+        await canvas.letGo(key);
+        return page.evaluate(() => window.__checks.splice(0));
+      };
+
+      const [began, ended, ...more] = await visit(
+        "d0",
+        "<li>Three</li>",
+        async (says) => {
+          await says("<li>Loading</li>");
+          await answer();
+        },
+      );
+      assert.deepEqual(more, []);
+      assert.equal(began.phase, "checking");
+      assert.equal(ended.signal, "rest_stale");
+      assert.equal(ended.phase, "failed");
+      const { liveMs, ...found } = ended.rest;
+      assert.ok(liveMs > 0);
+      assert.deepEqual(found, {
+        piecesAtRest: 1,
+        piecesLive: 3,
+        charsAtRest: "Loading".length,
+        charsLive: "OneTwoThree".length,
+        afterSettle: true,
+      });
+
+      const tip = await visit("d1", "only under the pointer");
+      assert.deepEqual(
+        tip.map(({ phase }) => phase),
+        ["checking", "passed"],
+      );
+    }));
 
   test(`${name}: a clock is let go 10 s after it loaded, and its place goes to the next design (#34110)`, async () => {
     const copies = await rested(
