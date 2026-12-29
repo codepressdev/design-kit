@@ -665,7 +665,10 @@ at("radios").onchange=function(){window.picked=true};at("radios").children[1].cl
           await mouse.move(area.x + 80, area.y + 30, { steps: 4 });
           await mouse.up();
         } else {
-          // Where it is drawn, once it holds still, pressed by the mouse.
+          // Where it is drawn, once it holds still, pressed by the mouse. Looked
+          // at in its frames ("raf"): a look by timer sets a timer in the design
+          // itself. The canvas waits for a design that comes to rest with one
+          // pending, and holds it for 20 s if it then loads itself again.
           const at = await until(
             frame,
             `#${id} to be there to press`,
@@ -683,6 +686,8 @@ at("radios").onchange=function(){window.picked=true};at("radios").children[1].cl
               );
             },
             id === "marked" ? "drawn" : id,
+            undefined,
+            "raf",
           );
           const [x, y] = await at.jsonValue();
           await mouse.click(box.x + x, box.y + y);
@@ -709,7 +714,14 @@ at("radios").onchange=function(){window.picked=true};at("radios").children[1].cl
           const frame = await press(canvas, "a", id);
           if (id === "field" || id === "rich") await page.keyboard.type("Ada");
           if (each === "ticking text")
-            await until(frame, "its own pick", () => window.picked === true);
+            await until(
+              frame,
+              "its own pick",
+              () => window.picked === true,
+              null,
+              undefined,
+              "raf",
+            );
           if (each === "reloaded") {
             // The call may end with the document it runs in.
             await frame
