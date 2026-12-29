@@ -10,19 +10,25 @@
  * Run with `node --test test/browser/canvas-twin-fields.test.mjs`.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { after, before, test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { before, test } from "node:test";
 
-import { chromium, webkit } from "@playwright/test";
+import { webkit } from "@playwright/test";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const scratch = mkdtempSync(
-  join(process.env.TMPDIR || tmpdir(), "design-kit-canvas-twin-fields-"),
-);
-after(() => rmSync(scratch, { recursive: true, force: true }));
+import {
+  buildPage,
+  Canvas,
+  cardOf,
+  copyOf,
+  eachOnTwo,
+  ENGINES,
+  frames,
+  gone,
+  root,
+  seen,
+  stage,
+  until,
+} from "../helpers/twin-stage.mjs";
 
 const ENTRY = `
 import { useEffect, useLayoutEffect, useState } from "react";
@@ -175,29 +181,171 @@ window.__mount = (html, options) =>
   );
 `;
 
-let pageUrl;
-before(async () => {
-  const { build } = await import("esbuild");
-  const entry = join(scratch, "entry.jsx");
-  writeFileSync(entry, ENTRY);
-  const out = await build({
-    entryPoints: [entry],
-    bundle: true,
-    write: false,
-    format: "iife",
-    jsx: "automatic",
-    define: { "process.env.NODE_ENV": '"production"' },
-    nodePaths: [join(root, "node_modules")],
-    absWorkingDir: root,
-  });
-  const css = readFileSync(join(root, "canvas/src/canvas.css"), "utf8");
-  const file = join(scratch, "index.html");
-  writeFileSync(
-    file,
-    `<!doctype html><html><head><style>html,body{margin:0;height:100%}${css}</style></head><body><div id="app"></div><script>${out.outputFiles[0].text.replace(/<\/script/gi, "<\\/script")}</script></body></html>`,
+const pair = buildPage("fields", ENTRY);
+
+/** What page `b` said (`__heard`), but for its bridge's own answers. */
+const pressed = (heard) =>
+  heard.filter((each) => each !== "replayed" && each !== "dblclick");
+
+/** Two designs, `a` above `b`, 300 × 300, their corner at 10, 10: `b` is the
+ *  one that is used, at rest until its page is shown. */
+class Pair extends Canvas {
+  /** The two drawn anew, `b` with `html`, until `b`'s still copy is there.
+   *  `options` as `Host` takes them; `fit`: left as the canvas opens, fitted
+   *  to its window, with no view asked for; `prepare` runs in the page
+   *  first. */
+  async open(html, options = {}, { y = 10, fit = false, prepare } = {}) {
+    await this.page.goto(pair.url);
+    if (prepare) await this.page.evaluate(prepare);
+    await this.page.evaluate(
+      ([given, how]) => window.__mount(given, how),
+      [html, options],
+    );
+    if (!fit) await this.view({ scale: 1, x: 10, y });
+    const at = await until(
+      this.page,
+      "b's still copy, at its size",
+      ([copy, fitted]) => {
+        const { x, y, width } =
+          document.querySelector(copy)?.getBoundingClientRect() ?? {};
+        return (fitted ? width > 0 : width === 300) && { x, y };
+      },
+      [copyOf("b"), fit],
+    );
+    this.at = await at.jsonValue();
+  }
+
+  /** By touch, `a` is live once drawn, being first in view: `b` is at rest
+   *  until it is tapped. */
+  async openTouch(html) {
+    await this.open(html);
+    await this.shown("a");
+  }
+
+  /** A place in `b`, from its corner: down, then across. */
+  place(y, x = 60) {
+    return [this.at.x + x, this.at.y + y];
+  }
+
+  click(y, x, clickCount = 1) {
+    return this.page.mouse.click(...this.place(y, x), { clickCount });
+  }
+
+  /** The pointer away from all in `b`, so that the next click is one of its
+   *  own, not the next of a series. */
+  apart() {
+    return this.page.mouse.move(...this.place(285, 5));
+  }
+
+  tap(y, x) {
+    return this.page.touchscreen.tap(...this.place(y, x));
+  }
+
+  /** The middle and the corner of what `selector` finds in `b`'s still copy,
+   *  once it is drawn there. */
+  async inCopy(selector) {
+    const at = await this.untilCopy(
+      "b",
+      `${selector} drawn`,
+      (root, query) => {
+        const { x, y, width, height } =
+          root.querySelector(query)?.getBoundingClientRect() ?? {};
+        return (
+          width > 0 &&
+          height > 0 && { x, y, middle: [x + width / 2, y + height / 2] }
+        );
+      },
+      selector,
+    );
+    return at.jsonValue();
+  }
+
+  /** Until nothing in `b`'s still copy is found by `selector`. */
+  goneInCopy(selector) {
+    return this.untilCopy(
+      "b",
+      `no ${selector}`,
+      (root, query) => !root.querySelector(query),
+      selector,
+    );
+  }
+
+  /** The frame held back (`held`) gets its page. */
+  release() {
+    return this.page.evaluate(() => window.__release());
+  }
+
+  shown(key = "b") {
+    return seen(this.page, `${cardOf(key)}[data-revealed="true"]`);
+  }
+
+  revealed(key = "b") {
+    return this.page.getAttribute(cardOf(key), "data-revealed");
+  }
+
+  /** Until `b`'s bridge has said that `times` clicks were made again. */
+  answered(times) {
+    return until(
+      this.page,
+      `${times} clicks to be answered`,
+      (least) => {
+        const all = window.__heard.filter((each) => each === "replayed");
+        return all.length >= least && all.length;
+      },
+      times,
+    );
+  }
+
+  /** The same, and no more of them than that. */
+  async answeredOnly(times) {
+    const said = await this.answered(times);
+    assert.equal(await said.jsonValue(), times, "one answer to each click");
+  }
+
+  heard() {
+    return this.page.evaluate(() => window.__heard);
+  }
+
+  /** All that `b` said up to now. */
+  async heardAll() {
+    const frame = await this.frame("b");
+    // What it said before this has been heard once this is.
+    await frame.evaluate(() => parent.postMessage({ heard: "end" }, "*"));
+    const heard = await until(
+      this.page,
+      "b's last word",
+      () => window.__heard.includes("end") && window.__heard,
+    );
+    const all = await heard.jsonValue();
+    return all.slice(0, all.indexOf("end"));
+  }
+
+  /** The pictures of slow.test, which keep a page loading: held from `hold` to
+   *  `answer`. */
+  async slow() {
+    if (this.answer) return;
+    this.answer = () => {};
+    await this.page.route("https://slow.test/**", async (route) => {
+      await this.held;
+      await route.abort();
+    });
+  }
+
+  hold() {
+    this.held = new Promise((done) => (this.answer = done));
+  }
+}
+
+/** Runs `run(on, tab)` on the two designs in a window of `width` × `height`. */
+const paired = (engine, options, run) =>
+  stage(engine, { width: 390, height: 844, ...options }, (_, tab) =>
+    run(new Pair(tab), tab),
   );
-  pageUrl = pathToFileURL(file).href;
-});
+/** Letters typed right after a click can be lost before the frame has the
+ *  focus (#34653). (WebKit never says that it has it.) */
+const focused = (frame, name) =>
+  name === "Chromium" &&
+  until(frame, "the frame to have the focus", () => document.hasFocus());
 
 /** Every element property and method the canvas reads a page with. */
 const NAMES = [
@@ -230,37 +378,26 @@ const figure = (html) =>
 const page = (body) =>
   `<!doctype html><html><head></head><body><p>Page</p>${body}</body></html>`;
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-]) {
-  test(`${name}: a form with a field named like an element's property is drawn in a still copy with its fields and no handler, in the page, a figure, nested figures and a live page's snapshot`, async () => {
-    const browser = await engine.launch();
-    try {
-      const tab = await browser.newPage();
-      await tab.goto(pageUrl);
+for (const [name, engine] of ENGINES)
+  test(`${name}: a form with a field named like an element's property is drawn in a still copy with its fields and no handler, in the page, a figure, nested figures and a live page's snapshot`, () =>
+    paired(engine, {}, async (_, tab) => {
       const places = {
         page: (html) => page(html),
         figure: (html) => page(figure(html)),
         nested: (html) => page(figure(figure(html))),
       };
-      const cases = [];
-      for (const field of NAMES)
-        for (const [place, put] of Object.entries(places))
-          for (const [as, wrap] of [
-            ["text", (html) => html],
-            ["parsed", parsedOnly],
-          ])
-            cases.push({
-              label: `${field}, ${place}, ${as}`,
-              html: put(wrap(form(field))),
-              as,
-            });
-      const live = Object.entries(places).map(([place, put]) => ({
-        label: `snapshot, ${place}`,
-        html: put(NAMES.map(form).join("")),
-      }));
-      const [seen, said] = await tab.evaluate(
+      const cases = NAMES.flatMap((field) =>
+        Object.entries(places).flatMap(([place, put]) => [
+          [`${field}, ${place}, text`, put(form(field)), false],
+          [`${field}, ${place}, parsed`, put(parsedOnly(form(field))), true],
+        ]),
+      );
+      const live = Object.entries(places).map(([place, put]) => [
+        `snapshot, ${place}`,
+        put(NAMES.map(form).join("")),
+      ]);
+      await tab.goto(pair.url);
+      const [drawn, said] = await tab.evaluate(
         async ([all, pages]) => {
           const rootOf = Object.getOwnPropertyDescriptor(
             Element.prototype,
@@ -294,163 +431,123 @@ for (const [name, engine] of [
               ]),
             };
           };
-          const snapshots = [];
-          for (const { html } of pages)
-            snapshots.push(draw(await window.__snapshot(html)));
+          const snapshots = await Promise.all(
+            pages.map(([, html]) => window.__snapshot(html)),
+          );
           return [
-            all.map(({ html }) => ({
-              first: draw(html),
-              swept: draw(html, window.__sweep),
-            })),
-            snapshots,
+            all.map(([, html]) => [draw(html), draw(html, window.__sweep)]),
+            snapshots.map((html) => draw(html)),
           ];
         },
         [cases, live],
       );
-      cases.forEach(({ label, as }, n) => {
-        for (const [by, drawn] of Object.entries(seen[n])) {
-          assert.equal(drawn.error, undefined, `${label}, ${by}`);
-          assert.equal(drawn.ran, false, `${label}, ${by}`);
-          // (The text pass writes the odd section, form and all, as text.)
-          assert.deepEqual(
-            drawn.forms,
-            as === "parsed" && by === "first" ? [] : [["style", 1]],
-            `${label}, ${by}`,
-          );
-        }
-      });
-      live.forEach(({ label }, n) => {
-        assert.equal(said[n].error, undefined, label);
-        assert.equal(said[n].ran, false, label);
+      const one = { ran: false, forms: [["style", 1]] };
+      cases.forEach(([label, , parsed], n) => {
+        const [first, swept] = drawn[n];
+        // (The text pass writes the odd section, form and all, as text.)
         assert.deepEqual(
-          said[n].forms,
-          NAMES.map(() => ["style", 1]),
-          label,
+          first,
+          parsed ? { ran: false, forms: [] } : one,
+          `${label}, first`,
         );
+        assert.deepEqual(swept, one, `${label}, swept`);
       });
-    } finally {
-      await browser.close();
-    }
-  });
-}
+      live.forEach(([label], n) =>
+        assert.deepEqual(
+          said[n],
+          { ran: false, forms: NAMES.map(() => ["style", 1]) },
+          label,
+        ),
+      );
+    }));
 
-test("WebKit touch: a search field's clear button clears it while it is typed in, in a label or not", async () => {
-  const browser = await webkit.launch();
-  try {
-    const context = await browser.newContext({
-      viewport: { width: 390, height: 844 },
-      hasTouch: true,
-    });
+test("WebKit touch: a search field's clear button clears it while it is typed in, in a label or not", () =>
+  paired(webkit, { hasTouch: true }, async (on, tab) => {
     const field =
       '<input type="search" style="display:block;width:280px;font-size:16px">';
     for (const markup of [field, `<label>${field}</label>`]) {
-      const tab = await context.newPage();
-      await tab.goto(pageUrl);
-      await tab.evaluate(
-        (html) => window.__mount(html),
+      await on.openTouch(
         `<!doctype html><html><body style="margin:0">${markup}</body></html>`,
       );
-      await tab.waitForSelector('[data-testid="plan-canvas"]');
-      await tab.evaluate(() =>
-        window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: 10 })),
-      );
-      await tab.waitForFunction(() => window.__drawn?.fit === false);
-      const copy = tab.locator(
-        '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-      );
-      await copy.waitFor();
-      await tab.waitForSelector('[data-page-key="a"][data-revealed="true"]');
-      const box = await copy.boundingBox();
-      await tab.touchscreen.tap(box.x + 60, box.y + 10);
-      await tab.waitForSelector('[data-page-key="b"][data-revealed="true"]');
-      const frame = await (await tab.$('iframe[title="b"]')).contentFrame();
+      await on.tap(10);
+      const frame = await on.live("b");
       const holds = (value) =>
-        frame.waitForFunction(
+        until(
+          frame,
+          `the field to hold "${value}"`,
           (wanted) => document.querySelector("input")?.value === wanted,
           value,
         );
       await tab.keyboard.type("abc");
       await holds("abc");
       assert.equal(
-        await copy.evaluate((twin) => twin.shadowRoot.activeElement?.localName),
+        await on.copy("b", (root) => root.activeElement?.localName),
         "input",
       );
-      await tab.touchscreen.tap(box.x + 268, box.y + 10);
+      await on.tap(10, 268);
       await holds("");
-      await tab.close();
     }
-  } finally {
-    await browser.close();
-  }
-});
+  }));
 
-test("WebKit touch: an editable region stays in its frame, where a second tap or a Tab types; a text field types at the first tap", async () => {
-  const browser = await webkit.launch();
-  try {
-    const context = await browser.newContext({
-      viewport: { width: 390, height: 844 },
-      hasTouch: true,
-    });
+test("WebKit touch: an editable region stays in its frame, where a second tap or a Tab types; a text field types at the first tap", () =>
+  paired(webkit, { hasTouch: true }, async (on, tab) => {
+    const { keyboard } = tab;
     /** The page's still copy tapped where its region (or the field `before`
      *  it) is, and its frame. (No script: the canvas would draw the page once
      *  in a hidden frame first.) */
     const tapped = async (markup, before = "", after = "") => {
-      const tab = await context.newPage();
-      await tab.goto(pageUrl);
+      await tab.goto(pair.url);
       // A Backspace typed in no field goes back: to this page still.
-      await tab.evaluate(() => window.history.pushState(null, ""));
-      await tab.evaluate(
-        (html) => window.__mount(html),
+      await on.open(
         `<!doctype html><html><head><style>body{margin:0}#ed{margin:20px;width:220px;height:60px}input,textarea{display:block;margin:20px;width:220px;height:30px;box-sizing:border-box}</style></head><body>${before}<div id="ed" contenteditable="true">${markup}</div>${after}</body></html>`,
+        {},
+        { prepare: () => window.history.pushState(null, "") },
       );
-      await tab.waitForSelector('[data-testid="plan-canvas"]');
-      await tab.evaluate(() =>
-        window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: 10 })),
-      );
-      await tab.waitForFunction(() => window.__drawn?.fit === false);
-      const copy = tab.locator(
-        '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-      );
-      await copy.waitFor();
-      // Page `a`, in view first, is live: `b` is at rest until it is tapped.
-      await tab.waitForSelector('[data-page-key="a"][data-revealed="true"]');
+      await on.shown("a");
       // Whatever is put in the copy of the region, or changed there.
-      await tab.evaluate(() => {
+      await on.copy("b", (root) => {
         window.__changes = 0;
-        const region = document
-          .querySelector('[data-page-key="b"] [data-testid="plan-canvas-twin"]')
-          .shadowRoot.querySelector("#ed");
         new MutationObserver((records) => {
           window.__changes += records.length;
-        }).observe(region, {
+        }).observe(root.querySelector("#ed"), {
           subtree: true,
           childList: true,
           characterData: true,
           attributes: true,
         });
       });
-      const box = await copy.boundingBox();
-      await tab.touchscreen.tap(box.x + 60, box.y + 40);
-      await tab.waitForSelector('[data-page-key="b"][data-revealed="true"]');
-      const frame = await (await tab.$('iframe[title="b"]')).contentFrame();
-      await frame.waitForFunction(() => document.readyState === "complete");
-      return { tab, frame };
+      await on.tap(40);
+      const frame = await on.live("b");
+      await until(
+        frame,
+        "its page to have loaded",
+        () => document.readyState === "complete",
+      );
+      return frame;
     };
     const held = (frame) =>
       frame.evaluate(() => document.getElementById("ed").innerHTML);
+    const inField = (frame, id) =>
+      until(
+        frame,
+        `the focus in #${id}`,
+        (want) => document.activeElement?.id === want,
+        id,
+      );
     /** A tap in the live page, at a point of the region. */
-    const tapRegion = async ({ tab, frame }, x, y) => {
-      const at = await tab.locator('iframe[title="b"]').boundingBox();
+    const tapRegion = async (frame, x, y) => {
+      const at = await on.boxOf('iframe[title="b"]');
       await tab.touchscreen.tap(at.x + 20 + x, at.y + 20 + y);
-      await frame.waitForFunction(() => document.activeElement?.id === "ed");
+      await inField(frame, "ed");
     };
-    const press = async (tab, ...keys) => {
-      for (const key of keys) await tab.keyboard.press(key);
+    const press = async (...keys) => {
+      for (const key of keys) await keyboard.press(key);
     };
+    const changes = () => tab.evaluate(() => window.__changes);
     /** Nothing of the region crossed: its copy is as drawn, its frame was
      *  asked for no field (it answers each time it is), and the canvas's own
      *  document has no field in focus, so no keyboard opens for one. */
-    const apart = async (tab) =>
+    const apart = async () =>
       assert.deepEqual(
         await tab.evaluate(() => {
           let at = document.activeElement;
@@ -477,119 +574,109 @@ test("WebKit touch: an editable region stays in its frame, where a second tap or
       [link, "x"],
     ]) {
       const first = await tapped(markup);
-      await apart(first.tab);
-      await press(first.tab, ...keys);
-      await apart(first.tab);
-      assert.equal(written(await held(first.frame)), written(markup));
-      await first.tab.close();
+      await apart();
+      await press(...keys);
+      await apart();
+      assert.equal(written(await held(first)), written(markup));
     }
 
     // The second tap types, and leaves the page's own markup alone.
-    const split = await tapped("Hello there");
-    await tapRegion(split, 150, 40);
-    await press(split.tab, "ArrowLeft", "ArrowLeft", "Enter", "x");
+    let frame = await tapped("Hello there");
+    await tapRegion(frame, 150, 40);
+    await press("ArrowLeft", "ArrowLeft", "Enter", "x");
     assert.equal(
-      await split.frame.evaluate(
-        () => document.getElementById("ed").textContent,
-      ),
+      await frame.evaluate(() => document.getElementById("ed").textContent),
       "Hello thexre",
     );
-    await press(split.tab, "Backspace", "Backspace");
-    assert.equal(await held(split.frame), "Hello there");
-    await apart(split.tab);
-    const joined = await tapped(lines);
-    await tapRegion(joined, 150, 50);
-    await press(joined.tab, "ArrowLeft", "ArrowLeft", "ArrowLeft", "Backspace");
-    assert.equal(await held(joined.frame), "<div>OneTwo</div>");
-    await apart(joined.tab);
-    const kept = await tapped(link);
-    await tapRegion(kept, 200, 40);
-    await kept.tab.keyboard.type("!");
-    assert.equal(await held(kept.frame), `${link}!`);
-    await apart(kept.tab);
+    await press("Backspace", "Backspace");
+    assert.equal(await held(frame), "Hello there");
+    await apart();
+    frame = await tapped(lines);
+    await tapRegion(frame, 150, 50);
+    await press("ArrowLeft", "ArrowLeft", "ArrowLeft", "Backspace");
+    assert.equal(await held(frame), "<div>OneTwo</div>");
+    await apart();
+    frame = await tapped(link);
+    await tapRegion(frame, 200, 40);
+    await keyboard.type("!");
+    assert.equal(await held(frame), `${link}!`);
+    await apart();
 
     // A text field and a textarea type at the first tap, in the canvas's own.
     for (const field of [
       '<input id="field">',
       '<textarea id="field"></textarea>',
     ]) {
-      const typed = await tapped("Region", field);
-      await typed.tab.keyboard.type("abc");
-      await typed.frame.waitForFunction(
+      frame = await tapped("Region", field);
+      await keyboard.type("abc");
+      await until(
+        frame,
+        "abc in the field",
         () => document.getElementById("field").value === "abc",
       );
-      assert.equal(
-        await typed.tab.evaluate(() => window.__said.includes("ready")),
-        true,
+      assert.ok(
+        await tab.evaluate(() => window.__said.includes("ready")),
+        `${field}: typed in the canvas's own field`,
       );
-      await typed.tab.close();
     }
 
     // Tab from a field to the next is still the canvas's own; from there to
     // the region, and on, it is the page's, which takes every key.
-    const tabbed = await tapped(
+    frame = await tapped(
       link,
       '<input id="first"><input id="second">',
       '<input id="last">',
     );
-    const { keyboard } = tabbed.tab;
-    const focused = (id) =>
-      tabbed.frame.waitForFunction(
-        (want) => document.activeElement?.id === want,
-        id,
-      );
     await keyboard.type("a");
     await keyboard.press("Tab");
     assert.equal(
-      await tabbed.tab.evaluate(
-        () =>
-          document.querySelector(
-            '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-          ).shadowRoot.activeElement?.id,
-      ),
+      await on.copy("b", (root) => root.activeElement?.id),
       "second",
     );
     await keyboard.type("b");
     await keyboard.press("Tab");
     // Letters typed before the frame has the focus are lost (#34653).
-    await focused("ed");
-    await tabbed.tab.waitForFunction(
+    await inField(frame, "ed");
+    await until(
+      tab,
+      "the frame to have the focus",
       () => document.activeElement?.tagName === "IFRAME",
     );
     await keyboard.type("xyz");
-    await tabbed.frame.waitForFunction(() =>
+    await until(frame, "xyz in the region", () =>
       document.getElementById("ed").textContent.includes("xyz"),
     );
-    assert.equal((await held(tabbed.frame)).replace("xyz", ""), link);
-    await keyboard.press("Tab");
-    await focused("last");
-    await keyboard.press("Shift+Tab");
-    await focused("ed");
-    await keyboard.press("Shift+Tab");
-    await focused("second");
+    assert.equal((await held(frame)).replace("xyz", ""), link);
+    for (const [key, id] of [
+      ["Tab", "last"],
+      ["Shift+Tab", "ed"],
+      ["Shift+Tab", "second"],
+    ]) {
+      await keyboard.press(key);
+      await inField(frame, id);
+    }
     assert.deepEqual(
-      await tabbed.frame.evaluate(() =>
+      await frame.evaluate(() =>
         ["first", "second"].map((id) => document.getElementById(id).value),
       ),
       ["a", "b"],
     );
-    assert.equal(await tabbed.tab.evaluate(() => window.__changes), 0);
+    assert.equal(await changes(), 0);
     // Back into a region from the canvas's own field.
-    const back = await tapped(
+    frame = await tapped(
       lines,
       "",
       '<input id="last" style="position:absolute;top:0;left:0">',
     );
-    await back.tab.waitForFunction(() => window.__said.includes("ready"));
-    await back.tab.keyboard.press("Shift+Tab");
-    await back.frame.waitForFunction(() => document.activeElement?.id === "ed");
-    await press(back.tab, "ArrowDown", "Home", "Backspace");
-    assert.equal(await held(back.frame), "<div>OneTwo</div>");
-    assert.equal(await back.tab.evaluate(() => window.__changes), 0);
-  } finally {
-    await browser.close();
-  }
-});
+    await until(tab, "the canvas's own field", () =>
+      window.__said.includes("ready"),
+    );
+    await keyboard.press("Shift+Tab");
+    await inField(frame, "ed");
+    await press("ArrowDown", "Home", "Backspace");
+    assert.equal(await held(frame), "<div>OneTwo</div>");
+    assert.equal(await changes(), 0);
+  }));
 
 /** A tab the button opens and closes, words, a field, a button whose menu opens
  *  over the words, and one that is an icon; it says each click and double click
@@ -620,327 +707,285 @@ const TWICE = (id) => [
   `dblclick ${id}`,
   "dblclick",
 ];
+// As in a live design, by mouse and touch, with a key and without: neither a
+// disabled button nor its page hears a mouse or a click on its words or its
+// icon, and a form is pressed whatever its fields are named.
+const OFF = ["pointerdown page", "pointerdown button"];
+const ON = ["pointerdown", "mousedown", "mouseup", "click"].map(
+  (type) => `${type} page`,
+);
+/** Where in `PRESSED`, what is heard there, and whether Shift is held. */
+const PRESSES = [
+  [40, 60, OFF],
+  [40, 160, OFF],
+  [100, 60, ON],
+].flatMap((each) => [
+  [...each, false],
+  [...each, true],
+]);
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-])
-  test(`${name}: a double click on a design at rest is two clicks and one double click in its page, however late its frame is, and the clicks beside it arrive once each, in order; two presses that are no double click, or by touch, are not (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
-      /** `b` at rest, its frame held back: `act` on it, then what its page and
-       *  its bridge said once the frame had come, and the frame. */
-      const after = async (act, mouse = true, html = CLICKED) => {
-        const context = await browser.newContext({
-          viewport: { width: 390, height: 844 },
-          hasTouch: !mouse,
-        });
-        const tab = await context.newPage();
-        await tab.goto(pageUrl);
-        await tab.evaluate(
-          ([html, options]) => window.__mount(html, options),
-          [html, { mouse, held: true }],
-        );
-        await tab.waitForSelector('[data-testid="plan-canvas"]');
-        await tab.evaluate(() =>
-          window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: 10 })),
-        );
-        await tab.waitForFunction(() => window.__drawn?.fit === false);
-        const copy = tab.locator(
-          '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-        );
-        await copy.waitFor();
-        const box = await copy.boundingBox();
-        const release = () => tab.evaluate(() => window.__release());
-        const shown = () =>
-          tab.waitForSelector('[data-page-key="b"][data-revealed="true"]');
-        await act({
-          tab,
-          release,
-          shown,
-          at: (y, x = 60) => [box.x + x, box.y + y],
-        });
-        await release();
-        await shown();
-        const frame = await (await tab.$('iframe[title="b"]')).contentFrame();
-        // All it said before this has been heard once this is.
-        await frame.evaluate(() => parent.postMessage({ heard: "end" }, "*"));
-        await tab.waitForFunction(() => window.__heard.includes("end"));
-        const heard = await tab.evaluate(() => window.__heard);
-        const open = await frame.evaluate(() =>
-          document.getElementById("tab")?.getAttribute("aria-expanded"),
-        );
-        await context.close();
-        return { heard: heard.slice(0, heard.indexOf("end")), open };
-      };
+/** What `b`'s page and its bridge say of an act on it, by mouse or by touch:
+ *  `b` at rest, its frame held back; `act` on it; then the frame comes. */
+const heardOf =
+  (mouse) =>
+  async (act, on = mouse, html = CLICKED) => {
+    // Off the designs, as before the first of them.
+    await on.page.mouse.move(-100, -100);
+    await on.open(html, { mouse: on === mouse, held: true });
+    await act(on);
+    await on.release();
+    await on.shown();
+    return on.heardAll();
+  };
 
-      // Both presses before the frame has its page: on words, and on a button,
-      // which is pressed twice as in a live design.
-      for (const [id, y] of [
-        ["words", 90],
-        ["tab", 40],
-      ])
-        assert.deepEqual(
-          await after(({ tab, at }) =>
-            tab.mouse.click(...at(y), { clickCount: 2 }),
-          ),
-          {
-            heard: TWICE(id),
-            open: "false",
-          },
-        );
-      // A third quick press is a click after it, as in a live design.
-      assert.deepEqual(
-        await after(({ tab, at }) =>
-          tab.mouse.click(...at(90), { clickCount: 3 }),
-        ),
-        {
-          heard: [...TWICE("words"), ...ONCE("words")],
-          open: "false",
-        },
-      );
-      // The frame is shown while the button is still down for the second time.
-      assert.deepEqual(
-        await after(async ({ tab, at, release, shown }) => {
-          await tab.mouse.click(...at(90));
-          await tab.mouse.down({ clickCount: 2 });
-          await release();
-          await shown();
-          await tab.mouse.up({ clickCount: 2 });
-        }),
-        {
-          heard: TWICE("words"),
-          open: "false",
-        },
-      );
-
-      /** Clicks one after another, as fast as they come. */
-      const clicks =
-        (...all) =>
-        async ({ tab, at }) => {
-          for (const [y, x, clickCount = 1] of all)
-            await tab.mouse.click(...at(y, x), { clickCount });
+for (const [name, engine] of ENGINES)
+  test(`${name}: a double click on a design at rest is two clicks and one double click in its page, however late its frame is, and the clicks beside it arrive once each, in order; two presses that are no double click, or by touch, are not (#33435)`, () =>
+    paired(engine, {}, (mouse) =>
+      paired(engine, { hasTouch: true }, async (touch) => {
+        const after = heardOf(mouse);
+        /** Clicks one after another, as fast as they come. */
+        const clicks =
+          (...all) =>
+          async (on) => {
+            for (const place of all) await on.click(...place);
+          };
+        const [TAB, WORDS, FIELD, MORE, ICON] = [
+          [40, 60],
+          [90, 60],
+          [160, 60],
+          [220, 60],
+          [220, 200],
+        ];
+        const twice = (place) => [...place, 2];
+        const { keyboard, mouse: button } = mouse.page;
+        const press = async (clickCount = 1) => {
+          await button.down({ clickCount });
+          await button.up({ clickCount });
         };
-      const [TAB, WORDS, FIELD, MORE, ICON] = [
-        [40],
-        [90],
-        [160],
-        [220],
-        [220, 200],
-      ];
-      const twice = ([y, x]) => [y, x, 2];
-      for (const [what, act, heard] of [
-        ["two places", clicks(WORDS, TAB), [...ONCE("words"), ...ONCE("tab")]],
-        [
-          "three places, the last an icon",
-          clicks(WORDS, FIELD, ICON),
-          [...ONCE("words"), ...ONCE("field"), ...ONCE("path")],
-        ],
-        [
-          "the first opens a tab: the page is not as it was, its field is",
-          clicks(TAB, FIELD, ICON),
-          [...ONCE("tab"), ...ONCE("field"), "replayed"],
-        ],
-        [
-          "a click, then a double click elsewhere, then a click",
-          clicks(FIELD, twice(WORDS), TAB),
-          [...ONCE("field"), ...TWICE("words"), ...ONCE("tab")],
-        ],
-        [
-          "the first opens a menu under the second",
-          clicks(MORE, WORDS),
-          [...ONCE("more"), "replayed"],
-        ],
-        [
-          "the second with a key held",
-          async (on) => {
-            await clicks(WORDS)(on);
-            await on.tab.keyboard.down("Shift");
-            await clicks(TAB)(on);
-            await on.tab.keyboard.up("Shift");
-          },
-          [...ONCE("words"), "click tab shift", "replayed"],
-        ],
-        [
-          "Escape with three that wait",
-          async (on) => {
-            await clicks(WORDS, TAB, WORDS)(on);
-            await on.tab.keyboard.press("Escape");
-          },
-          [],
-        ],
-        // Only WebKit has a field to type in before the frame is there.
-        ...(engine === webkit
-          ? [
-              [
-                "a field, a letter, then two clicks",
-                async (on) => {
-                  await clicks(FIELD)(on);
-                  await on.tab.keyboard.type("a");
-                  await clicks(WORDS, TAB)(on);
-                },
-                [
-                  ...ONCE("field"),
-                  "input field",
-                  ...ONCE("words"),
-                  ...ONCE("tab"),
-                ],
-              ],
-            ]
-          : []),
-      ])
-        assert.deepEqual((await after(act)).heard, heard, what);
-
-      // Two presses that are no double click.
-      const single = async (what, act, id, mouse, times = 1) =>
-        assert.deepEqual(
-          (await after(act, mouse)).heard,
-          Array.from({ length: times }, () => ONCE(id)).flat(),
-          what,
-        );
-      await single(
-        "the canvas moved between them",
-        async ({ tab, at }) => {
-          await tab.mouse.click(...at(90));
-          await tab.evaluate(() =>
-            window.__view.update((view) => ({ ...view, y: view.y + 10 })),
-          );
-          await tab.waitForFunction(
-            ([, top]) =>
-              document
-                .querySelector('[data-page-key="b"]')
-                .getBoundingClientRect().top > top,
-            at(0),
-          );
-          await tab.mouse.down({ clickCount: 2 });
-          await tab.mouse.up({ clickCount: 2 });
-        },
-        "words",
-        true,
-        2,
-      );
-      await single(
-        "a press on another design between them",
-        async ({ tab, at }) => {
-          await tab.mouse.click(...at(90));
-          await tab.mouse.click(...at(90 - 360));
-          await tab.mouse.click(...at(90));
-        },
-        "words",
-      );
-      await single(
-        "a drag between them",
-        async ({ tab, at }) => {
-          await tab.mouse.click(...at(90));
-          await tab.mouse.down();
-          await tab.mouse.move(...at(120), { steps: 3 });
-          await tab.mouse.up();
-          await tab.mouse.click(...at(90));
-        },
-        "words",
-        true,
-        2,
-      );
-      for (const [id, y] of [
-        ["tab", 40],
-        ["field", 160],
-      ])
-        await single(
-          `two taps by touch, the second on the ${id}`,
-          async ({ tab, at }) => {
-            await tab.touchscreen.tap(...at(y));
-            await tab.touchscreen.tap(...at(y));
-          },
-          id,
-          false,
-        );
-
-      // As in a live design, by mouse and touch, with a key and without: neither
-      // a disabled button nor its page hears a mouse or a click on its words or
-      // its icon, and a form is pressed whatever its fields are named.
-      const OFF = ["pointerdown page", "pointerdown button"];
-      const ON = ["pointerdown", "mousedown", "mouseup", "click"].map(
-        (type) => `${type} page`,
-      );
-      const presses = [
-        [40, 60, OFF],
-        [40, 160, OFF],
-        [100, 60, ON],
-      ].flatMap((each) => [
-        [...each, false],
-        [...each, true],
-      ]);
-      const press = async ({ tab, at }, [y, x, , shift], mouse, clickCount) => {
-        if (shift) await tab.keyboard.down("Shift");
-        if (mouse) await tab.mouse.click(...at(y, x), { clickCount });
-        else await tab.touchscreen.tap(...at(y, x));
-        if (shift) await tab.keyboard.up("Shift");
-      };
-      /** What the page says of `act`, at rest or once it is live. */
-      const told = async (act, mouse, live) => {
-        const { heard } = await after(
-          async (on) => {
-            if (live) {
-              await press(on, [200, 60], mouse);
+        for (const [what, act, heard] of [
+          // Both presses before the frame has its page.
+          ["words, twice", clicks(twice(WORDS)), TWICE("words")],
+          ["a button, twice", clicks(twice(TAB)), TWICE("tab")],
+          [
+            "a third quick press is a click after it, as in a live design",
+            clicks([...WORDS, 3]),
+            [...TWICE("words"), ...ONCE("words")],
+          ],
+          [
+            "the frame is shown while the button is still down the second time",
+            async (on) => {
+              await on.click(...WORDS);
+              await button.down({ clickCount: 2 });
               await on.release();
               await on.shown();
-              await on.tab.evaluate(() => void (window.__heard.length = 0));
-            }
-            await act(on);
-            if (!live) return;
-            // A finger's click comes a while after its tap: with this one's,
-            // all of those before have.
-            await press(on, [160, 60], mouse);
-            await on.tab.waitForFunction(() => window.__heard.includes("last"));
-          },
-          mouse,
-          PRESSED,
-        );
-        if (live) assert.deepEqual(heard.splice(-5), [...ON, "last"]);
-        return heard.filter((each) => each !== "replayed");
-      };
-      for (const live of [true, false]) {
-        // A mouse's clicks are all made; by touch, the last.
-        assert.deepEqual(
-          await told(
-            async (on) => {
-              for (const each of presses) await press(on, each, true);
-              for (const each of [presses[0], presses[4]])
-                await press(on, each, true, 2);
+              await button.up({ clickCount: 2 });
             },
-            true,
-            live,
-          ),
-          [
-            ...presses.flatMap(([, , heard]) => heard),
-            ...[OFF, OFF, ON, ON, "dblclick page", "dblclick"].flat(),
+            TWICE("words"),
           ],
-          live ? "live" : "at rest",
-        );
-        for (const each of presses)
+          [
+            "two places",
+            clicks(WORDS, TAB),
+            [...ONCE("words"), ...ONCE("tab")],
+          ],
+          [
+            "three places, the last an icon",
+            clicks(WORDS, FIELD, ICON),
+            [...ONCE("words"), ...ONCE("field"), ...ONCE("path")],
+          ],
+          [
+            "the first opens a tab: the page is not as it was, its field is",
+            clicks(TAB, FIELD, ICON),
+            [...ONCE("tab"), ...ONCE("field"), "replayed"],
+          ],
+          [
+            "a click, then a double click elsewhere, then a click",
+            clicks(FIELD, twice(WORDS), TAB),
+            [...ONCE("field"), ...TWICE("words"), ...ONCE("tab")],
+          ],
+          [
+            "the first opens a menu under the second",
+            clicks(MORE, WORDS),
+            [...ONCE("more"), "replayed"],
+          ],
+          [
+            "the second with a key held",
+            async (on) => {
+              await on.click(...WORDS);
+              await keyboard.down("Shift");
+              await on.click(...TAB);
+              await keyboard.up("Shift");
+            },
+            [...ONCE("words"), "click tab shift", "replayed"],
+          ],
+          [
+            "Escape with three that wait",
+            async (on) => {
+              await clicks(WORDS, TAB, WORDS)(on);
+              await keyboard.press("Escape");
+            },
+            [],
+          ],
+          // Only WebKit has a field to type in before the frame is there.
+          ...(engine === webkit
+            ? [
+                [
+                  "a field, a letter, then two clicks",
+                  async (on) => {
+                    await on.click(...FIELD);
+                    await keyboard.type("a");
+                    await clicks(WORDS, TAB)(on);
+                  },
+                  [
+                    ...ONCE("field"),
+                    "input field",
+                    ...ONCE("words"),
+                    ...ONCE("tab"),
+                  ],
+                ],
+              ]
+            : []),
+          // Two presses that are no double click.
+          [
+            "the canvas moved between them",
+            async (on) => {
+              await on.click(...WORDS);
+              await on.page.evaluate(() =>
+                window.__view.update((view) => ({ ...view, y: view.y + 10 })),
+              );
+              await until(
+                on.page,
+                "the canvas to move",
+                ([card, top]) =>
+                  document.querySelector(card).getBoundingClientRect().top >
+                  top,
+                [cardOf("b"), on.at.y],
+              );
+              await press(2);
+            },
+            [...ONCE("words"), ...ONCE("words")],
+          ],
+          [
+            "a press on another design between them",
+            clicks(WORDS, [WORDS[0] - 360, 60], WORDS),
+            ONCE("words"),
+          ],
+          [
+            "a drag between them",
+            async (on) => {
+              await on.click(...WORDS);
+              await button.down();
+              await button.move(...on.place(120), { steps: 3 });
+              await button.up();
+              await on.click(...WORDS);
+            },
+            [...ONCE("words"), ...ONCE("words")],
+          ],
+        ]) {
+          assert.deepEqual(await after(act), heard, what);
+          // Pressed twice, as in a live design: open, and closed again.
+          if (what === "a button, twice")
+            assert.equal(
+              await (
+                await mouse.frame("b")
+              ).getAttribute("#tab", "aria-expanded"),
+              "false",
+              what,
+            );
+        }
+        for (const [id, place] of [
+          ["tab", TAB],
+          ["field", FIELD],
+        ])
           assert.deepEqual(
-            await told((on) => press(on, each, false), false, live),
-            each[2],
-            `by touch at ${each}, ${live ? "live" : "at rest"}`,
+            await after(async (on) => {
+              await on.tap(...place);
+              await on.tap(...place);
+            }, touch),
+            ONCE(id),
+            `two taps by touch, the second on the ${id}`,
           );
-      }
-    } finally {
-      await browser.close();
-    }
-  });
+      }),
+    ));
+
+for (const [name, engine] of ENGINES)
+  test(`${name}: a press on a disabled button or in a disabled form of a design at rest says in its page what it says live, by mouse or touch, with Shift or not, once or twice (#33435)`, () =>
+    paired(engine, {}, (mouse) =>
+      paired(engine, { hasTouch: true }, async (touch) => {
+        const after = heardOf(mouse);
+        const pressAt = async (on, [y, x, , shift], clickCount) => {
+          if (shift) await on.page.keyboard.down("Shift");
+          if (on === mouse) await on.click(y, x, clickCount);
+          else await on.tap(y, x);
+          if (shift) await on.page.keyboard.up("Shift");
+        };
+        /** What the page says of `act`, at rest or once it is live. */
+        const told = async (act, on, live) => {
+          const heard = await after(
+            async () => {
+              if (live) {
+                await pressAt(on, [200, 60]);
+                await on.release();
+                await on.shown();
+                await on.page.evaluate(() => void (window.__heard.length = 0));
+              }
+              await act();
+              if (!live) return;
+              // A finger's click comes a while after its tap: with this one's,
+              // all of those before have.
+              await pressAt(on, [160, 60]);
+              await until(on.page, "the last press", () =>
+                window.__heard.includes("last"),
+              );
+            },
+            on,
+            PRESSED,
+          );
+          if (live) assert.deepEqual(heard.splice(-5), [...ON, "last"]);
+          return heard.filter((each) => each !== "replayed");
+        };
+        for (const live of [true, false]) {
+          const how = live ? "live" : "at rest";
+          // A mouse's clicks are all made; by touch, the last.
+          assert.deepEqual(
+            await told(
+              async () => {
+                for (const each of PRESSES) await pressAt(mouse, each);
+                for (const each of [PRESSES[0], PRESSES[4]])
+                  await pressAt(mouse, each, 2);
+              },
+              mouse,
+              live,
+            ),
+            [
+              ...PRESSES.flatMap(([, , heard]) => heard),
+              ...[OFF, OFF, ON, ON, "dblclick page", "dblclick"].flat(),
+            ],
+            how,
+          );
+          for (const each of PRESSES)
+            assert.deepEqual(
+              await told(() => pressAt(touch, each), touch, live),
+              each[2],
+              `by touch at ${each}, ${how}`,
+            );
+        }
+      }),
+    ));
 
 /** A field, a region and a button, each of which hears its clicks. */
 const WRITTEN = `<!doctype html><html><head><style>body{margin:0}input,div,button{display:block;position:absolute;left:20px;width:200px;height:40px;margin:0;box-sizing:border-box}input{top:20px}div{top:80px}button{top:140px}</style></head><body><input id="field"><div id="region" contenteditable></div><button id="button">Go</button><script>
 addEventListener("click", function (event) { parent.postMessage({ heard: event.target.id }, "*"); }, true);
 </script></body></html>`;
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-])
-  test(`${name}: a click in a design at rest takes the focus from a box around the canvas; made once the person is back in the box, it leaves it there (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
+for (const [name, engine] of ENGINES)
+  test(`${name}: a click in a design at rest takes the focus from a box around the canvas; made once the person is back in the box, it leaves it there (#33435)`, () =>
+    paired(engine, {}, async (on, tab) => {
+      const box = () => {
+        const input = document.createElement("input");
+        input.id = "box";
+        input.style.cssText = "position:fixed;bottom:0;right:0;z-index:9999";
+        document.body.append(input);
+      };
       for (const [id, y] of [
         ["field", 40],
         ["region", 100],
@@ -948,45 +993,18 @@ for (const [name, engine] of [
       ])
         for (const back of [false, true]) {
           const what = `${id}${back ? ", then the box again" : ""}`;
-          const tab = await browser.newPage({
-            viewport: { width: 390, height: 844 },
-          });
-          await tab.goto(pageUrl);
-          await tab.evaluate(
-            ([html, options]) => window.__mount(html, options),
-            [WRITTEN, { mouse: true, held: true }],
-          );
-          await tab.waitForSelector('[data-testid="plan-canvas"]');
-          await tab.evaluate(() => {
-            window.__view.update(() => ({
-              fit: false,
-              scale: 1,
-              x: 10,
-              y: 10,
-            }));
-            const box = document.createElement("input");
-            box.id = "box";
-            box.style.cssText = "position:fixed;bottom:0;right:0;z-index:9999";
-            document.body.append(box);
-          });
-          await tab.waitForFunction(() => window.__drawn?.fit === false);
-          const copy = tab.locator(
-            '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-          );
-          await copy.waitFor();
-          const at = await copy.boundingBox();
+          await on.open(WRITTEN, { mouse: true, held: true }, { prepare: box });
           await tab.click("#box");
           await tab.keyboard.type("one");
-          await tab.mouse.click(at.x + 60, at.y + y);
+          await on.click(y);
           if (back) await tab.click("#box");
-          await tab.evaluate(() => window.__release());
-          await tab.waitForFunction(() => window.__heard.includes("replayed"));
-          await tab.waitForSelector(
-            '[data-page-key="b"][data-revealed="true"]',
-          );
+          await on.release();
+          await on.answered(1);
+          const frame = await on.live("b");
           await tab.keyboard.type("two");
-          const frame = await (await tab.$('iframe[title="b"]')).contentFrame();
-          await frame.waitForFunction(
+          await until(
+            frame,
+            `${what}: what is typed`,
             ([words, late]) => {
               const typed =
                 document.getElementById("field").value +
@@ -1000,42 +1018,27 @@ for (const [name, engine] of [
               id === "region" && name === "WebKit",
             ],
           );
-          assert.equal(
-            await tab.inputValue("#box"),
-            back ? "onetwo" : "one",
-            what,
-          );
           assert.deepEqual(
-            await tab.evaluate(() => window.__heard),
-            [id, "replayed"],
+            [await tab.inputValue("#box"), await on.heard()],
+            [back ? "onetwo" : "one", [id, "replayed"]],
             what,
           );
-          await tab.close();
         }
-    } finally {
-      await browser.close();
-    }
-  });
+    }));
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-])
-  test(`${name}: what is typed while a click waits on a field or an editable region of a design at rest neither opens Edit nor moves the canvas; after a click beside them, or once it is dropped, E opens Edit once (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
-      const tab = await browser.newPage({
-        viewport: { width: 390, height: 400 },
-      });
-      await tab.goto(pageUrl);
-      await tab.evaluate(
-        ([html, options]) => window.__mount(html, options),
-        [WRITTEN, { mouse: true, held: true }],
+for (const [name, engine] of ENGINES)
+  test(`${name}: what is typed while a click waits on a field or an editable region of a design at rest neither opens Edit nor moves the canvas; after a click beside them, or once it is dropped, E opens Edit once (#33435)`, () =>
+    paired(engine, { height: 400 }, async (on, tab) => {
+      await on.open(
+        WRITTEN,
+        { mouse: true, held: true },
+        {
+          y: -300,
+        },
       );
-      await tab.waitForSelector('[data-testid="plan-canvas"]');
       await tab.evaluate(() => {
-        window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: -300 }));
-        // As the host's own E (`usePlanEdit`).
+        // As the host's own E (`usePlanEdit`), which hears a key after the
+        // canvas has.
         window.__edits = 0;
         window.addEventListener("keydown", (event) => {
           const at = event.composedPath()[0];
@@ -1044,57 +1047,34 @@ for (const [name, engine] of [
             window.__edits += 1;
         });
       });
-      await tab.waitForFunction(() => window.__drawn?.fit === false);
-      const copy = tab.locator(
-        '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-      );
-      await copy.waitFor();
-      // The view is drawn, but may still settle on it.
-      await tab.waitForFunction(
-        () =>
-          document
-            .querySelector(
-              '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-            )
-            .getBoundingClientRect().width === 300,
-      );
       // The view, and not the box: Chromium draws a view come to rest a hair off
       // for two frames (`useTransformNudge`).
-      const place = () => tab.evaluate(() => JSON.stringify(window.__drawn));
-      const edits = () => tab.evaluate(() => window.__edits);
-      const at = await copy.boundingBox();
-      const stood = await place();
+      const stands = () =>
+        tab.evaluate(() => [window.__edits, JSON.stringify(window.__drawn)]);
+      const [, stood] = await stands();
       let opened = 0;
       for (const [id, y] of [
         ["field", 40],
         ["region", 100],
       ]) {
-        await tab.mouse.click(at.x + 60, at.y + y);
+        await on.click(y);
         await tab.keyboard.type("hello there");
         for (const key of ["ArrowDown", "PageDown", "End", "Delete"])
           await tab.keyboard.press(key);
-        await tab.evaluate(
-          () => new Promise((done) => requestAnimationFrame(() => done())),
-        );
-        assert.equal(await edits(), opened, id);
-        assert.equal(await place(), stood, id);
+        await frames(tab, 1);
+        assert.deepEqual(await stands(), [opened, stood], id);
         await tab.keyboard.press("Escape");
         await tab.keyboard.press("e");
-        assert.equal(await edits(), (opened += 1), `${id}, dropped`);
+        opened += 1;
+        assert.equal((await stands())[0], opened, `${id}, dropped`);
       }
-      await tab.mouse.click(at.x + 60, at.y + 160);
+      await on.click(160);
       await tab.keyboard.press("e");
-      assert.equal(await edits(), opened + 1, "button");
-      await tab.evaluate(() => window.__release());
-      await tab.waitForFunction(() => window.__heard.includes("replayed"));
-      assert.deepEqual(await tab.evaluate(() => window.__heard), [
-        "button",
-        "replayed",
-      ]);
-    } finally {
-      await browser.close();
-    }
-  });
+      assert.equal((await stands())[0], opened + 1, "button");
+      await on.release();
+      await on.answered(1);
+      assert.deepEqual(await on.heard(), ["button", "replayed"]);
+    }));
 
 const PIXEL =
   "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
@@ -1117,44 +1097,26 @@ addEventListener("message", function (event) {
 </script></body></html>`,
 );
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-])
-  test(`${name}: a finished copy the pointer comes back to stays until its page has loaded again, and as it was when left before that (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
-      await Promise.all(
-        LATE.map(async (late) => {
-          const tab = await browser.newPage({
-            viewport: { width: 390, height: 844 },
-          });
-          await tab.goto(pageUrl);
-          await tab.evaluate(
-            ([html, options]) => window.__mount(html, options),
-            [late, { mouse: true, pool: 1 }],
-          );
-          await tab.waitForSelector('[data-testid="plan-canvas"]');
-          await tab.evaluate(() =>
-            window.__view.update(() => ({
-              fit: false,
-              scale: 1,
-              x: 10,
-              y: 10,
-            })),
-          );
-          await tab.waitForFunction(() => window.__drawn?.fit === false);
+for (const [name, engine] of ENGINES)
+  test(`${name}: a finished copy the pointer comes back to stays until its page has loaded again, and as it was when left before that (#33435)`, () =>
+    Promise.all(
+      LATE.map((late) =>
+        paired(engine, {}, async (on, tab) => {
+          await on.open(late, { mouse: true, pool: 1 });
           const pointAt = async (key) => {
             await tab.evaluate(() => (window.__settled = null));
-            const box = await tab
-              .locator(`[data-page-key="${key}"]`)
-              .boundingBox();
+            const box = await on.box(key);
             await tab.mouse.move(box.x + 60, box.y + 200);
             await tab.mouse.move(box.x + 64, box.y + 204);
-            await tab.waitForSelector(`iframe[title="${key}"]`);
+            await seen(tab, `iframe[title="${key}"]`);
           };
           const settled = (what) =>
-            tab.waitForFunction((want) => window.__settled === want, what);
+            until(
+              tab,
+              `b to settle ${what}`,
+              (want) => window.__settled === want,
+              what,
+            );
           const content = () =>
             tab.evaluate(() =>
               document
@@ -1163,85 +1125,53 @@ for (const [name, engine] of [
             );
           const leave = async () => {
             await pointAt("a");
-            await tab.waitForSelector('iframe[title="b"]', {
-              state: "detached",
-            });
+            await on.letGo("b");
           };
-          const drawn = () =>
-            tab.evaluate(() => {
-              const page = document.querySelector('[data-page-key="b"]');
-              return {
-                live: page.dataset.revealed === "true",
-                copy: page
-                  .querySelector('[data-testid="plan-canvas-twin"]')
-                  ?.shadowRoot.querySelector("#words")
-                  .innerHTML.includes("Order 1"),
-              };
-            });
+          const finishedCopy = async (when) =>
+            assert.deepEqual(
+              [
+                await on.revealed(),
+                await on.copy("b", (root) =>
+                  root.querySelector("#words").innerHTML.includes("Order 1"),
+                ),
+              ],
+              ["false", true],
+              when,
+            );
 
           // Its first visit: it loads, then finishes, before the person.
           await pointAt("b");
           await settled("loading");
           // Not the hidden frame its first copy is made in, which goes.
-          await tab.waitForSelector(
-            '[data-page-key="b"][data-revealed="true"]',
-          );
+          await on.shown();
           await content();
           await settled("finished");
           await leave();
-          assert.deepEqual(await drawn(), { live: false, copy: true });
+          await finishedCopy("left once finished");
           // Back, and away again while it still loads.
           await pointAt("b");
           await settled("loading");
-          assert.deepEqual(await drawn(), { live: false, copy: true });
+          await finishedCopy("back, while it loads");
           await leave();
-          assert.deepEqual(await drawn(), { live: false, copy: true });
+          await finishedCopy("left while it loads");
           // Back until it has finished: it is live.
           await pointAt("b");
           await settled("loading");
           await content();
-          await tab.waitForSelector(
-            '[data-page-key="b"][data-revealed="true"]',
-          );
-          await tab.close();
+          await on.shown();
         }),
-      );
-    } finally {
-      await browser.close();
-    }
-  });
+      ),
+    ));
 
 const looksLike = (body) =>
   `<!doctype html><html><head><style>.off{display:none}.fade{transition:opacity 5s,visibility 5s}</style></head><body>${body}</body></html>`;
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-])
-  test(`${name}: a page looks the same however its tooltip was closed, and not as its loading screen does (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
-      const tab = await browser.newPage();
-      await tab.goto(pageUrl);
-      const looks = async (bodies) =>
-        Object.fromEntries(
-          await tab.evaluate(
-            (all) =>
-              Promise.all(
-                all.map(async ([what, html]) => [
-                  what,
-                  await window.__look(html),
-                ]),
-              ),
-            Object.entries(bodies).map(([what, body]) => [
-              what,
-              looksLike(body),
-            ]),
-          ),
-        );
+for (const [name, engine] of ENGINES)
+  test(`${name}: a page looks the same however its tooltip was closed, and not as its loading screen does (#33435)`, () =>
+    paired(engine, {}, async (_, tab) => {
       const card = (tip, attributes = "") =>
         `<div ${attributes}><button>Card</button><p>Order 1</p></div>${tip}`;
-      const same = await looks({
+      const same = {
         "never opened": card(""),
         "display:none": card('<div style="display:none">Tip</div>'),
         "visibility:hidden": card('<div style="visibility:hidden">Tip</div>'),
@@ -1262,10 +1192,8 @@ for (const [name, engine] of [
         "a fade of its visibility": card(
           '<div class="fade" id="tip">Tip</div><script>onload=function(){tip.offsetWidth;tip.style.visibility="hidden"}</script>',
         ),
-      });
-      for (const [what, look] of Object.entries(same))
-        assert.equal(look, same["never opened"], what);
-      const other = await looks({
+      };
+      const other = {
         "an open tooltip": card("<div>Tip</div>"),
         "its loading screen": "<p>Loading</p>",
         "a spinner without words": SPINNER,
@@ -1273,98 +1201,91 @@ for (const [name, engine] of [
         "a picture": `<img src="${PIXEL}" width="80" height="20">${GREY}`,
         "bars of a chart": `${GREY}${GREY.replace("20px", "60px")}`,
         "grey boxes over it": card(GREY),
-      });
-      const all = [same["never opened"], ...Object.values(other)];
-      assert.equal(new Set(all).size, all.length, JSON.stringify(other));
-    } finally {
-      await browser.close();
-    }
-  });
+      };
+      await tab.goto(pair.url);
+      const looks = await tab.evaluate(
+        async (all) =>
+          Object.fromEntries(
+            await Promise.all(
+              all.map(async ([what, html]) => [
+                what,
+                await window.__look(html),
+              ]),
+            ),
+          ),
+        Object.entries({ ...same, ...other }).map(([what, body]) => [
+          what,
+          looksLike(body),
+        ]),
+      );
+      const closed = looks["never opened"];
+      for (const what of Object.keys(same))
+        assert.equal(looks[what], closed, what);
+      const all = [closed, ...Object.keys(other).map((what) => looks[what])];
+      assert.equal(new Set(all).size, all.length, JSON.stringify(looks));
+    }));
 
 /** A card that opens a tooltip while the pointer is on it, and closes it a
  *  moment after, as component libraries do: emptied, or hidden with its words
- *  still there. */
+ *  still there. Later than the other design is live (some 440 ms), and well
+ *  within the second its frame is kept for that. */
 const HOVERED = ['tip.textContent = ""', 'tip.style.display = "none"'].map(
   (
     close,
   ) => `<!doctype html><html><body style="margin:0"><div id="card" style="height:300px">Card</div><p id="tip" style="position:absolute;top:40px"></p><script>
 var card = document.getElementById("card"), tip = document.getElementById("tip");
 card.onmouseenter = function () { tip.textContent = "Open"; tip.style.display = ""; parent.postMessage({ heard: "open" }, "*"); };
-card.onmouseleave = function () { setTimeout(function () { ${close}; }, 400); };
+card.onmouseleave = function () { setTimeout(function () { ${close}; parent.postMessage({ heard: "closed" }, "*"); }, 600); };
 </script></body></html>`,
 );
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-])
-  test(`${name}: a tooltip a design closes after the pointer went to another one is not in its still copy, and it is live as soon the next time (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
-      await Promise.all(
-        HOVERED.map(async (hovered) => {
-          const tab = await browser.newPage({
-            viewport: { width: 390, height: 844 },
-          });
-          await tab.goto(pageUrl);
-          await tab.evaluate(
-            ([html, options]) => window.__mount(html, options),
-            [hovered, { mouse: true }],
-          );
-          await tab.waitForSelector('[data-testid="plan-canvas"]');
-          await tab.evaluate(() =>
-            window.__view.update(() => ({
-              fit: false,
-              scale: 1,
-              x: 10,
-              y: 10,
-            })),
-          );
-          await tab.waitForFunction(() => window.__drawn?.fit === false);
+for (const [name, engine] of ENGINES)
+  test(`${name}: a tooltip a design closes after the pointer went to another one is not in its still copy, and it is live as soon the next time (#33435)`, () =>
+    Promise.all(
+      HOVERED.map((hovered) =>
+        paired(engine, {}, async (on, tab) => {
+          await on.open(hovered, { mouse: true });
           const pointAt = async (key) => {
-            const box = await tab
-              .locator(`[data-page-key="${key}"]`)
-              .boundingBox();
+            const box = await on.box(key);
             await tab.mouse.move(box.x + 60, box.y + 200);
             await tab.mouse.move(box.x + 64, box.y + 204);
-            await tab.waitForSelector(
-              `[data-page-key="${key}"][data-revealed="true"]`,
-              // Held behind its copy it would take ten seconds.
-              { timeout: 6000 },
-            );
+            // Held behind its copy it would take ten seconds.
+            await seen(tab, `${cardOf(key)}[data-revealed="true"]`, 6000);
             // WebKit tells the frame of a pointer that moves in it.
             await tab.mouse.move(box.x + 68, box.y + 208);
           };
           for (let visit = 1; visit <= 3; visit += 1) {
             await pointAt("b");
-            await tab.waitForFunction(
-              (times) => window.__heard.length === times,
+            await until(
+              tab,
+              `the tooltip to open, visit ${visit}`,
+              (times) =>
+                window.__heard.filter((each) => each === "open").length ===
+                times,
               visit,
             );
             await pointAt("a");
-            await tab.waitForSelector('iframe[title="b"]', {
-              state: "detached",
-            });
+            await on.letGo("b");
             assert.equal(
-              await tab.evaluate(() => {
-                const tip = document
-                  .querySelector('[data-page-key="b"]')
-                  .querySelector('[data-testid="plan-canvas-twin"]')
-                  .shadowRoot.querySelector("#tip");
+              await tab.evaluate(
+                () => window.__heard.filter((each) => each === "closed").length,
+              ),
+              visit,
+              `its frame was kept until its tooltip closed, visit ${visit}`,
+            );
+            assert.ok(
+              await on.copy("b", (root) => {
+                const tip = root.querySelector("#tip");
                 return (
                   getComputedStyle(tip).display === "none" || !tip.textContent
                 );
               }),
-              true,
+              `no tooltip in its copy, visit ${visit}`,
             );
           }
-          await tab.close();
         }),
-      );
-    } finally {
-      await browser.close();
-    }
-  });
+      ),
+    ));
 
 /** Each case's page: what `first` does to it, unseen, and what is clicked on
  *  its copy: [y, x, click count]. */
@@ -1961,6 +1882,8 @@ const LINE_CASES = TYPED_CASES.filter(([page]) =>
   [LINE_ADDED, LINE_REMOVED].includes(page),
 );
 const STAYS_CASES = TYPED_CASES.filter((each) => !LINE_CASES.includes(each));
+/** Whether a Tab is pressed among a case's clicks. */
+const withTab = ([, clicked]) => clicked.some((each) => /Tab$/.test(each));
 // The same, where the copy or the form is drawn anew, by a label and where a
 // click reaches no field.
 const REDRAWN_CASES = [
@@ -2015,16 +1938,15 @@ const REDRAWN_CASES = [
   [STAYS, ["add", "add"], ["task", null]],
 ];
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-])
-  test(`${name}: a design at rest takes a Tab only while a click on a text field in it waits (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
-      const tab = await browser.newPage({
-        viewport: { width: 600, height: 844 },
-      });
+for (const [name, engine] of ENGINES)
+  test(`${name}: a design at rest takes a Tab only while a click on a text field in it waits (#33435)`, () =>
+    paired(engine, { width: 600 }, async (on, tab) => {
+      const listen = () => {
+        window.__tabs = [];
+        window.addEventListener("keydown", (event) => {
+          if (event.key === "Tab") window.__tabs.push(!event.defaultPrevented);
+        });
+      };
       // A press before (null: none), and whether the Tab stays the browser's.
       // (In WebKit the canvas's own field takes the one after Name.)
       for (const [presses, free] of [
@@ -2035,83 +1957,44 @@ for (const [name, engine] of [
         [["name", "empty"], true],
         [["name"], false],
       ]) {
-        await tab.goto(pageUrl);
-        await tab.evaluate(
-          ([html, options]) => {
-            window.__tabs = [];
-            window.addEventListener("keydown", (event) => {
-              if (event.key === "Tab")
-                window.__tabs.push(!event.defaultPrevented);
-            });
-            window.__mount(html, options);
-          },
-          [typedForm(false, ""), { mouse: true, held: true }],
+        await on.open(
+          typedForm(false, ""),
+          { mouse: true, held: true },
+          { prepare: listen },
         );
-        await tab.waitForSelector('[data-testid="plan-canvas"]');
-        await tab.evaluate(() =>
-          window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: 10 })),
-        );
-        await tab.waitForFunction(() => window.__drawn?.fit === false);
-        const form = tab.locator(
-          '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-        );
-        await form.locator('[id="name"]').waitFor();
         for (const id of presses) {
-          const at = await form.locator(`[id="${id}"]`).boundingBox();
+          const at = await on.inCopy(`[id="${id}"]`);
           await tab.mouse.click(at.x + 20, at.y + 10);
         }
         await tab.keyboard.press("Tab");
         const tabs = await tab.evaluate(() => window.__tabs);
         assert.equal(tabs.includes(true), free, `after ${presses}`);
       }
-    } finally {
-      await browser.close();
-    }
-  });
+    }));
 
-for (const [name, engine, cases, part] of [
-  ["Chromium", chromium, STAYS_CASES, "a page that stays"],
-  ["Chromium", chromium, LINE_CASES, "a page with a line more or less"],
-  [
-    "Chromium",
-    chromium,
-    REDRAWN_CASES,
-    "a copy or form drawn anew, a label, no field",
-  ],
-  ["WebKit", webkit, STAYS_CASES, "a page that stays"],
-  ["WebKit", webkit, LINE_CASES, "a page with a line more or less"],
-  [
-    "WebKit",
-    webkit,
-    REDRAWN_CASES,
-    "a copy or form drawn anew, a label, no field",
-  ],
+for (const [part, cases] of [
+  ["a page that stays", STAYS_CASES.filter((each) => !withTab(each))],
+  ["a page that stays, a Tab among them", STAYS_CASES.filter(withTab)],
+  ["a page with a line more or less", LINE_CASES],
+  ["a copy or form drawn anew, a label, no field", REDRAWN_CASES],
 ])
-  test(`${name}: what is typed after two clicks on a design at rest goes to the field the last one reached, or to none: ${part} (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
-      const tab = await browser.newPage({
-        viewport: { width: 600, height: 844 },
-      });
-      // A page still loading, until it is let go.
-      let waiting = [];
-      await tab.route("https://slow.test/**", async (route) => {
-        if (waiting) await new Promise((done) => waiting.push(done));
-        await route.abort();
-      });
-      for (const [shape, clicked, ...where] of cases) {
-        const [goes, next] = where.map((each) =>
-          Array.isArray(each) ? each[engine === chromium ? 0 : 1] : each,
-        );
-        if (goes === "skip") continue;
-        const [line, act, starts, as = (html) => html] = shape;
-        const slow = /copy|answered/.test(clicked);
-        const what = `${clicked}: ${act || starts || "the page stays"}`;
-        waiting = [];
-        await tab.goto(pageUrl);
-        await tab.evaluate(
-          ([html, options]) => window.__mount(html, options),
-          [
+  for (const [nth, [name, engine]] of ENGINES.entries())
+    test(`${name}: what is typed after two clicks on a design at rest goes to the field the last one reached, or to none: ${part} (#33435)`, () =>
+      eachOnTwo(
+        cases,
+        (work) => paired(engine, { width: 600 }, work),
+        async (on, tab, [shape, clicked, ...where]) => {
+          const { keyboard } = tab;
+          await on.slow();
+          const [goes, next] = where.map((each) =>
+            Array.isArray(each) ? each[nth] : each,
+          );
+          if (goes === "skip") return;
+          const [line, act, starts, as = (html) => html] = shape;
+          const slow = /copy|answered/.test(clicked);
+          const what = `${clicked}: ${act || starts || "the page stays"}`;
+          on.hold();
+          await on.open(
             as(
               typedForm(
                 line,
@@ -2121,141 +2004,99 @@ for (const [name, engine, cases, part] of [
               ),
             ),
             { mouse: true, held: !slow, slow },
-          ],
-        );
-        await tab.waitForSelector('[data-testid="plan-canvas"]');
-        await tab.evaluate(() =>
-          window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: 10 })),
-        );
-        await tab.waitForFunction(() => window.__drawn?.fit === false);
-        const form = tab.locator(
-          '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-        );
-        for (const [nth, id] of clicked.entries()) {
-          if (/^(Shift\+)?Tab$|^a$/.test(id)) {
-            await tab.keyboard.press(id);
-            continue;
-          }
-          if (id === "answered") {
-            // Its clicks are made, and it is not shown: it still loads.
-            await tab.waitForFunction(
-              (made) =>
-                window.__heard.filter((each) => each === "replayed").length >=
-                made,
-              clicked.slice(0, nth).filter((each) => !/Tab$/.test(each)).length,
-            );
-            await tab.evaluate(
-              () =>
-                new Promise((done) =>
-                  requestAnimationFrame(() => requestAnimationFrame(done)),
-                ),
-            );
-            continue;
-          }
-          if (id === "copy") {
-            await form.getByText("Line", { exact: true }).waitFor();
-            // A click that waits behind one that is dropped is dropped too: the
-            // canvas has the answers of those before.
-            await tab.waitForFunction(
-              (made) =>
-                window.__heard.filter((each) => each === "replayed").length >=
-                made,
-              nth,
-            );
-            await tab.evaluate(
-              () =>
-                new Promise((done) =>
-                  requestAnimationFrame(() => requestAnimationFrame(done)),
-                ),
-            );
-            continue;
-          }
-          const [field, twice] = id.split(" ");
-          const seen = form.locator(`[id="${field}"], [data-is="${field}"]`);
-          // None at the moment its copy is drawn again.
-          let at = null;
-          while (!at) at = await seen.boundingBox();
-          // The same one again, too far off for a double click.
-          const aside = id === clicked[nth - 1] ? 50 : 20;
-          await tab.mouse.click(at.x + aside, at.y + 10, {
-            clickCount: twice ? 2 : 1,
-          });
-        }
-        assert.equal(
-          await tab
-            .locator('[data-page-key="b"]')
-            .getAttribute("data-revealed"),
-          "false",
-          `${what}, before its page is shown`,
-        );
-        await tab.evaluate(() => window.__release());
-        for (const done of waiting) done();
-        waiting = null;
-        await tab.waitForSelector('[data-page-key="b"][data-revealed="true"]');
-        const page = await (await tab.$('iframe[title="b"]')).contentFrame();
-        const filled = () =>
-          page.evaluate(
-            () =>
-              new Promise((done) =>
-                requestAnimationFrame(() =>
-                  done(
-                    [
-                      ...document.querySelectorAll("input"),
-                      ...[
-                        document
-                          .getElementById("host")
-                          .shadowRoot?.querySelector("input"),
-                      ],
-                    ]
-                      .filter((each) => each?.value.includes("q"))
-                      .map((each) => each.id || each.dataset.is),
-                  ),
-                ),
-              ),
           );
-        let found = [];
-        const type = async (letters) => {
-          for (let n = 0; n < letters && !found.length; n += 1) {
-            await tab.keyboard.type("q");
-            found = await filled();
+          for (const [at, id] of clicked.entries()) {
+            if (/^(Shift\+)?Tab$|^a$/.test(id)) {
+              await keyboard.press(id);
+            } else if (id === "answered") {
+              // Its clicks are made, and it is not shown: it still loads.
+              await on.answered(
+                clicked.slice(0, at).filter((each) => !/Tab$/.test(each))
+                  .length,
+              );
+              await frames(tab);
+            } else if (id === "copy") {
+              await on.untilCopy("b", "the line", (root) =>
+                [...root.querySelectorAll("div")].some(
+                  (each) => each.textContent.trim() === "Line",
+                ),
+              );
+              // A click that waits behind one that is dropped is dropped too:
+              // the canvas has the answers of those before.
+              await on.answered(at);
+              await frames(tab);
+            } else {
+              const [field, twice] = id.split(" ");
+              const { x, y } = await on.inCopy(
+                `[id="${field}"], [data-is="${field}"]`,
+              );
+              // The same one again, too far off for a double click.
+              const aside = id === clicked[at - 1] ? 50 : 20;
+              await tab.mouse.click(x + aside, y + 10, {
+                clickCount: twice ? 2 : 1,
+              });
+            }
           }
-        };
-        // Where they go to none, not before they could go to one. (WebKit may
-        // never give its frame the focus then.)
-        if (goes === null && engine === chromium)
-          await tab.waitForFunction(
-            () => document.activeElement?.tagName === "IFRAME",
+          assert.equal(
+            await on.revealed(),
+            "false",
+            `${what}, before its page is shown`,
           );
-        // Letters typed right after a click can be lost (#34653): until one is
-        // not. More where they go to none.
-        await type(goes && !goes.endsWith("?") ? 200 : 10);
-        if (!goes) {
-          // The canvas gives its frame the focus, which WebKit may do late: the
-          // field before is not focused again.
-          await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-          await type(10);
-        }
-        if (found.length || !goes?.endsWith("?"))
-          assert.deepEqual(found, goes ? [goes.replace("?", "")] : [], what);
-        if (next) {
-          await tab.keyboard.press("Tab");
-          for (let n = 0; n < 200 && found.length < 2; n += 1) {
-            await tab.keyboard.type("q");
-            found = await filled();
+          await on.release();
+          on.answer();
+          const frame = await on.live("b");
+          /** Types letters, one at a time, until `count` fields have one. */
+          let found = [];
+          const type = async (letters, count = 1) => {
+            for (let n = 0; n < letters && found.length < count; n += 1) {
+              await keyboard.type("q");
+              found = await frame.evaluate(async () => {
+                await new Promise((done) => requestAnimationFrame(done));
+                return [
+                  ...document.querySelectorAll("input"),
+                  document
+                    .getElementById("host")
+                    .shadowRoot?.querySelector("input"),
+                ]
+                  .filter((each) => each?.value.includes("q"))
+                  .map((each) => each.id || each.dataset.is);
+              });
+            }
+          };
+          // Where they go to none, not before they could go to one. (WebKit may
+          // never give its frame the focus then.)
+          if (goes === null && name === "Chromium")
+            await until(
+              tab,
+              "the frame to have the focus",
+              () => document.activeElement?.tagName === "IFRAME",
+            );
+          // Letters typed right after a click can be lost (#34653): until one
+          // is not. More where they go to none.
+          await type(goes && !goes.endsWith("?") ? 200 : 10);
+          if (!goes) {
+            // The canvas gives its frame the focus, which WebKit may do late:
+            // the field before is not focused again.
+            await frame.evaluate(() =>
+              window.dispatchEvent(new Event("focus")),
+            );
+            await type(10);
           }
-          assert.deepEqual(found, [goes, next], `${what}, then a Tab`);
-        }
-        assert.equal(
-          (await tab.evaluate(() => window.__heard)).includes(clicked[1]),
-          clicked[1] === "made" &&
-            [STAYS, KEEPS_CARET, KEEPS_BY_POINTER].includes(shape),
-          what,
-        );
-      }
-    } finally {
-      await browser.close();
-    }
-  });
+          if (found.length || !goes?.endsWith("?"))
+            assert.deepEqual(found, goes ? [goes.replace("?", "")] : [], what);
+          if (next) {
+            await keyboard.press("Tab");
+            await type(200, 2);
+            assert.deepEqual(found, [goes, next], `${what}, then a Tab`);
+          }
+          assert.equal(
+            (await on.heard()).includes(clicked[1]),
+            clicked[1] === "made" &&
+              [STAYS, KEEPS_CARET, KEEPS_BY_POINTER].includes(shape),
+            what,
+          );
+        },
+      ));
 
 // A form a person types in, then presses its button "go", all before the page
 // is shown. The page says which button was pressed, and what for.
@@ -2538,181 +2379,138 @@ PRESS_CASES.push(
     undefined,
   ],
 );
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-])
-  test(`${name}: a button clicked after a person typed in a field, before the design is live, is pressed whatever the text changed, and only where it is still the one they saw (#33435)`, async () => {
-    const { buildSync } = await import("esbuild");
-    const react = buildSync({
-      stdin: {
-        contents: `import { useState } from "react"; import { createRoot } from "react-dom/client";
-          function Form() { const [text, setText] = useState(""); return <><span>{text.length}/200</span><button type="button" id="go" title={text ? "" : "Write something"}>Send</button><input type="text" id="name" value={text} onChange={(event) => setText(event.target.value)} /></>; }
-          createRoot(document.querySelector("form")).render(<Form />);`,
-        loader: "jsx",
-        resolveDir: root,
-      },
-      bundle: true,
-      write: false,
-      format: "iife",
-      jsx: "automatic",
-      minify: true,
-      define: { "process.env.NODE_ENV": '"production"' },
-    }).outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
-    const browser = await engine.launch();
-    try {
-      const tab = await browser.newPage({
-        viewport: { width: 600, height: 844 },
-      });
-      let waiting = [];
-      await tab.route("https://slow.test/**", async (route) => {
-        if (waiting) await new Promise((done) => waiting.push(done));
-        await route.abort();
-      });
-      for (const [what, html, typed, made, late, press] of [
-        ...PRESS_CASES,
-        // (Its copy needs the page, so there is none before that.)
-        [
-          "React draws a counter and its title",
-          pressedForm("").replace(
-            "</body>",
-            () => `<script>${react}</script></body>`,
-          ),
-          HELLO,
-          "go Send",
-        ],
-      ]) {
-        waiting = [];
-        await tab.goto(pageUrl);
-        await tab.evaluate(
-          ([html, options]) => window.__mount(html, options),
-          [
-            late
-              ? html
-              : html.replace(
-                  "<script>",
-                  '<img alt="" src="https://slow.test/a.png"><script>',
-                ),
-            { mouse: true, held: !!late, slow: !late },
-          ],
-        );
-        await tab.waitForSelector('[data-testid="plan-canvas"]');
-        await tab.evaluate(() =>
-          window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: 10 })),
-        );
-        await tab.waitForFunction(() => window.__drawn?.fit === false);
-        const copy = tab.locator(
-          '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-        );
-        const center = async (id) => {
-          let box = null;
-          while (!box) box = await copy.locator(`[id="${id}"]`).boundingBox();
-          return [box.x + box.width / 2, box.y + box.height / 2];
-        };
-        const { drag: [from, to] = [0, 0], answers = 2 } = press ?? {};
-        let place = await center("go");
-        const answered = (times) =>
-          tab.waitForFunction(
-            (times) =>
-              window.__heard.filter((each) => each === "replayed").length >=
-              times,
-            times,
-          );
-        await tab.mouse.click(...(await center("name")));
-        const page = late
-          ? null
-          : await (await tab.$('iframe[title="b"]')).contentFrame();
-        if (page) {
-          await answered(1);
-          // Letters typed right after a click can be lost (#34653).
-          await page.waitForFunction(
-            (own) => !own || document.hasFocus(),
-            engine === chromium,
-          );
-        }
-        for (const each of typed) {
-          if (each.act) await page.evaluate(each.act);
-          else if (each.until) await page.waitForFunction(each.until);
-          else if (each.gone)
-            await copy.locator(each.gone).waitFor({ state: "detached" });
-          else if (each.pan) await tab.mouse.wheel(0, each.pan);
-          else if (each.shown) {
-            const line = each.shown[engine === chromium ? 0 : 1];
-            if (line) await copy.locator(line).waitFor();
-          } else if (!each.held) await tab.keyboard.press(each);
-          if (each.pan || each.shown) place = await center("go");
-        }
-        if (page)
-          await page.waitForFunction(
-            (all) => document.getElementById("name").value.length >= all,
-            typed.includes("e") ? 2 : 1,
-          );
-        await tab.mouse.move(place[0] + from, place[1]);
-        await tab.mouse.down();
-        if (from !== to) await tab.mouse.move(place[0] + to, place[1]);
-        const { held } = typed.at(-1);
-        if (held) await copy.locator(held).waitFor({ state: "detached" });
-        await tab.mouse.up();
-        assert.equal(
-          await tab.getAttribute('[data-page-key="b"]', "data-revealed"),
-          "false",
-          `${what}, before its page is shown`,
-        );
-        if (late) await tab.evaluate(() => window.__release());
-        await answered(answers);
-        // (A press that makes no click has no answer, up to the page's showing.)
-        if (from !== to) {
-          for (const done of waiting) done();
-          await tab.waitForSelector(
-            '[data-page-key="b"][data-revealed="true"]',
-          );
-        }
-        const want = Array.isArray(made)
-          ? made[engine === chromium ? 0 : 1]
-          : made;
-        assert.deepEqual(
-          (await tab.evaluate(() => window.__heard)).filter(
-            (each) => each !== "replayed",
-          ),
-          want ? [want] : [],
-          what,
-        );
-        for (const done of waiting) done();
-        waiting = null;
-      }
-    } finally {
-      await browser.close();
-    }
+/** A form React draws, with a counter and its button's title. */
+let react = "";
+before(async () => {
+  const { build } = await import("esbuild");
+  const out = await build({
+    stdin: {
+      contents: `import { useState } from "react"; import { createRoot } from "react-dom/client";
+        function Form() { const [text, setText] = useState(""); return <><span>{text.length}/200</span><button type="button" id="go" title={text ? "" : "Write something"}>Send</button><input type="text" id="name" value={text} onChange={(event) => setText(event.target.value)} /></>; }
+        createRoot(document.querySelector("form")).render(<Form />);`,
+      loader: "jsx",
+      resolveDir: root,
+    },
+    bundle: true,
+    write: false,
+    format: "iife",
+    jsx: "automatic",
+    minify: true,
+    define: { "process.env.NODE_ENV": '"production"' },
   });
+  react = out.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
+});
+/** The same page, loading for as long as its picture is held. */
+const loading = (html) =>
+  html.replace(
+    "<script>",
+    '<img alt="" src="https://slow.test/a.png"><script>',
+  );
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-])
-  test(`${name}: a click on a second field, with no time between down and up, takes the typing while the page still loads (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
-      const tab = await browser.newPage({
-        viewport: { width: 600, height: 844 },
-      });
-      const waiting = [];
-      await tab.route("https://slow.test/**", async (route) => {
-        await new Promise((done) => waiting.push(done));
-        await route.abort();
-      });
-      await tab.goto(pageUrl);
-      await tab.evaluate(
-        (html) => window.__mount(html, { mouse: true, slow: true }),
-        pressedForm('<input type="text" id="phone">').replace(
-          "<script>",
-          '<img alt="" src="https://slow.test/a.png"><script>',
-        ),
+/** Which button a case of PRESS_CASES has pressed in an engine, if any. */
+const madeIn = (nth, made) => (Array.isArray(made) ? made[nth] : made);
+
+for (const [nth, engineOf] of ENGINES.entries())
+  for (const [isPressed, what] of [
+    [true, "is pressed whatever the text changed"],
+    [false, "is not pressed where it is no longer the one they saw"],
+  ])
+    test(`${engineOf[0]}: a button clicked after a person typed in a field, before the design is live, ${what} (#33435)`, () => {
+      const [name, engine] = engineOf;
+      return eachOnTwo(
+        [
+          ...PRESS_CASES,
+          // (Its copy needs the page, so there is none before that.)
+          [
+            "React draws a counter and its title",
+            pressedForm("").replace(
+              "</body>",
+              () => `<script>${react}</script></body>`,
+            ),
+            HELLO,
+            "go Send",
+          ],
+        ].filter(([, , , made]) => Boolean(madeIn(nth, made)) === isPressed),
+        (work) => paired(engine, { width: 600 }, work),
+        async (on, tab, [what, html, typed, made, late, press]) => {
+          const { mouse } = tab;
+          const center = async (id) => (await on.inCopy(`[id="${id}"]`)).middle;
+          await on.slow();
+          on.hold();
+          await on.open(late ? html : loading(html), {
+            mouse: true,
+            held: !!late,
+            slow: !late,
+          });
+          const { drag: [from, to] = [0, 0], answers = 2 } = press ?? {};
+          let place = await center("go");
+          await mouse.click(...(await center("name")));
+          // Its frame is there as soon as it is clicked.
+          if (!late) assert.ok(await on.page.$('iframe[title="b"]'), what);
+          const frame = late ? null : await on.frame("b");
+          if (frame) {
+            await on.answered(1);
+            await focused(frame, name);
+          }
+          for (const each of typed) {
+            if (each.act) await frame.evaluate(each.act);
+            else if (each.until)
+              await until(frame, `${what}: ${each.until}`, each.until);
+            else if (each.gone) await on.goneInCopy(each.gone);
+            else if (each.pan) await mouse.wheel(0, each.pan);
+            else if (each.shown) {
+              if (each.shown[nth]) await on.inCopy(each.shown[nth]);
+            } else if (!each.held) await tab.keyboard.press(each);
+            if (each.pan || each.shown) place = await center("go");
+          }
+          if (frame)
+            await until(
+              frame,
+              `${what}: the letters`,
+              (all) => document.getElementById("name").value.length >= all,
+              typed.includes("e") ? 2 : 1,
+            );
+          await mouse.move(place[0] + from, place[1]);
+          await mouse.down();
+          if (from !== to) await mouse.move(place[0] + to, place[1]);
+          const { held } = typed.at(-1);
+          if (held) await on.goneInCopy(held);
+          await mouse.up();
+          assert.equal(
+            await on.revealed(),
+            "false",
+            `${what}, before its page is shown`,
+          );
+          if (late) await on.release();
+          await on.answered(answers);
+          // (A press that makes no click has no answer, up to the page's showing.)
+          if (from !== to) {
+            on.answer();
+            await on.shown();
+          }
+          const want = madeIn(nth, made);
+          assert.deepEqual(
+            (await on.heard()).filter((each) => each !== "replayed"),
+            want ? [want] : [],
+            what,
+          );
+          on.answer();
+        },
       );
-      await tab.waitForSelector('[data-testid="plan-canvas"]');
-      const copy = tab.locator(
-        '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
+    });
+
+for (const [name, engine] of ENGINES)
+  test(`${name}: a click on a second field, with no time between down and up, takes the typing while the page still loads (#33435)`, () =>
+    paired(engine, { width: 600 }, async (on, tab) => {
+      await on.slow();
+      on.hold();
+      await on.open(
+        loading(pressedForm('<input type="text" id="phone">')),
+        { mouse: true, slow: true },
+        // As a canvas opens: nobody has moved or zoomed it.
+        { fit: true },
       );
-      let page = null;
+      let frame;
       for (const [nth, [id, letter]] of [
         ["name", "a"],
         ["phone", "b"],
@@ -2721,165 +2519,81 @@ for (const [name, engine] of [
         ["name", "e"],
         ["phone", "f"],
       ].entries()) {
-        let box = null;
-        while (!box) box = await copy.locator(`[id="${id}"]`).boundingBox();
-        await tab.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-        await tab.waitForFunction(
-          (times) =>
-            window.__heard.filter((each) => each === "replayed").length >=
-            times,
-          nth + 1,
-        );
-        page ??= await (await tab.$('iframe[title="b"]')).contentFrame();
-        await page.waitForFunction(
-          (own) => !own || document.hasFocus(),
-          engine === chromium,
-        );
+        await tab.mouse.click(...(await on.inCopy(`[id="${id}"]`)).middle);
+        await on.answered(nth + 1);
+        frame ??= await on.frame("b");
+        await focused(frame, name);
         await tab.keyboard.press(letter);
       }
-      for (const done of waiting) done();
-      await tab.waitForSelector('[data-page-key="b"][data-revealed="true"]');
+      on.answer();
+      await on.shown();
       await tab.keyboard.press("g");
-      const written = () =>
-        page.evaluate(() =>
+      // (Were one lost, what the fields hold says which.)
+      await until(
+        frame,
+        "the last letter",
+        () => document.getElementById("phone").value.length === 4,
+        null,
+        5000,
+      ).catch(() => {});
+      assert.deepEqual(
+        await frame.evaluate(() =>
           ["name", "phone"].map((id) =>
             [...document.getElementById(id).value].sort().join(""),
           ),
-        );
-      await page
-        .waitForFunction(
-          () => document.getElementById("phone").value.length === 4,
-          null,
-          { timeout: 5000 },
-        )
-        .catch(() => {});
-      assert.deepEqual(await written(), ["ace", "bdfg"]);
-    } finally {
-      await browser.close();
-    }
-  });
+        ),
+        ["ace", "bdfg"],
+      );
+    }));
 
-for (const [name, engine, cases, part] of [
-  ["Chromium", chromium, MOVED_CASES, "an item, look-alikes and shadow roots"],
-  [
-    "Chromium",
-    chromium,
-    CHANGED_CASES,
-    "what the click before did, and double clicks",
-  ],
-  ["WebKit", webkit, MOVED_CASES, "an item, look-alikes and shadow roots"],
-  [
-    "WebKit",
-    webkit,
-    CHANGED_CASES,
-    "what the click before did, and double clicks",
-  ],
+for (const [part, cases] of [
+  ["an item, look-alikes and shadow roots", MOVED_CASES],
+  ["what the click before did, and double clicks", CHANGED_CASES],
 ])
-  test(`${name}: a click that waits behind another is made only on what the person saw, in a page that is as it was; one that is not, and those after it, are dropped: ${part} (#33435)`, async () => {
-    const browser = await engine.launch();
-    try {
-      const tab = await browser.newPage({
-        viewport: { width: 600, height: 844 },
-      });
-      for (const [what, html, clicks, made] of cases) {
-        await tab.goto(pageUrl);
-        await tab.evaluate(
-          ([html, options]) => window.__mount(html, options),
-          [html, { mouse: true, held: true }],
-        );
-        await tab.waitForSelector('[data-testid="plan-canvas"]');
-        await tab.evaluate(() =>
-          window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: 10 })),
-        );
-        await tab.waitForFunction(() => window.__drawn?.fit === false);
-        const copy = tab.locator(
-          '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-        );
-        await copy.waitFor();
-        const box = await copy.boundingBox();
-        for (const [y, x, clickCount = 1] of clicks) {
-          // A double click of its own, not the next of a series.
-          await tab.mouse.move(box.x + 5, box.y + 285);
-          await tab.mouse.click(box.x + x, box.y + y, { clickCount });
-        }
-        await tab.evaluate(() => window.__release());
-        await tab.waitForSelector('[data-page-key="b"][data-revealed="true"]');
-        const frame = await (await tab.$('iframe[title="b"]')).contentFrame();
-        await frame.evaluate(() => parent.postMessage({ heard: "end" }, "*"));
-        await tab.waitForFunction(() => window.__heard.includes("end"));
-        const heard = await tab.evaluate(() => window.__heard);
-        assert.deepEqual(
-          heard
-            .slice(0, heard.indexOf("end"))
-            .filter((each) => each !== "replayed" && each !== "dblclick"),
-          made,
-          what,
-        );
-      }
+  for (const [name, engine] of ENGINES)
+    test(`${name}: a click that waits behind another is made only on what the person saw, in a page that is as it was; one that is not, and those after it, are dropped: ${part} (#33435)`, () =>
+      eachOnTwo(
+        cases,
+        (work) => paired(engine, { width: 600 }, work),
+        async (on, _, [what, html, clicks, made]) => {
+          await on.open(html, { mouse: true, held: true });
+          for (const place of clicks) {
+            await on.apart();
+            await on.click(...place);
+          }
+          await on.release();
+          await on.shown();
+          assert.deepEqual(pressed(await on.heardAll()), made, what);
+        },
+      ));
 
-      // A double click behind a click its page has answered, while the page is
-      // not shown yet (a picture of it still loads): its second press goes with
-      // its first.
+for (const [name, engine] of ENGINES)
+  test(`${name}: a double click behind a click its page has answered, while the page is not shown yet, is made or dropped whole: its second press goes with its first (#33435)`, () =>
+    paired(engine, { width: 600 }, async (on, tab) => {
+      const { mouse } = tab;
+      // A picture of it still loads.
       await tab.route("http://never.test/**", () => {});
       for (const [act, double, made] of [
         ['first.textContent = "Yes, delete"', FIRST, ["first"]],
         ["", KEEP, ["first", "keep", "keep", "double"]],
-      ].filter(() => cases === CHANGED_CASES)) {
-        await tab.goto(pageUrl);
-        await tab.evaluate(
-          ([html, options]) => window.__mount(html, options),
-          [
-            movedPage(
-              act,
-              '<img src="http://never.test/a.png" alt="" style="top:280px;height:1px">',
-            ),
-            { mouse: true, held: true },
-          ],
+      ]) {
+        await on.open(
+          movedPage(
+            act,
+            '<img src="http://never.test/a.png" alt="" style="top:280px;height:1px">',
+          ),
+          { mouse: true, held: true },
         );
-        await tab.waitForSelector('[data-testid="plan-canvas"]');
-        await tab.evaluate(() =>
-          window.__view.update(() => ({ fit: false, scale: 1, x: 10, y: 10 })),
-        );
-        await tab.waitForFunction(() => window.__drawn?.fit === false);
-        const copy = tab.locator(
-          '[data-page-key="b"] [data-testid="plan-canvas-twin"]',
-        );
-        await copy.waitFor();
-        const box = await copy.boundingBox();
-        const answered = (times) =>
-          tab.waitForFunction(
-            (times) =>
-              window.__heard.filter((each) => each === "replayed").length ===
-              times,
-            times,
-          );
-        await tab.mouse.click(box.x + FIRST[1], box.y + FIRST[0]);
-        await tab.evaluate(() => window.__release());
-        await answered(1);
-        await tab.mouse.move(box.x + 5, box.y + 285);
-        await tab.mouse.move(box.x + double[1], box.y + double[0]);
-        await tab.mouse.down();
-        await tab.mouse.up();
-        await answered(2);
-        assert.equal(
-          await tab.getAttribute('[data-page-key="b"]', "data-revealed"),
-          "false",
-        );
-        await tab.mouse.down({ clickCount: 2 });
-        await tab.mouse.up({ clickCount: 2 });
-        if (made.length > 1) await answered(3);
-        const frame = await (await tab.$('iframe[title="b"]')).contentFrame();
-        await frame.evaluate(() => parent.postMessage({ heard: "end" }, "*"));
-        await tab.waitForFunction(() => window.__heard.includes("end"));
-        const heard = await tab.evaluate(() => window.__heard);
-        assert.deepEqual(
-          heard
-            .slice(0, heard.indexOf("end"))
-            .filter((each) => each !== "replayed" && each !== "dblclick"),
-          made,
-        );
+        await on.click(...FIRST);
+        await on.release();
+        await on.answeredOnly(1);
+        await on.apart();
+        await on.click(...double);
+        await on.answeredOnly(2);
+        assert.equal(await on.revealed(), "false", `${made}`);
+        await mouse.down({ clickCount: 2 });
+        await mouse.up({ clickCount: 2 });
+        if (made.length > 1) await on.answeredOnly(3);
+        assert.deepEqual(pressed(await on.heardAll()), made);
       }
-    } finally {
-      await browser.close();
-    }
-  });
+    }));
