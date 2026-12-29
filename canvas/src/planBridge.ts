@@ -180,7 +180,9 @@ export const PLAN_PROXY_DRAWN = [
   "border-bottom-left-radius",
 ] as const;
 
-export const PLAN_BRIDGE_SCRIPT = `(function () {
+// The browser's own timers, whatever the page puts in their place: the ones it
+// uses itself are never taken for the page's.
+export const PLAN_BRIDGE_SCRIPT = `(function (setTimeout, clearTimeout) {
   var parent = window.parent;
   if (!parent || parent === window) return;
   // Run again in this window: its listeners may have gone, so look to them.
@@ -196,6 +198,53 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     tag.hasAttribute("data-codepress-plan-nested"));
   function post(message) {
     try { parent.postMessage(message, "*"); } catch (error) {}
+  }
+  // The page's timers that are still to come (#34110), by id: when each is
+  // due. A page that waits for one when it goes quiet is not finished. Only the
+  // calls are noted: the browser gets them as they are, and nothing is put
+  // around what they run. Null once it no longer matters.
+  var noted = nested ? null : {}, notes = 0;
+  var steady = window.performance, readSteady = steady && steady.now;
+  function ticks() { return readSteady ? readSteady.call(steady) : Date.now(); }
+  function noteTimer(id, delay) {
+    if (!noted || !id || (delay !== undefined && typeof delay !== "number" &&
+      typeof delay !== "string")) return;
+    var at = ticks();
+    if (capture.limitAt && at > capture.limitAt) { noted = null; return; }
+    // (A browser takes the delay as a 32-bit integer.)
+    noted[id] = at + Math.max(0, delay | 0);
+    if (++notes < 1000) return;
+    notes = 0;
+    for (var each in noted) if (noted[each] < at - 60000) delete noted[each];
+  }
+  function forgetTimer(id) {
+    if (!noted || (typeof id !== "number" && typeof id !== "string") ||
+      noted[id] === undefined) return;
+    delete noted[id];
+    // One less to wait for.
+    if (capture.waitTimer !== null && !awaitTimers()) quieten();
+  }
+  function noteTimers() {
+    if (!noted || typeof window.setTimeout !== "function") return;
+    // (Whatever the page puts in its place later. A proxy, so that the page
+    // sees the browser's own function when it looks at one.)
+    var call = Reflect.apply;
+    function wrap(name, after) {
+      var own = window[name];
+      if (typeof own !== "function") return;
+      window[name] = new Proxy(own, {
+        __proto__: null,
+        apply: function (target, self, given) {
+          var result = call(target, self, given);
+          try { after(result, given); } catch (error) {}
+          return result;
+        }
+      });
+    }
+    wrap("setTimeout", function (id, given) { noteTimer(id, given[1]); });
+    // Either ends a timer of the other's.
+    wrap("clearTimeout", function (_, given) { forgetTimer(given[0]); });
+    wrap("clearInterval", function (_, given) { forgetTimer(given[0]); });
   }
   var lastWidth = -1, lastHeight = -1, shrankAt = 0, growOnly = false,
     frozen = false, grows = [], queued = false;
@@ -536,7 +585,9 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     }
     // A press in a frame of this page is a press in this page.
     if (data.type === "cp-plan-pointer") {
-      if (childFrame(event.source)) post({ type: "cp-plan-pointer" });
+      if (!childFrame(event.source)) return;
+      capture.used = true;
+      post({ type: "cp-plan-pointer" });
       return;
     }
     // A mockup in a nested frame: what was typed there is in this page too.
@@ -887,7 +938,7 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     if (!done) kitShow(group, state);
     kitSay();
     // The canvas's twin of the page follows, as after a click in it.
-    used();
+    choose();
   }
   function kitReset(data) {
     var group = data.group === undefined ? null : kitName(data.group);
@@ -907,6 +958,11 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
     // The kit's own reset puts every field back too.
     if (done && !group) { byHand = []; owed = []; }
     kitSay();
+    choose();
+  }
+  // (One given as the page starts is the canvas's own.)
+  function choose() {
+    if (capture.waiting) capture.used = true;
     used();
   }
 
@@ -923,11 +979,58 @@ export const PLAN_BRIDGE_SCRIPT = `(function () {
   var SNAPSHOT_MAX = 2000000, SNAPSHOT_DEBOUNCE = 120, SNAPSHOT_MAX_WAIT = 1000;
   var capture = { armed: false, until: 0, timer: null, first: 0, last: "",
     observer: null, root: null, loaded: false, settled: false,
-    settleTimer: null, settleBy: 0, told: false, paint: "", painted: null };
+    settleTimer: null, settleBy: 0, told: false, paint: "", painted: null,
+    settleAt: 0, waiting: false, quiet: false, ran: 0, waitTimer: null,
+    limitTimer: null, limitAt: 0, used: false };
+  noteTimers();
   // Settled (#30016): loaded, then no change for SETTLE_QUIET ms (what a
   // load-time timer, fetch or mount adds is in), or SETTLE_MAX ms after load
   // whatever changes.
   var SETTLE_QUIET = 800, SETTLE_MAX = 1800;
+  // Settled while a timer of the page is still to come (#34110), it is
+  // \`waiting\`: it settles again once the last one has run, and at the latest
+  // this long after it loaded, so that a clock ends too. One due later is not
+  // waited for. Only where \`look\` is asked for: with a mouse.
+  var WAIT_MAX = 10000;
+  // Waits for the last of them, if there is one: with a timer of its own, due
+  // after it, as a browser can run them all late. (\`ran\`: those due by then
+  // have run.)
+  function awaitTimers() {
+    clearTimeout(capture.waitTimer);
+    capture.waitTimer = null;
+    var last = 0;
+    if (capture.look && noted) for (var id in noted)
+      if (noted[id] > capture.ran && noted[id] <= capture.limitAt)
+        last = Math.max(last, noted[id]);
+    if (!last) return false;
+    capture.waitTimer = setTimeout(function () {
+      capture.waitTimer = null;
+      capture.ran = last;
+      quieten();
+    }, Math.max(0, Math.ceil(last - ticks())) + 1);
+    // (A moment later, so that one due just then has run.)
+    if (capture.limitTimer === null) capture.limitTimer =
+      setTimeout(stopWaiting, Math.max(0, capture.limitAt - ticks()) + 20);
+    return true;
+  }
+  // The last one ran: what it changes is in once the page is quiet again.
+  function quieten() {
+    capture.quiet = true;
+    capture.settleBy = Date.now() + SETTLE_MAX;
+    armSettle();
+  }
+  function waited() {
+    noted = null;
+    capture.waiting = capture.quiet = false;
+    [capture.waitTimer, capture.limitTimer, capture.settleTimer].forEach(
+      function (timer) { if (timer !== null) clearTimeout(timer); });
+    capture.waitTimer = capture.limitTimer = capture.settleTimer = null;
+  }
+  function stopWaiting() {
+    var was = capture.waiting;
+    waited();
+    if (was && capture.armed) snapshotNow();
+  }
 ${PAGE_CONTROL_SCRIPT}
 ${CLICKED_ON_SCRIPT}
   var KIT_PARTS = [
@@ -1523,14 +1626,18 @@ ${CLICKED_ON_SCRIPT}
     "filter", "clipPath", "zIndex", "overflow"];
   var PLACED = ["backgroundPosition", "backgroundSize"];
   var EDGED = ["borderTopWidth", "borderRightWidth", "borderBottomWidth",
-    "borderLeftWidth", "borderTopStyle", "borderBottomStyle", "borderTopColor",
-    "borderBottomColor"];
+    "borderLeftWidth", "borderTopStyle", "borderRightStyle", "borderBottomStyle",
+    "borderLeftStyle", "borderTopColor", "borderRightColor", "borderBottomColor",
+    "borderLeftColor"];
+  var OUTLINED = ["outlineStyle", "outlineWidth", "outlineColor", "outlineOffset"];
   var CORNERS = ["borderTopLeftRadius", "borderBottomRightRadius"];
   var WRITTEN = ["color", "fontFamily", "fontSize", "fontWeight", "fontStyle",
-    "textDecorationLine", "textAlign", "lineHeight", "letterSpacing"];
+    "textDecorationLine", "textAlign", "lineHeight", "letterSpacing", "textShadow",
+    "webkitTextFillColor"];
   var FILLED = ["fill", "stroke"];
   var BESIDE = ["content", "display", "visibility", "opacity", "position", "top",
-    "left", "width", "height"].concat(PAINTED, PLACED, EDGED, CORNERS, WRITTEN);
+    "left", "width", "height"].concat(PAINTED, PLACED, EDGED, OUTLINED, CORNERS,
+    WRITTEN);
   // What is inside an SVG is drawn by its style as well as its attributes.
   var DRAWN = ["display", "visibility", "opacity", "transform", "strokeWidth",
     "strokeDasharray", "strokeDashoffset"].concat(FILLED);
@@ -1611,6 +1718,7 @@ ${CLICKED_ON_SCRIPT}
       var edged = el.clientTop || el.clientLeft || el.offsetWidth !== el.clientWidth ||
         el.offsetHeight !== el.clientHeight;
       if (edged) read(EDGED);
+      if (style.outlineStyle !== "none") read(OUTLINED);
       if (edged || !/, 0\\)$/.test(style.backgroundColor)) read(CORNERS);
       if (words || /^(svg|input|textarea|select)$/.test(name)) read(WRITTEN);
       if (name === "svg") read(FILLED);
@@ -1700,7 +1808,8 @@ ${CLICKED_ON_SCRIPT}
     var seen = null;
     if (capture.look) try {
       // "now", while it loads: it was clicked. Else once, as it comes to rest.
-      var painting = capture.settled ? !!capture.paint && !capture.painted :
+      var painting = capture.settled ?
+        !!capture.paint && !capture.painted && !capture.waiting :
         capture.paint === "now" && !capture.loaded;
       seen = look(painting);
       var as = seen.look + html;
@@ -1709,7 +1818,8 @@ ${CLICKED_ON_SCRIPT}
     } catch (error) {}
     var key = html + JSON.stringify(states) + JSON.stringify([scroll, left]) +
       fields + (seen ? seen.look + seen.paint : "") +
-      (capture.settled ? "|settled" : "") + (unlike ? "|unlike" : "");
+      (capture.settled ? "|settled" : "") + (unlike ? "|unlike" : "") +
+      (capture.waiting ? "|waiting" : "");
     noteShot(key !== capture.last);
     if (key === capture.last) return;
     capture.last = key;
@@ -1720,6 +1830,7 @@ ${CLICKED_ON_SCRIPT}
       settled: capture.settled, shot: shotBase + shotCount
     };
     if (unlike) message.unlike = true;
+    if (capture.waiting) message.waiting = true;
     if (seen) message.look = seen.look;
     if (seen && seen.paint) message.paint = seen.paint;
     if (hasFields) message.fields = JSON.parse(fields);
@@ -1759,22 +1870,33 @@ ${CLICKED_ON_SCRIPT}
     if (Date.now() < capture.until) snapshotSoon();
     // What comes later is the page's too (#33435). The canvas asks for it when
     // it holds still: a page that never rests (a clock) would say it always.
-    else if (capture.settled && !capture.told) {
+    // One that waits says it all once it has settled again; one the person used
+    // says it too, as it can be let go before, and is not loaded anew (#34110).
+    else if (capture.settled && !capture.told &&
+      (!capture.waiting || acted || saidChanged || capture.used)) {
       capture.told = true;
       post({ type: "cp-plan-later" });
     }
   }
   function armSettle() {
-    if (!capture.loaded || capture.settled) return;
+    if (!capture.loaded || (capture.settled && !capture.quiet)) return;
     if (capture.settleTimer !== null) clearTimeout(capture.settleTimer);
     var left = Math.max(0, capture.settleBy - Date.now());
-    capture.settleTimer = setTimeout(settle, Math.min(SETTLE_QUIET, left));
+    left = Math.min(SETTLE_QUIET, left);
+    // (Less what the two clocks may round away.)
+    capture.settleAt = ticks() + left - 2;
+    capture.settleTimer = setTimeout(settle, left);
   }
   function settle() {
     capture.settleTimer = null;
-    if (capture.settled) return;
+    if (capture.settled && !capture.quiet) return;
     capture.settled = true;
+    capture.quiet = false;
+    capture.ran = capture.settleAt;
     owed = [];
+    capture.waiting = awaitTimers();
+    // (Not asked yet, it may still be.)
+    if (!capture.waiting && capture.look) waited();
     if (!capture.armed) return;
     if (capture.timer !== null) clearTimeout(capture.timer);
     snapshot();
@@ -1783,6 +1905,7 @@ ${CLICKED_ON_SCRIPT}
     if (capture.loaded) return;
     capture.loaded = true;
     capture.settleBy = Date.now() + SETTLE_MAX;
+    capture.limitAt = ticks() + WAIT_MAX;
     armSettle();
   }
   function observeChanges() {
@@ -1813,6 +1936,8 @@ ${CLICKED_ON_SCRIPT}
     capture.until = Math.max(capture.until, Date.now() + (first ? 3000 : 0));
     // Asked after the page loaded: its quiet window starts now.
     if (document.readyState === "complete") markLoaded();
+    // It settled before it was asked.
+    if (capture.settled && !capture.waiting) capture.waiting = awaitTimers();
     observeChanges();
     giveBack();
     if (capture.timer !== null) clearTimeout(capture.timer);
@@ -3122,7 +3247,7 @@ ${CLICKED_ON_SCRIPT}
     });
   } catch (error) {}
   setInterval(check, 250);
-})();`;
+})(setTimeout, clearTimeout);`;
 
 /**
  * The page's root draws no scrollbar of its own, so its viewport is its box,
@@ -3451,6 +3576,9 @@ export interface PlanDomSnapshot {
   /** Settled, it shows something its still copy cannot (#33435): an embedded
    *  page, a dialog or popover a script opened, or an animation's end. */
   unlike?: boolean;
+  /** Settled, but a timer of the page is still to come (#34110): it settles
+   *  again after its last one, 10 s after it loaded at the latest. */
+  waiting?: boolean;
   /** A hash of what a person sees of it (#33435), when it was asked for: the
    *  same for two drawings that differ only in what is hidden. */
   look?: string;
@@ -4064,6 +4192,9 @@ export function parsePlanBridgeMessage(
       settled: message.settled === true,
       ...(message.unlike === true && message.settled === true
         ? { unlike: true }
+        : {}),
+      ...(message.waiting === true && message.settled === true
+        ? { waiting: true }
         : {}),
       ...(typeof message.look === "string" && message.look.length <= 32
         ? { look: message.look }

@@ -1379,6 +1379,21 @@ test("desktop: pages that show live what their copy cannot come last, near the v
   assert.deepEqual(pool({ near: GRID.map((_, i) => i > 5) }), [6, 7]);
   assert.deepEqual(pool({ unlikeMost: 2 }), [0, 1]);
   assert.deepEqual(pool({ unlikeMost: 0, recent: [3] }), [3]);
+  // Those that wait for a timer come after these (#34110), up to the same
+  // limit; one that is live already keeps its place, a new one leaves room.
+  const waits = { unlike: [7], waiting: [0, 1, 2, 3, 4, 5, 6] };
+  assert.deepEqual(pool(waits), [7, 0, 1, 2, 3, 4]);
+  assert.deepEqual(pool({ ...waits, waitingMost: 3 }), [7, 0, 1]);
+  assert.deepEqual(
+    pool({ ...waits, waitingMost: 3, stay: [4, 5, 6] }),
+    [7, 4, 5, 6],
+  );
+  assert.deepEqual(
+    pool({ ...waits, stay: [6], recent: [3] }),
+    [3, 7, 6, 0, 1, 2],
+  );
+  assert.deepEqual(pool({ ...waits, waitingMost: 0 }), [7]);
+  assert.deepEqual(pool({ ...waits, unlikeMost: 2 }), [7, 0]);
   // Pinned ones are on top; a touch screen has none.
   assert.deepEqual(
     pool({ pinned: GRID.map((_, i) => i === 19) }),
@@ -1442,6 +1457,16 @@ test("a page is looked at live when its HTML says its copy may miss something: a
   assert.equal(said({ unlike: true, settled: true }), true);
   assert.equal(said({ unlike: true }), undefined);
   assert.equal(said({ unlike: "yes", settled: true }), undefined);
+  // Nor waits for a timer before it has (#34110).
+  const waits = (message) =>
+    parsePlanBridgeMessage({
+      type: "cp-plan-dom-snapshot",
+      html: "<html></html>",
+      ...message,
+    }).waiting;
+  assert.equal(waits({ waiting: true, settled: true }), true);
+  assert.equal(waits({ waiting: true }), undefined);
+  assert.equal(waits({ waiting: "yes", settled: true }), undefined);
 });
 
 test("desktop: a page in view that nobody reached for is never live; the pointer on it, a click, the focus and a pin each make it (#33435)", () => {
@@ -1772,6 +1797,7 @@ function runTwinBridge(options = {}) {
     innerHeight: 100,
     matchMedia: () => ({ matches: options.coarse === true }),
     MutationObserver: options.MutationObserver,
+    ...options.browser,
     MouseEvent: class {
       constructor(type) {
         this.type = type;
@@ -1794,8 +1820,8 @@ function runTwinBridge(options = {}) {
   vm.runInNewContext(PLAN_BRIDGE_SCRIPT, {
     window,
     document,
-    setTimeout: (fn) => timers.push(fn),
-    clearTimeout: () => {},
+    setTimeout: options.browser?.setTimeout ?? ((fn) => timers.push(fn)),
+    clearTimeout: options.browser?.clearTimeout ?? (() => {}),
     setInterval: () => 0,
     Date: { now: options.now ?? (() => 0) },
     Math,
@@ -1850,6 +1876,354 @@ test("the bridge says its DOM settled once the page has loaded and gone quiet, e
   bridge.fire("load");
   bridge.runTimers();
   assert.equal(snapshots().length, count);
+});
+
+/** A browser's timers on a clock of its own, and a page that draws. */
+function runTimedPage(script, { look = true, readyState = "complete" } = {}) {
+  let at = 0;
+  let ids = 0;
+  let mutate = () => {};
+  const due = new Map();
+  const calls = [];
+  const start = (run, delay) => {
+    due.set(++ids, { run, at: at + Math.max(0, delay | 0) });
+    return ids;
+  };
+  const browser = {
+    performance: { now: () => at },
+    setTimeout(run, delay, ...rest) {
+      calls.push({ self: this, given: [...arguments] });
+      return start(typeof run === "string" ? run : () => run(...rest), delay);
+    },
+    clearTimeout: (id) => void due.delete(Number(id)),
+    clearInterval: (id) => void due.delete(Number(id)),
+  };
+  const bridge = runTwinBridge({
+    readyState,
+    browser,
+    now: () => at,
+    MutationObserver: class {
+      constructor(changed) {
+        mutate = changed;
+      }
+      observe() {}
+    },
+  });
+  const { window, document } = bridge;
+  const root = document.documentElement;
+  const clone = root.cloneNode();
+  let drawn = "Loading";
+  root.cloneNode = () => ({ ...clone, outerHTML: `<p>${drawn}</p>` });
+  const draw = (words) => {
+    drawn = words;
+    mutate();
+  };
+  /** Runs what is due by `until`, in the order it is due. */
+  const run = (until) => {
+    for (;;) {
+      const [next] = [...due]
+        .filter(([, timer]) => timer.at <= until)
+        .sort((a, b) => a[1].at - b[1].at || a[0] - b[0]);
+      if (!next) break;
+      due.delete(next[0]);
+      at = Math.max(at, next[1].at);
+      next[1].run();
+    }
+    at = Math.max(at, until);
+  };
+  script?.(window, draw);
+  bridge.hear(planCapture(false, look));
+  const said = () =>
+    bridge.posted
+      .filter((m) => m.type === "cp-plan-dom-snapshot")
+      .map((m) => ({
+        words: m.html.replace(/<[^>]*>/g, ""),
+        state: !m.settled ? "loading" : m.waiting ? "waiting" : "finished",
+      }));
+  return {
+    bridge,
+    calls,
+    window,
+    draw,
+    said,
+    last: () => said().at(-1),
+    to: run,
+    /** The page is busy until \`until\`: no timer runs, then all that are due. */
+    stall: (until) => {
+      at = until;
+    },
+  };
+}
+const LOADING = { words: "Loading", state: "waiting" };
+const CONTENT = { words: "Content", state: "finished" };
+
+for (const [what, script, content] of [
+  [
+    "one timer",
+    (window, draw) => window.setTimeout(() => draw("Content"), 3000),
+    3000,
+  ],
+  [
+    "a timer that sets another",
+    (window, draw) =>
+      window.setTimeout(
+        () => window.setTimeout(() => draw("Content"), 1000),
+        1000,
+      ),
+    2000,
+  ],
+  [
+    "two timers, one cancelled",
+    (window, draw) => {
+      window.setTimeout(() => draw("Content"), 3000);
+      window.clearTimeout(window.setTimeout(() => draw("Never"), 8000));
+    },
+    3000,
+  ],
+])
+  test(`a page that waits for ${what} says so when it settles, and settles again with the content (#34110)`, () => {
+    const page = runTimedPage(script);
+    page.to(content - 1);
+    assert.deepEqual(page.last(), LOADING);
+    page.to(content + 790);
+    assert.ok(page.said().every(({ state }) => state !== "finished"));
+    page.to(content + 830);
+    assert.deepEqual(page.last(), CONTENT);
+    // Once: nothing is said after it.
+    const count = page.said().length;
+    page.to(20_000);
+    assert.equal(page.said().length, count);
+  });
+
+for (const [what, script] of [
+  ["no timer", () => {}],
+  [
+    "a cancelled timer",
+    (window) => window.clearTimeout(window.setTimeout(() => {}, 3000)),
+  ],
+  [
+    "a timer cancelled as an interval",
+    (window) => window.clearInterval(window.setTimeout(() => {}, 3000)),
+  ],
+  [
+    "a timer due after the limit",
+    (window) => window.setTimeout(() => {}, 10_500),
+  ],
+  [
+    "a delay too long for a browser, which runs it at once",
+    (window) => window.setTimeout(() => {}, 2 ** 32),
+  ],
+])
+  test(`a page with ${what} is finished as soon as it settles (#34110)`, () => {
+    const page = runTimedPage(script);
+    page.to(1000);
+    assert.equal(page.last().state, "finished");
+    assert.ok(page.said().every(({ state }) => state !== "waiting"));
+  });
+
+for (const clear of ["clearTimeout", "clearInterval"])
+  test(`a page whose timer goes by ${clear} while it waits settles at once (#34110)`, () => {
+    let id;
+    const page = runTimedPage((window) => {
+      id = window.setTimeout(() => {}, 9000);
+    });
+    page.to(1500);
+    assert.deepEqual(page.last(), LOADING);
+    page.window[clear](id);
+    page.to(2400);
+    assert.equal(page.last().state, "finished");
+  });
+
+test("a clock that sets itself again is let go 10 s after it loaded, and says no more until asked (#34110)", () => {
+  let tick = 0;
+  const page = runTimedPage((window, draw) => {
+    const next = () => {
+      draw(`Tick ${(tick += 1)}`);
+      window.setTimeout(next, 1000);
+    };
+    next();
+  });
+  page.to(9990);
+  assert.equal(page.last().state, "waiting");
+  page.to(10_030);
+  assert.deepEqual(page.last(), { words: `Tick ${tick}`, state: "finished" });
+  const count = page.said().length;
+  page.to(30_000);
+  assert.equal(page.said().length, count);
+});
+
+/** The canvas's word on a page's states, in one that has the kit's runtime. */
+const chooseState =
+  (type) =>
+  ({ window, bridge }) => {
+    const done = () => true;
+    window.__designKitRuntime = { groups: () => [], set: done, reset: done };
+    bridge.hear({ type, group: "tab", state: "two" });
+  };
+/** Said by the bridge of a frame in the page. */
+const nestedSays =
+  (message) =>
+  ({ bridge }) => {
+    const contentWindow = {};
+    bridge.document.getElementsByTagName = () => [{ contentWindow }];
+    bridge.fire("message", { source: contentWindow, data: message });
+  };
+for (const [what, act] of [
+  [
+    "pressed",
+    ({ window, bridge }) => {
+      // (What the press itself changes is not looked for.)
+      window.MutationObserver = undefined;
+      bridge.fire("click", { isTrusted: true, target: {} });
+    },
+  ],
+  ["chose a state of", chooseState("cp-plan-set-kit-state")],
+  ["put back the states of", chooseState("cp-plan-reset-kit-state")],
+  ["pressed in a frame of", nestedSays({ type: "cp-plan-pointer" })],
+  [
+    "typed in a frame of",
+    nestedSays({ type: "cp-plan-changed", changed: true }),
+  ],
+])
+  test(`a page the person ${what} while it waits says what comes later too, once until asked, and goes on waiting (#34110)`, () => {
+    const page = runTimedPage((window, draw) =>
+      window.setTimeout(() => draw("Content"), 9000),
+    );
+    const { bridge, draw, window } = page;
+    const later = () =>
+      bridge.posted.filter((m) => m.type === "cp-plan-later").length;
+    page.to(2000);
+    assert.deepEqual(page.last(), LOADING);
+    act(page);
+    draw("Saving");
+    window.setTimeout(() => draw("Saved"), 2000);
+    page.to(3990);
+    assert.deepEqual(page.last(), { words: "Saving", state: "waiting" });
+    assert.equal(later(), 0);
+    page.to(4010);
+    assert.equal(later(), 1);
+    bridge.hear(planCapture(false, true));
+    assert.deepEqual(page.last(), { words: "Saved", state: "waiting" });
+    draw("Saved");
+    assert.equal(later(), 2);
+    page.to(9850);
+    assert.deepEqual(page.last(), CONTENT);
+  });
+
+test("a page nobody used that changes all the time says nothing while it waits (#34110)", () => {
+  const page = runTimedPage((window, draw) => {
+    window.setTimeout(() => draw("Content"), 9000);
+  });
+  // As the canvas gives a state to a page that starts.
+  chooseState("cp-plan-set-kit-state")(page);
+  // As a frame in it says when it starts.
+  nestedSays({ type: "cp-plan-changed", changed: false })(page);
+  for (let at = 100; at < 8900; at += 100) {
+    page.to(at);
+    page.draw(`Tick ${at}`);
+  }
+  assert.equal(page.last().state, "waiting");
+  assert.ok(page.bridge.posted.every((m) => m.type !== "cp-plan-later"));
+});
+
+test("a page whose timers run late is not finished until they ran (#34110)", () => {
+  // Late while it waits; and late as it first goes quiet, the content's timer
+  // due after the page should have settled and before it did.
+  for (const [due, from, until] of [
+    [3000, 1000, 6000],
+    [1000, 500, 4000],
+  ]) {
+    const page = runTimedPage((window, draw) =>
+      window.setTimeout(() => draw("Content"), due),
+    );
+    page.to(from);
+    page.stall(until);
+    assert.ok(page.said().every(({ state }) => state !== "finished"));
+    page.to(until + 900);
+    assert.deepEqual(page.last(), CONTENT, `due at ${due}`);
+    assert.ok(
+      page
+        .said()
+        .every(
+          ({ words, state }) => state !== "finished" || words === "Content",
+        ),
+    );
+  }
+});
+
+test("a page's timers get what it gave them: this, arguments, words to run, and its ids back (#34110)", () => {
+  const page = runTimedPage();
+  const { window, calls } = page;
+  calls.length = 0;
+  const run = () => {};
+  const delay = {
+    asked: 0,
+    valueOf() {
+      this.asked += 1;
+      return 5;
+    },
+  };
+  const given = [
+    [run],
+    [run, 20, "a", window],
+    ["draw()", 10],
+    ["draw()", "10"],
+    [run, delay],
+  ];
+  const ids = given.map((each) => window.setTimeout(...each));
+  assert.deepEqual(
+    calls.map((call) => call.given),
+    given,
+  );
+  assert.ok(calls.every(({ self }) => self === window));
+  assert.equal(calls[0].given[0], run);
+  // Read by the browser alone (here once).
+  assert.equal(delay.asked, 1);
+  assert.deepEqual(
+    ids,
+    ids.map((_, n) => ids[0] + n),
+  );
+  const other = {};
+  window.setTimeout.call(other, run, 1);
+  assert.equal(calls.at(-1).self, other);
+  assert.equal(window.setTimeout.name, "setTimeout");
+  assert.equal(window.setTimeout.length, 2);
+  assert.match(String(window.setTimeout), /\[native code\]/);
+});
+
+test("a page that replaces its timers, or whose script throws, is finished as without the bridge's (#34110)", () => {
+  // Its own never run: the bridge does not wait for them, nor use them.
+  const own = runTimedPage((window) => {
+    window.setTimeout = () => 7;
+    window.setTimeout(() => {}, 3000);
+  });
+  own.to(1000);
+  assert.equal(own.last().state, "finished");
+  const kept = runTimedPage((window, draw) => {
+    window.setTimeout(() => draw("Content"), 3000);
+    window.setTimeout = window.clearTimeout = () => {
+      throw new Error("not yours");
+    };
+  });
+  kept.to(3850);
+  assert.deepEqual(kept.last(), CONTENT);
+  // What the browser throws, the page gets.
+  const page = runTimedPage();
+  assert.throws(() => {
+    page.window.setTimeout(Symbol("no"), Symbol("no"));
+  }, TypeError);
+});
+
+test("on a touch screen a page is said settled as before, whatever timers it has (#34110)", () => {
+  const page = runTimedPage(
+    (window, draw) => window.setTimeout(() => draw("Content"), 3000),
+    { look: false },
+  );
+  page.to(1000);
+  assert.deepEqual(page.last(), { words: "Loading", state: "finished" });
+  const count = page.said().length;
+  page.to(20_000);
+  assert.equal(page.said().length, count);
 });
 
 test("a page that changes long after it settled says so once, and its DOM when asked, its animations still checked (#33435)", () => {

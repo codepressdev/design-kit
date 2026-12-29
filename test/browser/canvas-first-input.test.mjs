@@ -87,14 +87,26 @@ const READIES = `<script async src="${SLOW}ready.js"></script>`;
 /** Its page goes on loading, with nothing of it missing. */
 const LOADS = '<script async src="https://slow.test/late.js"></script>';
 
+/** Before the bridge of each frame, which keeps the browser's own timers from
+ *  a page's: those of 200 ms or more never run in a page that "holds", so that
+ *  it is never said to have settled. */
+const holdSettling = () => {
+  if (window === top) return;
+  window.setTimeout = new Proxy(window.setTimeout, {
+    apply: (own, self, given) =>
+      window.holds && given[1] >= 200 ? 0 : Reflect.apply(own, self, given),
+  });
+};
+
 /** The canvas with \`html\` and another design, both at rest unless
  *  `atRest` says which: from here on what they fetch waits, until `release()`. */
-async function open(engine, html, run, atRest = [0, 1]) {
+async function open(engine, html, run, atRest = [0, 1], first) {
   const browser = await engine.launch();
   try {
     const page = await browser.newPage({
       viewport: { width: 1400, height: 700 },
     });
+    if (first) await page.addInitScript(first);
     let waiting = null;
     await page.route(`${SLOW}**`, async (route) => {
       if (waiting) await new Promise((done) => waiting.push(done));
@@ -336,6 +348,28 @@ for (const [name, engine] of [
         body: `<progress id="bar" max="10" value="0" style="display:block;width:200px;height:20px"></progress>${READIES}`,
       },
     ],
+    // (Each the only thing the script changes: #34110.)
+    ...[
+      [
+        "color a left border",
+        "border-left:4px solid #eee",
+        "border-left-color:red",
+      ],
+      [
+        "color a right border",
+        "border-right:4px solid #eee",
+        "border-right-color:red",
+      ],
+      ["draw an outline", "", "outline:4px solid red"],
+      ["give a text its shadow", "", "text-shadow:2px 2px red"],
+      ["fill a text with its color", "", "-webkit-text-fill-color:red"],
+    ].map(([what, before, after]) => [
+      `a script has yet to ${what}`,
+      {
+        head: `<style>p{${before}}.ready p{${after}}</style>`,
+        body: READIES,
+      },
+    ]),
   ])
     test(`${name}: a clicked design is not shown while ${what}; its click is made, once (#34653)`, () =>
       open(
@@ -575,10 +609,9 @@ for (const [name, engine] of [
       engine,
       form({
         body: '<button type="button" id="go">Go</button>',
-        // It never goes quiet, so its copy is not finished.
+        // It is never said to have settled, so its copy is not finished.
         script: `
-  var own = window.setTimeout;
-  window.setTimeout = function (run, ms) { return ms >= 200 ? 0 : own(run, ms); };
+  window.holds = true;
   window.got = [];
   addEventListener("message", function (event) {
     var data = event.data || {};
@@ -616,6 +649,7 @@ for (const [name, engine] of [
         assert.ok(!since.includes("cp-plan-capture now"), since.join(", "));
       },
       [],
+      holdSettling,
     ));
 
   test(`${name}: a design whose frame is ready is shown once the pointer leaves it with the button down, and nothing is pressed (#35654)`, () =>

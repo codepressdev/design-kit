@@ -1203,6 +1203,7 @@ function runBridge({
     window,
     document,
     setTimeout: later ? (act, ms = 0) => later.push({ act, ms }) : () => 0,
+    clearTimeout: () => {},
     setInterval: (tick) => timers.push(tick),
     MutationObserver,
     Event: class {

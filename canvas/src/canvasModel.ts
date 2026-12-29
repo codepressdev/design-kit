@@ -1989,6 +1989,11 @@ export const PLAN_DESKTOP_LIVE_POOL = 2;
  */
 export const PLAN_DESKTOP_LIVE_MOST = 6;
 
+/** #34110: how long a live page may say that it waits for a timer of its own.
+ *  Its bridge ends that 10 s after it loaded; a page that has gone elsewhere
+ *  or hangs never says so, and would hold its place for ever. */
+export const PLAN_TIMERS_WAIT_MS = 20_000;
+
 /** How many live frames a touch screen holds for pages with twins, at most
  *  (#30016): the last-tapped page, or else the page in view. #30019: one,
  *  not two; on an iPhone-sized Simulator a pool of two peaked at 713–775 MB
@@ -2392,6 +2397,12 @@ export interface LivePoolInput {
    *  in all (`most`, when absent). */
   unlike?: readonly number[];
   unlikeMost?: number;
+  /** Desktop (#34110): the pages whose own timers are still to come, the
+   *  nearest first. They come after `unlike`, up to the same limit. A new one
+   *  joins only up to `waitingMost` live in all; one of `stay` keeps its place. */
+  waiting?: readonly number[];
+  waitingMost?: number;
+  stay?: readonly number[];
 }
 
 /**
@@ -2433,6 +2444,9 @@ export function selectLivePool(
     most = PLAN_DESKTOP_LIVE_MOST,
     unlike = [],
     unlikeMost = most,
+    waiting = [],
+    waitingMost = most,
+    stay = [],
   } = input;
   const ok = (index: number) =>
     index >= 0 && index < boxes.length && eligible[index] === true;
@@ -2494,6 +2508,17 @@ export function selectLivePool(
   if (!touch)
     for (const index of unlike) {
       if (taken >= Math.min(most, unlikeMost)) break;
+      if (!ok(index) || !nearOk(index) || pool.includes(index)) continue;
+      pool.push(index);
+      taken += 1;
+    }
+  if (!touch)
+    for (const index of [
+      ...waiting.filter((each) => stay.includes(each)),
+      ...waiting,
+    ]) {
+      const limit = stay.includes(index) ? most : waitingMost;
+      if (taken >= Math.min(most, unlikeMost, limit)) break;
       if (!ok(index) || !nearOk(index) || pool.includes(index)) continue;
       pool.push(index);
       taken += 1;

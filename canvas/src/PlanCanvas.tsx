@@ -81,6 +81,7 @@ import {
   pagesNearPointer,
   PLAN_DESKTOP_LIVE_MOST,
   PLAN_DESKTOP_LIVE_POOL,
+  PLAN_TIMERS_WAIT_MS,
   PLAN_DESKTOP_TWIN_CAP,
   PLAN_BAKES_WAIT_MS,
   PLAN_HOVER_PROMOTE_MS,
@@ -389,6 +390,12 @@ interface TwinSnapshot extends PlanDomSnapshot {
   /** #33435: its frame has said where it is scrolled to, and no DOM yet: the
    *  HTML is the page's own, before its scripts. */
   unsaid?: boolean;
+  /** #34110: the person pressed or changed something in the load it is of, or
+   *  chose a state in it once settled: another load may not have what they did.
+   *  Any press: a page can answer it later, and does not say that as a change. */
+  theirs?: boolean;
+  /** #34110: which load of its page it is of (`nextLoad`). */
+  load?: number;
 }
 
 /** #30658: a state chosen in a page's state strip, or Reset (`state` null:
@@ -724,7 +731,8 @@ function timeout(act: () => void, ms: number): () => void {
  *  It is the frame that shows the twin, but for one drawn in a pan's own frame:
  *  that one shows it, and the frame after it is timed. Ends also when no frame
  *  comes (`FRAME_WAIT_MS`), and the rest is never longer than that: `drew`
- *  counts the time a canvas was hidden when its twin was drawn meanwhile. */
+ *  counts the time a canvas was hidden when its twin was drawn meanwhile. All of
+ *  it, and the gap, by a clock that is never set back (#34110). */
 interface TwinFrame {
   /** When the frame was over; null until then. */
   over: number | null;
@@ -733,11 +741,15 @@ interface TwinFrame {
   waiting: (() => void) | null;
   cancel: () => void;
 }
+/** #34110: each document a frame loads has its number. */
+let lastLoad = 0;
+const nextLoad = () => (lastLoad += 1);
+
 function measureTwinFrame(drew: number): TwinFrame {
   let cancel = nextAnimationFrame(() => {
-    const began = Date.now();
+    const began = performance.now();
     cancel = timeout(() => {
-      frame.over = Date.now();
+      frame.over = performance.now();
       frame.rest = Math.min(drew + frame.over - began, FRAME_WAIT_MS);
       frame.waiting?.();
     }, 0);
@@ -2687,6 +2699,24 @@ export function PlanCanvas({
     },
     [htmlOf],
   );
+  // #34110: what ends the wait of each live page that waits for a timer of its
+  // own, whatever the page does.
+  const waitTimers = useRef(
+    new Map<string, { said: boolean; cancel: () => void }>(),
+  );
+  const endWaitLater = useCallback(
+    (key: string) =>
+      timeout(
+        () =>
+          setSnapshots((current) =>
+            current[key]?.waiting
+              ? { ...current, [key]: { ...current[key], waiting: false } }
+              : current,
+          ),
+        PLAN_TIMERS_WAIT_MS,
+      ),
+    [],
+  );
   const onSnapshot = useCallback(
     (
       key: string,
@@ -2698,14 +2728,21 @@ export function PlanCanvas({
       differs: boolean,
       saidChanged: boolean,
       behind: boolean,
+      load: number,
+      acted: boolean,
     ) => {
       // #33435: with a mouse, a click or the focus alone is no change of the
       // person's in a page still loading: only what it says they changed is.
-      const changed = touch
-        ? used && differs
-        : snapshot.settled
-          ? used
-          : saidChanged;
+      // One that waits for a timer of its own (#34110) is not finished either.
+      const finished = snapshot.settled && !snapshot.waiting;
+      // Counted anew from when its frame says so, as it can load for long; only
+      // once, or a page that loads itself again and again would never end.
+      const wait = waitTimers.current.get(key);
+      if (snapshot.settled && snapshot.waiting && wait && !wait.said) {
+        wait.cancel();
+        waitTimers.current.set(key, { said: true, cancel: endWaitLater(key) });
+      }
+      const changed = touch ? used && differs : finished ? used : saidChanged;
       const html = htmlOf(key, source);
       const drawnByScript =
         !touch && snapshot.settled && html !== null && runsScriptsOf(html);
@@ -2724,9 +2761,16 @@ export function PlanCanvas({
         if (
           !touch &&
           prev?.settled &&
+          // (One that waits goes on in its own load. Another takes its place
+          // where nothing of the person's is lost, or they act in that one.)
+          !(
+            prev.waiting &&
+            snapshot.settled &&
+            (!prev.theirs || prev.load === load || acted)
+          ) &&
           prev.source === source &&
           !prev.unsaid &&
-          (snapshot.settled ? behind && !saidChanged : !changed)
+          (finished ? behind && !saidChanged : !changed)
         ) {
           // (Its scroll can be on the way there still.)
           const { place } = snapshot;
@@ -2748,6 +2792,7 @@ export function PlanCanvas({
           prev.settled === snapshot.settled &&
           prev.unlike ===
             (snapshot.settled ? !!snapshot.unlike : prev.unlike) &&
+          prev.waiting === snapshot.waiting &&
           !keepHtml
         )
           return current;
@@ -2766,6 +2811,11 @@ export function PlanCanvas({
                 : undefined,
             changed:
               changed || (prev?.source === source && prev?.changed === true),
+            theirs:
+              saidChanged ||
+              acted ||
+              (prev?.source === source && prev?.theirs === true),
+            load,
             // Never where the page merely stands: it may have moved itself.
             place:
               snapshot.place ??
@@ -2774,7 +2824,7 @@ export function PlanCanvas({
         };
       });
     },
-    [touch, htmlOf],
+    [touch, htmlOf, endWaitLater],
   );
   // #33435: only its scroll moved: its DOM is as it said last, and the person
   // changed nothing in it.
@@ -2811,9 +2861,9 @@ export function PlanCanvas({
   const onLeftInUse = useCallback((key: string) => {
     setSnapshots((current) => {
       const said = current[key];
-      return said === undefined || said.changed
+      return said === undefined || (said.changed && said.theirs)
         ? current
-        : { ...current, [key]: { ...said, changed: true } };
+        : { ...current, [key]: { ...said, changed: true, theirs: true } };
     });
   }, []);
   // A page gone from the plan takes its snapshot with it, and so does a page
@@ -2924,10 +2974,13 @@ export function PlanCanvas({
             height: prev?.height ?? null,
             settled: prev?.settled,
             unlike: prev?.unlike,
+            waiting: prev?.waiting,
             place: prev?.place,
             source,
             useHtml: true,
             changed: true,
+            theirs: prev?.settled === true,
+            load: prev?.load,
           },
         };
       });
@@ -3262,7 +3315,7 @@ export function PlanCanvas({
   const zoomedRef = useRef({ zoomed: false, scale: drawn.scale });
   // In a pan, the next twin waits for the last one's frame and a rest.
   const twinFrameRef = useRef<TwinFrame | null>(null);
-  const drawBegan = Date.now();
+  const drawBegan = performance.now();
   const afterUpdatesRef = useRef<((act: () => void) => void) | null>(null);
   // #33879: a jump to a page (the Pages menu, a `?node=` link) draws that
   // page first: its twin and its live frame mount in the jump's own commit,
@@ -3648,7 +3701,50 @@ export function PlanCanvas({
               : [],
           ),
         );
-  const ownWanted = unlikePages.length > 0 ? mountWindow(boxes, visible) : [];
+  // #34110: those whose own timers are still to come, so that they rest with
+  // what these bring, and not on a loading screen. Last of all: one starts only
+  // where the pages in view that have yet to be prepared leave room, as it can
+  // hold its place for seconds, and one out of the window gives it up to them.
+  // One let go meanwhile starts again, but for one
+  // the person used (`theirs`): it may not have what they did.
+  const waitingPages =
+    !laidOut || desktopLivePool <= 0
+      ? []
+      : nearestFirst(
+          pages.flatMap((page, index) =>
+            twinBacked[index] &&
+            !unlikePages.includes(index) &&
+            snapshotOf(page)?.waiting &&
+            (!snapshotOf(page)?.theirs || keptPoolIds.includes(idOf(page))) &&
+            (!carried || keptPoolIds.includes(idOf(page)))
+              ? [index]
+              : [],
+          ),
+        );
+  const toPrepare =
+    waitingPages.length === 0
+      ? 0
+      : pages.filter((page, index) => {
+          if (
+            !twinWanted[index] ||
+            !hasPageHtml(page.html) ||
+            bakeFailed[page.key] === sourceOf(page) ||
+            !rectsOverlap(boxes[index]!, visible)
+          )
+            return false;
+          const snapshot = snapshotOf(page);
+          const info = scriptInfoOf(page.html, keyOfHtml);
+          return (
+            info.runsScripts &&
+            (undrawn[index] || info.runsAtStart) &&
+            !snapshot?.settled &&
+            !snapshot?.changed
+          );
+        }).length;
+  const ownWanted =
+    unlikePages.length + waitingPages.length > 0
+      ? mountWindow(boxes, visible)
+      : [];
   const unlikeMost = Math.max(
     0,
     PLAN_DESKTOP_LIVE_MOST -
@@ -3694,6 +3790,14 @@ export function PlanCanvas({
           changed: changedPages.map((id) => indexOfId(id)),
           unlike: unlikePages,
           unlikeMost,
+          waiting: waitingPages,
+          waitingMost: PLAN_DESKTOP_LIVE_MOST - toPrepare,
+          // One panned out of the window makes way for those in it.
+          stay: waitingPages.filter(
+            (index) =>
+              keptPoolIds.includes(idOf(pages[index]!)) &&
+              (toPrepare === 0 || rectsOverlap(boxes[index]!, visible)),
+          ),
         }).map((index) => idOf(pages[index]!))
       : [];
   const mayTakePool = laidOut && (!frozen || reached);
@@ -3860,6 +3964,31 @@ export function PlanCanvas({
         (poolIds.includes(idOf(pages[index]!)) ||
           (anyReached ? reachedFor[index]! : index === lookedAt));
   });
+  // #34110: not for ever (`waitTimers`).
+  const waitsLive = waitingPages
+    .filter((index) => poolIds.includes(idOf(pages[index]!)))
+    .map((index) => pages[index]!.key)
+    .sort()
+    .join("\n");
+  useEffect(() => {
+    const timers = waitTimers.current;
+    const keys = waitsLive ? waitsLive.split("\n") : [];
+    for (const [key, { cancel }] of timers)
+      if (!keys.includes(key)) {
+        cancel();
+        timers.delete(key);
+      }
+    for (const key of keys)
+      if (!timers.has(key))
+        timers.set(key, { said: false, cancel: endWaitLater(key) });
+  }, [waitsLive, endWaitLater]);
+  useEffect(() => {
+    const timers = waitTimers.current;
+    return () => {
+      for (const { cancel } of timers.values()) cancel();
+      timers.clear();
+    };
+  }, []);
   const deferFrame = deferredPage !== null && deferredPage === resumable;
   const livePool = pages.map(
     (page, index) =>
@@ -4122,7 +4251,7 @@ export function PlanCanvas({
     twinsDrawnRef.current = new Set(ids);
     if (touch || !(moving || carried) || ids.every((id) => had.has(id))) return;
     twinFrameRef.current?.cancel();
-    twinFrameRef.current = measureTwinFrame(Date.now() - drawBegan);
+    twinFrameRef.current = measureTwinFrame(performance.now() - drawBegan);
   });
   // #33879: the next twins (at most `PLAN_TWINS_PER_FRAME`) mount on the
   // next animation frame, not in a commit run straight after this one, so a
@@ -4173,18 +4302,17 @@ export function PlanCanvas({
         };
         return;
       }
-      const left = frame
-        ? Math.min(frame.over + frame.rest - Date.now(), frame.rest)
-        : 0;
+      const left = frame ? frame.over + frame.rest - performance.now() : 0;
       const come = () => afterUpdatesRef.current?.(mount);
-      // Not asked again: a clock set back meanwhile would start the rest anew.
       if (left > 0) next.cancel = timeout(come, left);
       else come();
     };
     // Counted from the last twin that came, not from one that went.
     const had = new Set(last?.key.split("\n"));
     const came = twinsNextKey.split("\n").some((id) => !had.has(id));
-    const since = spaced ? ((came ? null : last?.since) ?? Date.now()) : null;
+    const since = spaced
+      ? ((came ? null : last?.since) ?? performance.now())
+      : null;
     const next = {
       key: twinsNextKey,
       since,
@@ -4192,7 +4320,7 @@ export function PlanCanvas({
       cancel:
         since === null
           ? nextAnimationFrame(turn)
-          : timeout(turn, Math.min(since + gap - Date.now(), gap)),
+          : timeout(turn, since + gap - performance.now()),
     };
     twinsNextRef.current = next;
   });
@@ -6397,6 +6525,10 @@ function CanvasPageCard({
     saidChanged: boolean,
     /** It draws what the page went on from before its finished copy. */
     behind: boolean,
+    /** The document it is of (`nextLoad`). */
+    load: number,
+    /** The person pressed or typed in its frame: nothing its page did. */
+    acted: boolean,
   ) => void;
   /** #33435: where the person scrolled its page to. */
   onScrolled?: (
@@ -6959,6 +7091,9 @@ function CanvasPageCard({
   /** #33435: the person pressed in this frame: what it draws from then on may
    *  be its answer, however late. */
   const pressed = useRef(false);
+  /** #34110: they typed in it through the canvas's own field. */
+  const typedIn = useRef(false);
+  const loadRef = useRef(0);
   /** #33435: the page in this frame says the person changed something in it. */
   const changedRef = useRef(false);
   /** #33479: when it was last used live, unless it has said since what the
@@ -7472,6 +7607,7 @@ function CanvasPageCard({
         return;
       }
       if (message.type === "proxy-used") {
+        typedIn.current = true;
         interactedRef.current = true;
         lastUseRef.current = Date.now();
         memory.typedCheck.cancel();
@@ -7481,6 +7617,7 @@ function CanvasPageCard({
       if (message.type === "changed") {
         // Each document says it is not, as it starts.
         if (!message.changed) {
+          loadRef.current = nextLoad();
           // The first one's word can come after its frame loaded, and the taps
           // sent then are its own.
           if (documentsRef.current > 0) {
@@ -7694,6 +7831,8 @@ function CanvasPageCard({
               snapshot.fields !== undefined,
             !bakingRef.current && changedRef.current,
             isBehind,
+            loadRef.current,
+            !bakingRef.current && (pressed.current || typedIn.current),
           );
           // #33476: the size an unfinished page's box is held at may be one
           // said while it was loading, by a frame let go since. Once a frame
@@ -7989,7 +8128,8 @@ function CanvasPageCard({
           frame?.addEventListener(type, onFramePointer);
         pointed.current = laterHeld.current = stirred.current = false;
         leftAt.current = -Infinity;
-        pressed.current = false;
+        pressed.current = typedIn.current = false;
+        loadRef.current = nextLoad();
         laterWait.current = LATER_MS;
         setLater(null);
         documentsRef.current = 0;
