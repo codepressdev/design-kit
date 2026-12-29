@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.13
+
+### Patch Changes
+
+- 04927ff: A design that shows a loading state first and fills in its content a few seconds later now rests with that content on the canvas, instead of staying on "Loading" until you point at it.
+
 ## 0.39.12
 
 ### Patch Changes
