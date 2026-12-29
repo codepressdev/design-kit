@@ -1,19 +1,31 @@
 /**
  * A design that shows a loading state and puts its content in later, by a timer
  * of its own, rests with that content and no frame (#34110), with a mouse. A
- * design whose timer sets itself again does not keep its place for ever. In
- * real frames: a browser may run a hidden one's timers late. Chromium and
- * WebKit; what the page's bridge and the canvas say to each other is in
- * canvas-twin.test.mjs and packages/ui's PlanCanvas.waiting.test.tsx.
+ * design whose timer sets itself again does not keep its place for ever.
+ * Chromium and WebKit; what the page's bridge and the canvas say to each other
+ * is in canvas-twin.test.mjs and packages/ui's PlanCanvas.waiting.test.tsx.
+ *
+ * The canvas and its designs share a clock that skips to the next timer once
+ * nothing else is left to wait for (page-clock.mjs), but in one test: a browser
+ * may run a hidden frame's timers late, so that one is in the browser's time.
  *
  * Run with `node --test test/browser/canvas-late-content.test.mjs`.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { chromium, webkit } from "@playwright/test";
+import { sharedClock, skipUntil } from "../helpers/page-clock.mjs";
+import {
+  ENGINES,
+  cardOf,
+  copyOf,
+  drawTwins,
+  seen,
+  stage,
+  until,
+} from "../helpers/twin-stage.mjs";
 
-import { mount } from "../helpers/twin-canvas.mjs";
+drawTwins();
 
 const doc = (body) =>
   `<!doctype html><html><head><style>body{margin:0;font:16px sans-serif}</style></head><body>${body}</body></html>`;
@@ -58,6 +70,13 @@ const DESIGNS = [
   ["one in a state chosen before", state, { tab: "two" }],
 ];
 
+/** Those of a second at most, and the one whose timer sets another. */
+const OWN_TIME = [
+  ["a list filled after 1 s", list(1000)],
+  ["a component filled after 1 s", component(1000)],
+  ["one filled by a timer another set", chained],
+];
+
 const row = (designs) =>
   designs.map(([title, html, kitState], n) => ({
     key: `d${n}`,
@@ -99,24 +118,36 @@ const watch = () => {
   }).observe(document, { childList: true, subtree: true });
 };
 
-async function open(engine, designs, run) {
-  const browser = await engine.launch();
-  try {
-    const page = await browser.newPage({
-      viewport: { width: 1280, height: 800 },
-    });
-    await mount(page, { pages: row(designs) }, () => page.evaluate(watch));
-    // At rest: no frame is left.
-    const rest = () =>
-      page.waitForFunction(
+/** Where the canvas has its corner. Not at 0, 0: Chromium has the pointer there
+ *  on a page used before, and a design under the pointer does not rest. */
+const CORNER = { x: 50, y: 50 };
+
+/** Draws `designs` and gives what they show at rest: no frame is left. */
+const rested = (engine, designs, { init, meanwhile } = {}) =>
+  stage(
+    engine,
+    { width: 1280, height: 800, ...(init ? { init } : {}) },
+    async (canvas, page) => {
+      await canvas.mount(
+        { pages: row(designs) },
+        { ...CORNER, theme: () => page.evaluate(watch) },
+      );
+      await meanwhile?.(page);
+      await (init ? skipUntil : until)(
+        page,
+        "every design to be at rest",
         () => window.__most > 0 && window.__designs().every((d) => !d.frame),
       );
-    await run(page, rest);
-    assert.ok((await page.evaluate(() => window.__most)) <= 7);
-  } finally {
-    await browser.close();
-  }
-}
+      assert.ok((await page.evaluate(() => window.__most)) <= 7);
+      return page.evaluate(() => window.__designs().map(({ copy }) => copy));
+    },
+  );
+/** Each of `designs` shows its content. */
+const filled = (designs, copies) =>
+  assert.deepEqual(
+    designs.map(([title], n) => `${title}: ${copies[n]}`),
+    designs.map(([title]) => `${title}: Content`),
+  );
 
 /** What a person can change in a design, next to a timer that has nothing to do
  *  with it, due after `ms` (none: no timer). */
@@ -171,169 +202,344 @@ const holdTimers = () => {
 
 /** Changes each of five designs that wait for a timer, then seven others, which
  *  takes the five's places; `meanwhile` runs in between. Then the others are
- *  published again, so that there is room. */
-async function change(engine, meanwhile) {
-  const browser = await engine.launch();
-  try {
-    const page = await browser.newPage({
-      viewport: { width: 1700, height: 1000 },
-    });
-    await page.addInitScript(holdTimers);
-    const pages = (others, next = others) => ({
-      pages: Array.from({ length: WAITING.length + 7 }, (_, n) => ({
-        key: `d${n}`,
-        title: `d${n}`,
-        html:
-          n < WAITING.length
-            ? usable(9000)
-            : n === WAITING.length
-              ? next
-              : others,
-        viewport: { width: 200, height: 200 },
-        placement: { x: 20 + (n % 5) * 320, y: 40 + Math.floor(n / 5) * 310 },
-      })),
-    });
-    await mount(page, pages(usable()), () =>
-      page.evaluate(() => {
-        // Those that settled for good: their copies are the last.
-        window.__done = new Set();
-        addEventListener("message", ({ data, source }) => {
-          if (data?.type !== "cp-plan-dom-snapshot") return;
-          window.__answered ||= data.html.includes(">Saved<");
-          if (!data.settled || data.waiting) return;
-          for (const frame of document.querySelectorAll("iframe"))
-            if (frame.contentWindow === source) window.__done.add(frame.title);
-        });
-      }),
-    );
-    // Quiet, and its timer still to come.
-    await page.waitForFunction(
-      (waiting) =>
-        waiting.every((n) =>
-          document.querySelector(
-            `[data-page-key="d${n}"] [data-testid="plan-canvas-twin"]`,
-          ),
-        ) &&
-        document.querySelectorAll("[data-page-key] iframe").length ===
-          waiting.length,
-      WAITING,
-    );
-    const press = async (key, id) => {
-      const card = page.locator(`[data-page-key="${key}"]`);
-      const box = await card.boundingBox();
-      await page.mouse.click(box.x + 150, box.y + 10);
-      await page.waitForSelector(
-        `[data-page-key="${key}"][data-revealed="true"] iframe`,
-      );
-      const frame = card.locator("iframe").contentFrame();
-      await frame.locator(`#${id}`).click();
-      if (id === "field") await page.keyboard.type("Ada");
-    };
-    const copies = () =>
-      page.evaluate(
-        (waiting) =>
-          waiting.map((n) => {
-            const at = (id) =>
-              document
-                .querySelector(
-                  `[data-page-key="d${n}"] [data-testid="plan-canvas-twin"]`,
-                )
-                .shadowRoot.getElementById(id);
-            return [
-              at("panel").textContent,
-              at("field").value,
-              at("box").checked,
-              getComputedStyle(at("menu")).display,
-              at("late").textContent,
-            ].join();
+ *  published again, so that there is room. Gives the five's copies as they were
+ *  let go, and at rest after that. */
+const change = (engine, meanwhile) =>
+  stage(
+    engine,
+    {
+      width: 1700,
+      height: 1000,
+      init: `(${sharedClock})();\n(${holdTimers})();`,
+      // What this test has every later page run stays with its page.
+      alone: true,
+    },
+    async (canvas, page) => {
+      const pages = (others, next = others) => ({
+        pages: Array.from({ length: WAITING.length + 7 }, (_, n) => ({
+          key: `d${n}`,
+          title: `d${n}`,
+          html:
+            n < WAITING.length
+              ? usable(9000)
+              : n === WAITING.length
+                ? next
+                : others,
+          viewport: { width: 200, height: 200 },
+          placement: { x: 20 + (n % 5) * 320, y: 40 + Math.floor(n / 5) * 310 },
+        })),
+      });
+      await canvas.mount(pages(usable()), {
+        ...CORNER,
+        theme: () =>
+          page.evaluate(() => {
+            // Those that settled for good: their copies are the last.
+            window.__done = new Set();
+            addEventListener("message", ({ data, source }) => {
+              if (data?.type !== "cp-plan-dom-snapshot") return;
+              window.__answered ||= data.html.includes(">Saved<");
+              if (!data.settled || data.waiting) return;
+              for (const frame of document.querySelectorAll("iframe"))
+                if (frame.contentWindow === source)
+                  window.__done.add(frame.title);
+            });
           }),
-        WAITING,
+      });
+      await skipUntil(
+        page,
+        "the five to be quiet, their timers still to come",
+        (copies) =>
+          copies.every((copy) => document.querySelector(copy)) &&
+          document.querySelectorAll("[data-page-key] iframe").length ===
+            copies.length,
+        WAITING.map((n) => copyOf(`d${n}`)),
       );
-    for (const [n, [id]] of CHANGES.entries()) await press(`d${n}`, id);
-    await page.mouse.move(1690, 990);
-    // The answer has come, and the canvas has it, with the timer still to come.
-    await page.waitForFunction(() => window.__answered);
-    await meanwhile(page);
-    for (let n = WAITING.length; n < WAITING.length + 7; n += 1)
-      await press(`d${n}`, "tab");
-    await page.mouse.move(1690, 990);
-    // The six changed last have the places.
-    await page.waitForFunction(
-      (first) =>
-        [...document.querySelectorAll("[data-page-key]")].every(
-          (card, n) => (card.querySelector("iframe") !== null) === n > first,
-        ),
-      WAITING.length,
-    );
-    const letGo = await copies();
-    // One started again would have its timer run.
-    await page.addInitScript(() => {
-      window.__atOnce = true;
-    });
-    await page.evaluate(
-      (config) => window.__update(config),
-      pages(doc("<p>Published again</p>"), list(1000)),
-    );
-    // One of the others waits for its content now, last in line: it has it only
-    // after each of the five that would start again has started.
-    await page.waitForFunction(
-      (waiting) =>
-        document
-          .querySelector(
-            `[data-page-key="d${waiting.length}"] [data-testid="plan-canvas-twin"]`,
-          )
-          ?.shadowRoot?.textContent.includes("Content") &&
-        waiting.every(
-          (n) => !document.querySelector(`[data-page-key="d${n}"] iframe`),
-        ),
-      WAITING,
-    );
-    return [letGo, await copies()];
+      const press = async (key, id) => {
+        const box = await canvas.box(key);
+        await page.mouse.click(box.x + 150, box.y + 10);
+        await seen(page, `${cardOf(key)}[data-revealed="true"] iframe`);
+        await page
+          .locator(`${cardOf(key)} iframe`)
+          .contentFrame()
+          .locator(`#${id}`)
+          .click();
+        if (id === "field") await page.keyboard.type("Ada");
+      };
+      const copies = () =>
+        page.evaluate(
+          (five) =>
+            five.map((copy) => {
+              const at = (id) =>
+                document.querySelector(copy).shadowRoot.getElementById(id);
+              return [
+                at("panel").textContent,
+                at("field").value,
+                at("box").checked,
+                getComputedStyle(at("menu")).display,
+                at("late").textContent,
+              ].join();
+            }),
+          WAITING.map((n) => copyOf(`d${n}`)),
+        );
+      for (const [n, [id]] of CHANGES.entries()) await press(`d${n}`, id);
+      await page.mouse.move(1690, 990);
+      await skipUntil(
+        page,
+        "the answer, with the timer still to come",
+        () => window.__answered,
+      );
+      await meanwhile(page);
+      for (let n = WAITING.length; n < WAITING.length + 7; n += 1)
+        await press(`d${n}`, "tab");
+      await page.mouse.move(1690, 990);
+      await skipUntil(
+        page,
+        "the six changed last to have the places",
+        (first) =>
+          [...document.querySelectorAll("[data-page-key]")].every(
+            (card, n) => (card.querySelector("iframe") !== null) === n > first,
+          ),
+        WAITING.length,
+      );
+      const letGo = await copies();
+      // One started again would have its timer run.
+      await page.addInitScript(() => {
+        window.__atOnce = true;
+      });
+      await canvas.update(pages(doc("<p>Published again</p>"), list(1000)));
+      // One of the others waits for its content now, last in line: it has it
+      // only after each of the five that would start again has started.
+      await skipUntil(
+        page,
+        "the design published again to rest with its content, and the five",
+        ([next, ...five]) =>
+          document
+            .querySelector(next)
+            ?.shadowRoot?.textContent.includes("Content") &&
+          five.every((card) => !document.querySelector(`${card} iframe`)),
+        [copyOf(`d${WAITING.length}`), ...WAITING.map((n) => cardOf(`d${n}`))],
+      );
+      return [letGo, await copies()];
+    },
+  );
+
+/** What a page that is held loads. */
+const LOADS = '<script async src="https://slow.test/a.js"></script>';
+/** Runs `test` while such pages load, until it calls what it is given. The page
+ *  goes on to the next test, so nothing of this stays on it. */
+async function whileHeld(page, test) {
+  let letLoad;
+  const held = new Promise((done) => (letLoad = done));
+  const slow = async (route) => {
+    await held;
+    await route
+      .fulfill({ contentType: "text/javascript", body: "" })
+      .catch(() => {});
+  };
+  await page.route("https://slow.test/**", slow);
+  try {
+    await test(letLoad);
   } finally {
-    await browser.close();
+    letLoad();
+    await page.unroute("https://slow.test/**", slow);
   }
 }
 
-for (const [name, engine] of [
-  ["Chromium", chromium],
-  ["WebKit", webkit],
-]) {
-  test(`${name}: designs whose content comes late rest with it (#34110)`, () =>
-    open(engine, DESIGNS, async (page, rest) => {
-      await rest();
-      const at = await page.evaluate(() => window.__designs());
-      assert.deepEqual(
-        DESIGNS.map(([title], n) => `${title}: ${at[n].copy}`),
-        DESIGNS.map(([title]) => `${title}: Content`),
-      );
-    }));
+/** A page that says `word` to the canvas after `ms`. */
+const says = (word, ms) =>
+  `<script>setTimeout(() => parent.postMessage("${word}", "*"), ${ms})</script>`;
 
-  test(`${name}: a clock is let go 10 s after it loaded, and its place goes to the next design (#34110)`, () =>
-    open(
+/** In the page, for tests of the clock alone: adds pages as the canvas has
+ *  them, and writes down what they say. */
+const withPages = () => {
+  window.__add = (srcdoc) => {
+    const page = document.createElement("iframe");
+    page.setAttribute("sandbox", "allow-scripts");
+    page.setAttribute("srcdoc", srcdoc);
+    document.body.append(page);
+  };
+  window.__said = [];
+  addEventListener("message", ({ data }) => {
+    if (typeof data === "string") window.__said.push(data);
+  });
+};
+
+for (const [name, engine] of ENGINES) {
+  // The clock itself: what it skips while a page loads, a slow machine would
+  // meet as a limit that is over too soon.
+  test(`${name}: the shared clock waits for a design that a skipped timer brings`, () =>
+    stage(
+      engine,
+      { width: 1280, height: 800, init: sharedClock },
+      async (canvas, page) => {
+        await whileHeld(page, async (letLoad) => {
+          // The first page asks for the second after 3 s, and the canvas has a
+          // timer of its own at 3.5 s.
+          await page.evaluate(withPages);
+          await page.evaluate(
+            (second) => {
+              // How much of the canvas's time was skipped, not lived through.
+              const start = performance.now() - document.timeline.currentTime;
+              window.__skipped = () =>
+                performance.now() - document.timeline.currentTime - start;
+              addEventListener("message", ({ data }) => {
+                if (data === "next") window.__add(second);
+              });
+              setTimeout(() => window.__said.push("canvas"), 3500);
+            },
+            says("second", 9000) + LOADS,
+          );
+          await page.evaluate(
+            (first) => window.__add(first),
+            says("next", 3000),
+          );
+          await skipUntil(page, "the second page, and ten looks", () => {
+            if (window.__said.length)
+              window.__looks = (window.__looks ?? 0) + 1;
+            return window.__looks > 10;
+          });
+          const skipped = await page.evaluate(() => window.__skipped());
+          assert.ok(
+            skipped < 1000,
+            `the canvas skipped ${skipped} ms while the second page loads`,
+          );
+          const own = await page
+            .frames()
+            .at(-1)
+            .evaluate(() => performance.now() - document.timeline.currentTime);
+          assert.ok(
+            own < 1000,
+            `the second page skipped ${own} ms as it loads`,
+          );
+          letLoad();
+          await skipUntil(
+            page,
+            "the second page's timer",
+            () => window.__said.length > 2,
+          );
+          assert.deepEqual(await page.evaluate(() => window.__said), [
+            "next",
+            "canvas",
+            "second",
+          ]);
+        });
+      },
+    ));
+
+  test(`${name}: the shared clock keeps the order of timers, and the whole of a wait`, () =>
+    stage(
+      engine,
+      { width: 1280, height: 800, init: sharedClock },
+      async (_canvas, page) => {
+        await page.evaluate(() => {
+          window.__ran = [];
+          for (let n = 0; n < 300; n += 1)
+            setTimeout(() => window.__ran.push(n), 1000);
+        });
+        await skipUntil(page, "300 timers", () => window.__ran.length === 300);
+        assert.deepEqual(
+          await page.evaluate(() => window.__ran),
+          Array.from({ length: 300 }, (_, n) => n),
+          "timers changed places",
+        );
+        // The canvas sets a timer because of what a page says, while all go on to
+        // one that is due later: it is not passed.
+        await page.evaluate(withPages);
+        await page.evaluate(
+          (page) => {
+            addEventListener("message", () => {
+              const from = performance.now();
+              const took = () => (window.__took = performance.now() - from);
+              setTimeout(took, 2000);
+            });
+            window.__add(page);
+          },
+          says("go", 5000),
+        );
+        await skipUntil(page, "the timer it set", () => window.__took);
+        const took = await page.evaluate(() => window.__took);
+        assert.ok(took < 3000, `a timer of 2000 ms ran after ${took} ms`);
+        // The only timer is due after the wait: what comes without one is still
+        // waited for.
+        await page.evaluate(() => setTimeout(() => {}, 60_000));
+        await skipUntil(page, "ten looks", () => {
+          window.__looks = (window.__looks ?? 0) + 1;
+          return window.__looks > 10;
+        });
+      },
+    ));
+
+  test(`${name}: the shared clock skips nothing while a design still loads`, () =>
+    stage(
+      engine,
+      { width: 1280, height: 800, init: sharedClock },
+      async (_canvas, page) => {
+        await whileHeld(page, async (letLoad) => {
+          // One that has loaded, one that loads, and the canvas: each has a
+          // timer to go on to.
+          await page.evaluate(withPages);
+          await page.evaluate(
+            (pages) => {
+              setTimeout(() => window.__said.push("canvas"), 3500);
+              pages.forEach(window.__add);
+            },
+            [says("loaded", 3000), says("loading", 9000) + LOADS],
+          );
+          // It looks at the clock some times over, and finds the page loading.
+          await skipUntil(page, "ten looks", () => {
+            window.__looks = (window.__looks ?? 0) + 1;
+            return window.__looks > 10;
+          });
+          const said = () => page.evaluate(() => window.__said);
+          assert.deepEqual(await said(), [], "went on while a design loads");
+          letLoad();
+          await skipUntil(
+            page,
+            "all three timers",
+            () => window.__said.length === 3,
+          );
+          assert.deepEqual(await said(), ["loaded", "canvas", "loading"]);
+        });
+      },
+    ));
+
+  test(`${name}: designs whose content comes late rest with it (#34110)`, async () => {
+    filled(DESIGNS, await rested(engine, DESIGNS, { init: sharedClock }));
+  });
+
+  test(`${name}: designs whose content comes late rest with it in the browser's own time (#34110)`, async () => {
+    filled(OWN_TIME, await rested(engine, OWN_TIME));
+  });
+
+  test(`${name}: a clock is let go 10 s after it loaded, and its place goes to the next design (#34110)`, async () => {
+    const copies = await rested(
       engine,
       [
         ...Array.from({ length: 6 }, (_, n) => [`Clock ${n}`, clock]),
         ["a list", list(1000)],
       ],
-      async (page, rest) => {
+      {
+        init: sharedClock,
         // Six wait at a time: the seventh comes after a clock is let go.
-        await page.waitForFunction(
-          () => window.__designs().filter((d) => d.frame).length === 6,
-        );
-        await rest();
-        const at = await page.evaluate(() => window.__designs());
-        assert.equal(at.at(-1).copy, "Content");
-        // A clock says when it was drawn: long after it had settled first. (When
-        // exactly it is let go, canvas-twin.test.mjs says, on a clock of its own.)
-        const drawn = at
-          .slice(0, 6)
-          .map(({ copy }) => Number(copy.match(/\d+$/)[0]));
-        assert.ok(
-          drawn.every((ms) => ms > 4000),
-          String(drawn),
-        );
+        meanwhile: (page) =>
+          until(
+            page,
+            "six designs to have a frame",
+            () => window.__designs().filter((d) => d.frame).length === 6,
+          ),
       },
-    ));
+    );
+    assert.equal(copies.at(-1), "Content");
+    // A clock says when it was drawn: at its last second before it was let go.
+    // (When exactly that is, canvas-twin.test.mjs says.)
+    const drawn = copies
+      .slice(0, 6)
+      .map((copy) => Number(copy.match(/\d+$/)[0]));
+    assert.ok(
+      drawn.every((ms) => ms > 8000),
+      String(drawn),
+    );
+  });
 
   for (const [when, late] of [
     ["before", "Early"],
@@ -345,13 +551,15 @@ for (const [name, engine] of [
         if (when === "before") return;
         for (const n of WAITING)
           await page
-            .locator(`[data-page-key="d${n}"] iframe`)
+            .locator(`${cardOf(`d${n}`)} iframe`)
             .contentFrame()
             .locator("body")
             .evaluate(() => window.__fire());
-        await page.waitForFunction(
-          (waiting) => waiting.every((n) => window.__done.has(`d${n}`)),
-          WAITING,
+        await skipUntil(
+          page,
+          "the five to have settled for good",
+          (titles) => titles.every((title) => window.__done.has(title)),
+          WAITING.map((n) => `d${n}`),
         );
       });
       assert.deepEqual(letGo, kept);
