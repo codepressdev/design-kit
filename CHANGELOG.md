@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.12
+
+### Patch Changes
+
+- dda5d0c: Panning a plan with many large designs is smoother: after drawing a large design, the canvas leaves as much time free before it draws the next one. When a fast pan stops, fewer designs may be drawn at first than before, and the rest follow.
+
 ## 0.39.11
 
 ### Patch Changes
