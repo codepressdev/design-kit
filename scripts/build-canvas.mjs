@@ -149,11 +149,14 @@ export async function buildViewer({
 /**
  * The page runtimes: `runtime/<name>.js.br` in `outdir`, each a minified
  * classic script (it runs in a sandboxed `srcdoc` frame, with no module
- * loading), Brotli-compressed. `names` picks some of them.
+ * loading), Brotli-compressed. `names` picks some of them. `quality` is
+ * Brotli's: a test that reads the scripts once passes 1, which takes
+ * milliseconds rather than seconds and gives the same scripts.
  */
 export async function buildRuntimes({
   outdir = join(root, "dist", "canvas"),
   names = Object.keys(RUNTIME_ENTRIES),
+  quality = 11,
 } = {}) {
   const { build } = await import("esbuild");
   const dir = join(outdir, "runtime");
@@ -177,7 +180,7 @@ export async function buildRuntimes({
       join(dir, `${name}.js.br`),
       brotliCompressSync(code, {
         params: {
-          [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+          [zlibConstants.BROTLI_PARAM_QUALITY]: quality,
           [zlibConstants.BROTLI_PARAM_SIZE_HINT]: code.length,
         },
       }),
