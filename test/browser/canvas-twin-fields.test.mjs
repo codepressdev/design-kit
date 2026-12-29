@@ -107,6 +107,26 @@ window.addEventListener("message", ({ data }) => {
     window.__said.push(data.ended ? "ended" : data.type.slice(14));
 });
 
+/** From \`__holdLooks()\` on, what page \`b\` says it looks like waits here, and
+ *  its still copy stays as it is, until \`__giveLooks()\`. */
+let looks = null;
+window.addEventListener("message", (event) => {
+  if (!looks || event.data?.type !== "cp-plan-dom-snapshot") return;
+  if (event.source !== document.querySelector('iframe[title="b"]')?.contentWindow)
+    return;
+  event.stopImmediatePropagation();
+  looks.push(event);
+});
+window.__holdLooks = () => {
+  looks = [];
+};
+window.__giveLooks = () => {
+  const held = looks;
+  looks = null;
+  for (const { data, source } of held)
+    window.dispatchEvent(new MessageEvent("message", { data, source }));
+};
+
 /** What page \`b\`, and its bridge of a tap, said in order. */
 window.__heard = [];
 window.addEventListener("message", ({ data, source }) => {
@@ -2371,7 +2391,8 @@ PRESS_CASES.push(
     ["go Delete Ann", undefined],
     true,
   ],
-  // The press itself has the copy drawn again, before the button is up.
+  // Its copy is drawn again between the button's down and its up. (Drawn before
+  // the down, it shows Bob, and Bob is who the person presses.)
   [
     "a search puts the next name in its row, which the copy shows once it is pressed",
     pressedForm(deleteRows(["Ann", "Bob", "Cid"]), FOR_BOB),
@@ -2452,6 +2473,9 @@ for (const [nth, engineOf] of ENGINES.entries())
             await on.answered(1);
             await focused(frame, name);
           }
+          // The copy hears of what is typed only once the button is down.
+          const { held } = typed.at(-1);
+          if (held) await tab.evaluate(() => window.__holdLooks());
           for (const each of typed) {
             if (each.act) await frame.evaluate(each.act);
             else if (each.until)
@@ -2473,8 +2497,18 @@ for (const [nth, engineOf] of ENGINES.entries())
           await mouse.move(place[0] + from, place[1]);
           await mouse.down();
           if (from !== to) await mouse.move(place[0] + to, place[1]);
-          const { held } = typed.at(-1);
-          if (held) await on.goneInCopy(held);
+          if (held) {
+            assert.ok(
+              await on.copy(
+                "b",
+                (root, was) => !!root.querySelector(was),
+                held,
+              ),
+              `${what}: the copy is as it was when the button goes down`,
+            );
+            await tab.evaluate(() => window.__giveLooks());
+            await on.goneInCopy(held);
+          }
           await mouse.up();
           assert.equal(
             await on.revealed(),
