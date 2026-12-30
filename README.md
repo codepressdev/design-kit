@@ -1519,6 +1519,19 @@ it. The reader unpacks files with `DecompressionStream`. Without it, `open`
 rejects with the code `unsupported_browser`, unless the host sends the files
 with `Content-Encoding: gzip`, so the browser has unpacked them already.
 
+Pages that share a large file are all ready the moment it arrives. To show
+them one at a time, so the first is painted before the next is joined, pass
+`open` a `beforeJoin` that waits for the page's turn. `createPageTurns` from
+`@codepress/design-kit/canvas` gives turns by the rank you set:
+`beforeJoin: () => turns.take(path)`.
+
+A download that receives nothing for 20 seconds is given up, and the pages
+waiting for it are rejected. `fetchPart` and `fetchPage` are given an
+`AbortSignal` for `fetch`, so the request ends too. Opening a page again
+tries again. With many pages on one shared file, each would wait in turn: pass
+`partSource(name)`, the file's link or a count of the person's retries, and a
+file given up is rejected at once until that answer changes.
+
 `@codepress/design-kit/canvas/parts/write` writes the form, in Node, one page
 at a time: `createPagePartsWriter({ out })`, then `add(path, html)` for each
 page, `finish()` and `close()`; `indexWithParts(index, result)` adds the lists

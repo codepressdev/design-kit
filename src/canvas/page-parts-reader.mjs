@@ -279,14 +279,69 @@ async function sha256(bytes) {
 }
 
 /** What a caller's fetch gave, as bytes. */
-async function bytesOf(answer) {
+async function bytesOf(answer, arrived) {
   if (answer instanceof Uint8Array || answer instanceof ArrayBuffer)
     return answer;
   if (answer && typeof answer.arrayBuffer === "function") {
     if (answer.ok === false) throw new Error(`HTTP ${answer.status}`);
-    return answer.arrayBuffer();
+    const body = answer.body?.getReader?.();
+    if (!body) return answer.arrayBuffer();
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await body.read();
+      if (done) break;
+      arrived();
+      chunks.push(value);
+      size += value.length;
+    }
+    const bytes = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, at);
+      at += chunk.length;
+    }
+    return bytes;
   }
   throw new Error("nothing was downloaded");
+}
+
+/** How long a download may go without receiving anything before it is given up. */
+export const DOWNLOAD_STALL_MS = 20_000;
+
+/**
+ * The bytes `start(signal)` downloads. Given up, and its signal aborted, once
+ * nothing has arrived for `stallMs`: a limit on silence and not on the whole
+ * download, so a large file on a slow connection that keeps arriving is never
+ * cut off.
+ */
+export async function downloadBytes(
+  start,
+  { stallMs = DOWNLOAD_STALL_MS } = {},
+) {
+  const abort = new AbortController();
+  let timer;
+  let giveUp;
+  const stalled = new Promise((_, reject) => {
+    giveUp = () => {
+      reject(new Error(`nothing arrived for ${Math.round(stallMs / 1000)} s`));
+      abort.abort();
+    };
+  });
+  stalled.catch(() => {});
+  const arrived = () => {
+    if (abort.signal.aborted) return;
+    clearTimeout(timer);
+    timer = setTimeout(giveUp, stallMs);
+  };
+  arrived();
+  try {
+    const answer = await Promise.race([start(abort.signal), stalled]);
+    arrived();
+    return await Promise.race([bytesOf(answer, arrived), stalled]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -299,16 +354,25 @@ async function bytesOf(answer) {
  * that are not what the part's name says, is not kept, so opening the page
  * again tries again.
  *
+ * A download that stops arriving fails as one that broke does, so the pages
+ * waiting for a shared part are let go (`downloadBytes`). A caller that passes
+ * `partSource(name)`, where the part comes from now (its link, or anything that
+ * changes when it is worth another try), has it not asked for again from there:
+ * the next pages that need it fail at once, not after a wait each.
+ *
  * Parts are kept decompressed, up to `maxBytes` in total, the least recently
  * used dropped first (a part larger than the limit is not kept).
  */
 export function createPageReader({
   fetchPart,
+  partSource,
   maxBytes = DEFAULT_PART_CACHE_BYTES,
 }) {
   /** name → bytes, the least recently used first. */
   const held = new Map();
   const flights = new Map();
+  /** name → the source its download stopped arriving from. */
+  const stalled = new Map();
   let heldBytes = 0;
   let clears = 0;
 
@@ -326,7 +390,14 @@ export function createPageReader({
   const readPart = async (name) => {
     let answer;
     try {
-      answer = await bytesOf(await fetchPart(name));
+      const source = partSource?.(name);
+      if (partSource && stalled.has(name) && stalled.get(name) === source)
+        throw new Error("its download stopped arriving");
+      answer = await downloadBytes((signal) => {
+        // Aborted only when it is given up.
+        signal.addEventListener("abort", () => stalled.set(name, source));
+        return fetchPart(name, signal);
+      });
     } catch (cause) {
       throw new PagePartsError(
         "fetch_failed",
@@ -379,7 +450,7 @@ export function createPageReader({
     return flight;
   };
 
-  const openBytes = async ({ fetchPage, parts = [] }) => {
+  const openBytes = async ({ fetchPage, parts = [], beforeJoin }) => {
     // The parts the index named are fetched with the page, not after it. This
     // open holds on to them, so one too large to keep is not fetched twice. One
     // that fails before the page is here is asked for again below.
@@ -391,7 +462,7 @@ export function createPageReader({
     }
     let answer;
     try {
-      answer = await bytesOf(await fetchPage());
+      answer = await downloadBytes(fetchPage);
     } catch (cause) {
       throw new PagePartsError(
         "fetch_failed",
@@ -413,6 +484,7 @@ export function createPageReader({
     const found = await Promise.all(
       page.parts.map((name) => early.get(name) ?? part(name)),
     );
+    await beforeJoin?.();
     return joinStoredPage(page, found);
   };
 
@@ -420,8 +492,11 @@ export function createPageReader({
     /**
      * The page's complete HTML. `fetchPage()` downloads its `.bin` file, as
      * `fetchPart` does a part's; `parts` are the names the index lists for
-     * it (`pagePartNames`), fetched at the same time. Rejects with a
-     * `PagePartsError`; never resolves a page with something missing.
+     * it (`pagePartNames`), fetched at the same time. `beforeJoin()` is
+     * waited for once every file is here and checked, before the page is
+     * joined: pages that share a file are all ready at once, and a viewer
+     * can take them one at a time. Rejects with a `PagePartsError`, or with
+     * what `beforeJoin` threw; never resolves a page with something missing.
      */
     async open(page) {
       return new TextDecoder().decode(await openBytes(page));

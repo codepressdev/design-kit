@@ -31,6 +31,8 @@ import {
 import { KitSource } from "../src/canvas/kit-source.mjs";
 import {
   createPageReader,
+  DOWNLOAD_STALL_MS,
+  downloadBytes,
   pagePartNames,
   parseStoredPage,
   partNameFromUrl,
@@ -272,6 +274,122 @@ test("one open fetches a shared file once, though it came before the page and is
   const failed = () => new Promise((resolve) => setImmediate(resolve));
   assert.equal(await openA(failed), `a ${image}`);
   assert.equal(asked, 2);
+});
+
+test("beforeJoin waits until every file is here, and what it throws rejects the open", async () => {
+  const image = url(blob(20_000));
+  const { out, partFiles: parts } = split([
+    ["screens/a@1.html", `a ${image}`],
+    ["screens/b@1.html", `b ${image}`],
+  ]);
+  const steps = [];
+  const reader = createPageReader({
+    fetchPart: async (name) => {
+      steps.push("part");
+      return readFileSync(join(out, partPath(name)));
+    },
+  });
+  const openA = (beforeJoin) =>
+    reader.open({
+      fetchPage: async () => {
+        steps.push("page");
+        return readFileSync(join(out, storedPagePath("screens/a@1.html")));
+      },
+      parts,
+      beforeJoin,
+    });
+  const html = await openA(() => {
+    steps.push(`join, ${reader.cachedBytes > 0}`);
+  });
+  assert.equal(html, `a ${image}`);
+  assert.deepEqual(steps, ["part", "page", "join, true"]);
+  await assert.rejects(
+    openA(() => {
+      throw new Error("closed");
+    }),
+    /closed/,
+  );
+});
+
+test("a download is given up once nothing arrives, however far it got, and never while it keeps arriving", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const settled = () => new Promise((done) => setImmediate(done));
+  let send;
+  const body = () =>
+    new Response(
+      new ReadableStream({ start: (stream) => void (send = stream) }),
+    );
+  let signal;
+  const slow = downloadBytes(() => body(), { stallMs: 1000 });
+  for (const text of ["a", "b", "c", "d"]) {
+    await settled();
+    t.mock.timers.tick(900);
+    send.enqueue(Buffer.from(text));
+  }
+  await settled();
+  send.close();
+  assert.equal(new TextDecoder().decode(await slow), "abcd");
+
+  const half = downloadBytes(
+    (given) => {
+      signal = given;
+      return body();
+    },
+    { stallMs: 1000 },
+  );
+  await settled();
+  send.enqueue(Buffer.from("a"));
+  await settled();
+  t.mock.timers.tick(999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  await assert.rejects(half, /nothing arrived for 1 s/);
+  assert.equal(signal.aborted, true);
+
+  // One that never answers at all.
+  const silent = downloadBytes(() => new Promise(() => {}), { stallMs: 1000 });
+  t.mock.timers.tick(1000);
+  await assert.rejects(silent, /nothing arrived/);
+});
+
+test("a shared file that stops arriving is asked for again, but only from a new source for a caller that names it", async (t) => {
+  const image = url(blob(20_000));
+  const { out, partFiles } = split([
+    ["screens/a@1.html", `a ${image}`],
+    ["screens/b@1.html", `b ${image}`],
+  ]);
+  const good = readFileSync(join(out, partPath(partFiles[0])));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const named of [true, false]) {
+    let source = "first link";
+    let answer = new Promise(() => {});
+    let asked = 0;
+    const reader = createPageReader({
+      fetchPart: () => {
+        asked += 1;
+        return answer;
+      },
+      ...(named ? { partSource: () => source } : {}),
+    });
+    const waiting = open(out, "screens/a@1.html", reader);
+    // The page's own file comes first, and says which shared file it needs.
+    while (!asked) await new Promise((done) => setImmediate(done));
+    t.mock.timers.tick(DOWNLOAD_STALL_MS);
+    await assert.rejects(waiting, { code: "fetch_failed", part: partFiles[0] });
+    asked = 0;
+    answer = good;
+    if (!named) {
+      assert.equal(await open(out, "screens/b@1.html", reader), `b ${image}`);
+      continue;
+    }
+    await assert.rejects(open(out, "screens/b@1.html", reader), {
+      code: "fetch_failed",
+      part: partFiles[0],
+    });
+    assert.equal(asked, 0);
+    source = "link signed since";
+    assert.equal(await open(out, "screens/b@1.html", reader), `b ${image}`);
+  }
 });
 
 test("a missing or damaged shared file is an error that names it, and is asked for again", async () => {

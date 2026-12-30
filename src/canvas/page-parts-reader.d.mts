@@ -90,12 +90,28 @@ export function joinStoredPage(
 /** What a caller's fetch resolves. A `Response` that is not ok is an error. */
 export type StoredFile = Response | ArrayBuffer | Uint8Array;
 
+/** How long a download may go without receiving anything before it is given up. */
+export const DOWNLOAD_STALL_MS: number;
+/**
+ * The bytes `start(signal)` downloads. Rejects, and aborts the signal, once
+ * nothing has arrived for `stallMs`; a slow download that keeps arriving is
+ * never cut off.
+ */
+export function downloadBytes(
+  start: (signal: AbortSignal) => StoredFile | Promise<StoredFile>,
+  options?: { stallMs?: number },
+): Promise<ArrayBuffer | Uint8Array>;
+
 export interface OpenPageOptions {
-  /** Downloads the page's `.bin` file. */
-  fetchPage: () => StoredFile | Promise<StoredFile>;
+  /** Downloads the page's `.bin` file. `signal` aborts when it stalls. */
+  fetchPage: (signal: AbortSignal) => StoredFile | Promise<StoredFile>;
   /** The parts the index lists for it (`pagePartNames`), fetched at the same
    *  time as the page. Without them they are fetched once it has arrived. */
   parts?: readonly string[];
+  /** Waited for once every file is here and checked, before the page is
+   *  joined, so a viewer can join pages one at a time. What it throws
+   *  rejects the open. */
+  beforeJoin?: () => unknown;
 }
 
 export interface PageReader {
@@ -115,9 +131,15 @@ export interface PageReader {
  * up to `maxBytes` decompressed, the least recently used dropped first.
  * `fetchPart(name)` downloads `parts/<name>.bin`, by whatever link the
  * caller has. A fetch that failed is not kept: opening the page again tries
- * again.
+ * again. Pass `partSource(name)`, where the part comes from now (its link,
+ * say), to have one whose download stopped arriving fail at once, not after
+ * another wait, until that answers something else.
  */
 export function createPageReader(options: {
-  fetchPart: (name: string) => StoredFile | Promise<StoredFile>;
+  fetchPart: (
+    name: string,
+    signal: AbortSignal,
+  ) => StoredFile | Promise<StoredFile>;
+  partSource?: (name: string) => unknown;
   maxBytes?: number;
 }): PageReader;

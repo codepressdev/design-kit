@@ -169,6 +169,8 @@ export function KitApp({ config }: { config: ViewerConfig }) {
   const [search, setSearch] = useState("");
   const [alone, setAlone] = useState<string | null>(null);
   const [inView, setInView] = useState<string | null>(null);
+  // Every card on screen: read and shown before a nearer one that is off it.
+  const [shown, setShown] = useState<string[]>([]);
   const [gapsDismissed, setGapsDismissed] = useState(false);
   const [poolOpen, setPoolOpen] = useState(false);
   const [fullDismissed, setFullDismissed] = useState(false);
@@ -204,7 +206,7 @@ export function KitApp({ config }: { config: ViewerConfig }) {
     [index, surface, viewport, search, theme],
   );
   const base = useMemo(() => indexUrl(config), [config]);
-  const { docs, retry } = useKitDocs(base, cards, [alone, inView]);
+  const { docs, retry } = useKitDocs(base, cards, [alone, inView, ...shown]);
 
   const placements = useMemo(
     () =>
@@ -735,7 +737,12 @@ export function KitApp({ config }: { config: ViewerConfig }) {
             </p>
           </div>
         ) : (
-          <PlanCanvas view={view} pages={pages} onPageInView={setInView} />
+          <PlanCanvas
+            view={view}
+            pages={pages}
+            onPageInView={setInView}
+            onPagesInView={setShown}
+          />
         )}
       </main>
       {aloneCard ? (

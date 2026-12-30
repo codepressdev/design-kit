@@ -12,6 +12,7 @@ export * from "./pageControls.ts";
 export * from "./pageHtml.ts";
 export * from "./engine.ts";
 export * from "./fetchQueue.ts";
+export * from "./pageTurns.ts";
 export * from "./pagePicture.ts";
 export * from "./pictureModel.ts";
 export * from "./pictureStore.ts";

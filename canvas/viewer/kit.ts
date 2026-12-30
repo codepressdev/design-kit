@@ -14,6 +14,7 @@ import {
   planFetchRanks,
   PLAN_FETCH_CONCURRENCY,
 } from "../src/fetchQueue.ts";
+import { createPageTurns } from "../src/pageTurns.ts";
 import { planPagePaper, type PlanPagePaper } from "../src/shadowTwin.ts";
 import {
   createPageReader,
@@ -421,16 +422,24 @@ export function useKitDocs(
       rank: (key) => ranks.current.get(key) ?? Infinity,
     }),
   );
+  // Pages in parts are joined and shown one at a time, the one in view first.
+  const [turns] = useState(() =>
+    createPageTurns({ rank: (key) => ranks.current.get(key) ?? Infinity }),
+  );
   // Shared files that failed: the browser may have kept the answer.
   const failedParts = useRef(new Set<string>());
+  // Counts Try again: one that stopped arriving is asked for again then.
+  const tries = useRef(0);
   const reader = useMemo(
     () =>
       createPageReader({
-        fetchPart: (name) =>
+        fetchPart: (name, signal) =>
           // Named by its content, so a copy the browser has is the file.
           fetch(new URL(partPath(name), baseUrl).href, {
             cache: failedParts.current.has(name) ? "reload" : "default",
+            signal,
           }),
+        partSource: () => tries.current,
       }),
     [baseUrl],
   );
@@ -463,9 +472,18 @@ export function useKitDocs(
           try {
             const url = new URL(parts ? storedPagePath(path) : path, baseUrl);
             url.searchParams.set("rev", rev);
-            const fetchPage = () => fetch(url.href, { cache: "no-store" });
+            const fetchPage = (signal?: AbortSignal) =>
+              fetch(url.href, { cache: "no-store", signal });
             let html: string;
-            if (parts) html = await reader.open({ fetchPage, parts });
+            if (parts)
+              html = await reader.open({
+                fetchPage,
+                parts,
+                beforeJoin: async () => {
+                  if (!(await turns.take(id, current)))
+                    throw new Error("The page is no longer wanted");
+                },
+              });
             else {
               const response = await fetchPage();
               if (!response.ok) throw new Error(String(response.status));
@@ -485,7 +503,7 @@ export function useKitDocs(
         { urgent },
       );
     },
-    [queue, baseUrl, reader],
+    [queue, baseUrl, reader, turns],
   );
   useEffect(() => {
     for (const card of cards) {
@@ -496,6 +514,7 @@ export function useKitDocs(
   }, [cards, load]);
   const retry = useCallback(
     (card: KitCard) => {
+      tries.current += 1;
       setDocs((held) => ({ ...held, [card.id]: { status: "loading" } }));
       load(card, true);
     },
