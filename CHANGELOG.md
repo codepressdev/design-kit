@@ -1,5 +1,15 @@
 # @codepress/design-kit
 
+## 0.40.0
+
+### Minor Changes
+
+- 4eb7c65: `design-kit canvas build --kit` writes a much smaller site: the fonts, styles and images its pages share are stored once, in `parts/`, instead of inside every page. A kit whose pages repeat large fonts went from 13.7 GB to 133 MB. The canvas looks and works the same, downloads each shared file once, and still opens sites built by earlier versions.
+
+  If you link straight to a page, such as `screens/<id>@<width>.html`, add `--complete-pages` to `design-kit canvas build --kit` or `design-kit upload --canvas`: pages are complete HTML files only with that option. The canvas supports Chrome and Edge 111, Safari 16.4, Firefox 115 and newer.
+
+  New exports: `@codepress/design-kit/canvas/parts` opens such pages in your own viewer, and `@codepress/design-kit/canvas/parts/write` writes them. `canvas-index.json` gains `part_files` and `parts`, which the `validateCanvasIndex` of earlier versions refuses.
+
 ## 0.39.16
 
 ### Patch Changes
