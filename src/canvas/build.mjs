@@ -11,6 +11,7 @@
  * Each URL page's site is asked whether it may be framed, as the live
  * canvas does.
  */
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import nodePath from "node:path";
 
@@ -109,25 +110,43 @@ export async function buildCanvasFile({ out, ...options }) {
  * as a static folder any static host serves (GitHub Pages, Cloudflare
  * Pages, Vercel, an S3 or R2 bucket), with no server of ours:
  *
- *     index.html            the viewer, loading assets/ and the index
- *     assets/viewer.js|css  the prebuilt viewer
- *     canvas-index.json     the shared index (kit-index.mjs)
- *     screens/<id>@<w>.html every screen, each state in one document
- *     components/…          every component card (unless `components` is false)
- *     .nojekyll             so GitHub Pages serves every file as it is
+ *     index.html                the viewer, loading assets/ and the index
+ *     assets/viewer.js|css      the prebuilt viewer
+ *     canvas-index.json         the shared index (kit-index.mjs)
+ *     screens/<id>@<w>.html.bin every screen, each state in one document
+ *     components/…              every component card (unless `components` is
+ *                               false)
+ *     parts/<sha256>.bin        the fonts, styles and images they share
+ *     .nojekyll                 so GitHub Pages serves every file as it is
+ *
+ * The pages are stored in parts (page-parts.mjs), which the viewer joins.
+ * With `completePages` each is one complete `screens/<id>@<w>.html` that
+ * opens by its own address, and there is no `parts/`.
  *
  * Every path is relative, so the site works under any base path (a
  * project's GitHub Pages site is under /<repo>/). Only `screens/`,
- * `components/` and `assets/` are emptied before writing: nothing else in
- * `out` is removed. Resolves `{ index, written, failed }`.
+ * `components/`, `assets/` and the shared files in `parts/` are emptied
+ * before writing: nothing else in `out` is removed. `scratch` is where
+ * pieces of pages wait meanwhile (default: the system's temporary folder).
+ * Resolves `{ index, written, failed, whole }`, `whole` the pages that
+ * could not be split.
  */
-export async function buildKitSite({ source, out, viewerDir, log = () => {} }) {
+export async function buildKitSite({
+  source,
+  out,
+  viewerDir,
+  completePages = false,
+  scratch,
+  log = () => {},
+}) {
   const { CANVAS_INDEX_FILE, indexDocuments } = await import("./kit-index.mjs");
+  const { createPagePartsWriter, indexWithParts, removeParts } =
+    await import("./page-parts.mjs");
   const { copyFileSync, rmSync } = await import("node:fs");
   const assets = await viewerAssets(viewerDir);
-  const index = source.index;
   for (const folder of ["screens", "components", "assets"])
     rmSync(nodePath.join(out, folder), { recursive: true, force: true });
+  removeParts(out);
   mkdirSync(nodePath.join(out, "assets"), { recursive: true });
   copyFileSync(
     nodePath.join(assets.dir, "viewer.js"),
@@ -137,28 +156,53 @@ export async function buildKitSite({ source, out, viewerDir, log = () => {} }) {
     nodePath.join(assets.dir, "viewer.css"),
     nodePath.join(out, "assets", "viewer.css"),
   );
+  let index = source.index;
   const failed = [];
+  let whole = [];
   let written = 0;
   const documents = indexDocuments(index);
-  for (const doc of documents) {
-    let html;
-    try {
-      html = source.compose(doc.item, doc.width, doc.theme);
-    } catch (error) {
-      failed.push({ path: doc.path, reason: String(error?.message ?? error) });
-      continue;
+  const writer = completePages ? null : createPagePartsWriter({ out, scratch });
+  try {
+    for (const doc of documents) {
+      let html;
+      try {
+        html = source.compose(doc.item, doc.width, doc.theme);
+      } catch (error) {
+        failed.push({
+          path: doc.path,
+          reason: String(error?.message ?? error),
+        });
+        continue;
+      }
+      if (writer) writer.add(doc.path, html);
+      else {
+        const file = nodePath.join(out, ...doc.path.split("/"));
+        mkdirSync(nodePath.dirname(file), { recursive: true });
+        writeFileSync(file, html);
+      }
+      written += 1;
+      if (written % 200 === 0)
+        log(`${written} of ${documents.length} documents`);
     }
-    const file = nodePath.join(out, ...doc.path.split("/"));
-    mkdirSync(nodePath.dirname(file), { recursive: true });
-    writeFileSync(file, html);
-    written += 1;
-    if (written % 200 === 0) log(`${written} of ${documents.length} documents`);
+    if (writer) {
+      const result = writer.finish();
+      index = indexWithParts(index, result);
+      whole = result.whole;
+    }
+  } finally {
+    writer?.close();
   }
   writeFileSync(
     nodePath.join(out, CANVAS_INDEX_FILE),
     `${JSON.stringify(index)}\n`,
   );
   writeFileSync(nodePath.join(out, ".nojekyll"), "");
+  // A browser that keeps an earlier build's viewer cannot read pages in
+  // parts, so the address says which viewer it is.
+  const version = (text) =>
+    completePages
+      ? ""
+      : `?v=${createHash("sha256").update(text).digest("hex").slice(0, 12)}`;
   writeFileSync(
     nodePath.join(out, "index.html"),
     viewerHtml({
@@ -170,10 +214,13 @@ export async function buildKitSite({ source, out, viewerDir, log = () => {} }) {
         exportedAt: index.built_at,
         kit: { index: CANVAS_INDEX_FILE },
       },
-      hrefs: { css: "assets/viewer.css", js: "assets/viewer.js" },
+      hrefs: {
+        css: `assets/viewer.css${version(assets.css)}`,
+        js: `assets/viewer.js${version(assets.js)}`,
+      },
       // A folder canvas that holds this site does not show it as a page.
       headExtra: `<meta name="${EXPORT_MARK}" content="1">`,
     }),
   );
-  return { index, written, failed };
+  return { index, written, failed, whole };
 }

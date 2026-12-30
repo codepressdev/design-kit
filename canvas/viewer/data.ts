@@ -75,7 +75,8 @@ export type DocLoad =
       paper: PlanPagePaper;
       version: number;
     }
-  | { status: "error"; version: number };
+  /** `reason`: what went wrong, when it says more than "could not load". */
+  | { status: "error"; version: number; reason?: string };
 
 /**
  * Each page's document, by key. Live, a page's document is read again when

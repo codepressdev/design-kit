@@ -22,6 +22,7 @@ import { get } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { gunzipSync } from "node:zlib";
 
 import { canvasCommand } from "../src/canvas/cli.mjs";
 import {
@@ -32,6 +33,7 @@ import {
   parseDocumentPath,
   validateCanvasIndex,
 } from "../src/canvas/kit-index.mjs";
+import { storedPagePath } from "../src/canvas/page-parts-reader.mjs";
 import { KitSource, resolveKit } from "../src/canvas/kit-source.mjs";
 import * as api from "../src/index.mjs";
 import { loadKit } from "../src/kit.mjs";
@@ -242,7 +244,7 @@ test("canvas build --kit --out writes a static site: index.html, canvas-index.js
   assert.deepEqual(validateCanvasIndex(index), []);
   assert.equal(index.title, "acme/app");
   for (const doc of indexDocuments(index))
-    assert.ok(existsSync(join(site, doc.path)), doc.path);
+    assert.ok(existsSync(join(site, storedPagePath(doc.path))), doc.path);
   assert.equal(existsSync(join(site, "screens", "gone@1280.html")), false);
   assert.equal(readFileSync(join(site, "CNAME"), "utf8"), "kit.example.com\n");
   assert.ok(existsSync(join(site, ".nojekyll")));
@@ -252,8 +254,14 @@ test("canvas build --kit --out writes a static site: index.html, canvas-index.js
   );
   // Every path relative: the site works under a project's /<repo>/ path.
   const page = readFileSync(join(site, "index.html"), "utf8");
-  assert.match(page, /<script type="module" src="assets\/viewer\.js">/);
-  assert.match(page, /<link rel="stylesheet" href="assets\/viewer\.css">/);
+  assert.match(
+    page,
+    /<script type="module" src="assets\/viewer\.js\?v=[0-9a-f]+">/,
+  );
+  assert.match(
+    page,
+    /<link rel="stylesheet" href="assets\/viewer\.css\?v=[0-9a-f]+">/,
+  );
   const config = JSON.parse(
     /<script type="application\/json" id="cpc-viewer-config">([^<]*)<\/script>/.exec(
       page,
@@ -263,7 +271,9 @@ test("canvas build --kit --out writes a static site: index.html, canvas-index.js
   assert.equal(config.mode, "static");
   // Dark documents are composed dark.
   assert.match(
-    readFileSync(join(site, "screens", "home@1280.dark.html"), "utf8"),
+    gunzipSync(
+      readFileSync(join(site, "screens", "home@1280.dark.html.bin")),
+    ).toString("utf8"),
     /<html[^>]*class="[^"]*dark/,
   );
 

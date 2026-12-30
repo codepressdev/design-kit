@@ -39,6 +39,14 @@
       "default": "./dist/canvas/react.mjs"
     },
     "./canvas/canvas.css": "./dist/canvas/canvas.css",
+    "./canvas/parts": {
+      "types": "./src/canvas/page-parts-reader.d.mts",
+      "default": "./src/canvas/page-parts-reader.mjs"
+    },
+    "./canvas/parts/write": {
+      "types": "./src/canvas/page-parts.d.mts",
+      "default": "./src/canvas/page-parts.mjs"
+    },
     "./canvas/src/*": "./canvas/src/*",
     "./schema.json": "./schema/design-kit.config.schema.json",
     "./canvas-index.schema.json": "./schema/canvas-index.schema.json",

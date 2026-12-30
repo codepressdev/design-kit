@@ -358,6 +358,10 @@ body {
   .cpv-bar .cpv-button {
     height: 32px;
   }
+  .cpv-empty .cpv-button {
+    height: 44px;
+    padding: 0 16px;
+  }
   .cpv-icon-button {
     width: 32px;
     height: 32px;
@@ -738,6 +742,7 @@ body {
 }
 
 .cpv-page-error {
+  color: var(--cpv-foreground);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -746,6 +751,43 @@ body {
 
 .cpv-page-error p {
   margin: 0;
+}
+
+/* On a touch screen the canvas takes no pointer over its pages; a page that
+   failed has a button to press. */
+.cpv-page-error .cpv-button {
+  pointer-events: auto;
+}
+
+/* A kit opens zoomed out, so its cards' text is sized for that: large enough to
+   read at a third of its size. A short card's is smaller, and its reason is
+   cut off before its button is. */
+.cpv-page-wait--kit {
+  container-type: size;
+}
+
+.cpv-page-error--kit {
+  gap: 0.4em;
+  max-height: 100%;
+  font-size: clamp(13px, min(max(28px, 3.2cqw), 7cqh), 40px);
+}
+
+.cpv-page-error--kit .cpv-page-error-reason {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cpv-page-error--kit .cpv-button {
+  flex: none;
+  height: auto;
+  padding: 0.3em 0.7em;
+  font-size: inherit;
+}
+
+.cpv-page-error-reason {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--cpv-muted-foreground);
 }
 
 .cpv-link-card {
@@ -803,6 +845,10 @@ body {
 .cpv-empty p {
   margin: 0;
   max-width: 360px;
+}
+
+.cpv-empty p + .cpv-button {
+  margin-top: 8px;
 }
 
 .cpv-notices {
@@ -914,6 +960,19 @@ body {
   width: 100%;
   min-height: 0;
   border: 0;
+}
+
+/* Loading: this view is outside the canvas, which colours and sizes it. */
+.cpv-alone-frame .cpc-skeleton {
+  width: min(560px, 80%);
+}
+
+.cpv-alone-frame .cpc-skeleton-row {
+  background-color: var(--cpv-border);
+}
+
+.cpv-alone .cpv-empty {
+  background: var(--cpv-background);
 }
 
 .cpv-center {

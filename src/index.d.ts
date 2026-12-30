@@ -418,6 +418,8 @@ export interface CanvasIndexItem {
   rows: Record<string, Record<string, string>>;
   /** Each width's document, relative to the index, by theme. */
   files: Record<string, Partial<Record<CanvasTheme, string>>>;
+  /** Each width's shared files, by theme, as positions in `part_files`. */
+  parts?: Record<string, Partial<Record<CanvasTheme, number[]>>>;
   /** Changes whenever that width's document does. */
   rev: Record<string, string>;
 }
@@ -453,6 +455,9 @@ export interface CanvasIndex {
   states: string[];
   themes: CanvasTheme[];
   groups: { id: string; title: string; screens: string[] }[];
+  /** Present when the pages are stored in parts
+   *  (`@codepress/design-kit/canvas/parts`): each shared file's name. */
+  part_files?: string[];
   screens: CanvasIndexScreen[];
   component_groups: { id: string; title: string; components: string[] }[];
   components: CanvasIndexComponent[];

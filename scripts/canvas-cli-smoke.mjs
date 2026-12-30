@@ -220,10 +220,10 @@ try {
   const firstDoc =
     siteIndex.screens[0].files[siteIndex.screens[0].widths[0]].light;
   if (
-    !existsSync(join(site, firstDoc)) ||
+    !existsSync(join(site, `${firstDoc}.bin`)) ||
     !existsSync(join(site, "assets", "viewer.js"))
   )
-    fail(`the kit site lacks ${firstDoc} or its viewer`);
+    fail(`the kit site lacks ${firstDoc}.bin or its viewer`);
   console.log(`design-kit kit canvas build: ${kitBuilt.stdout.trim()}`);
 
   canvas = spawn(

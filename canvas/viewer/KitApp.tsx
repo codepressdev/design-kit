@@ -364,7 +364,7 @@ export function KitApp({ config }: { config: ViewerConfig }) {
             return (
               <div
                 style={frame.style}
-                className="cpv-page-wait"
+                className="cpv-page-wait cpv-page-wait--kit"
                 data-testid={
                   doc?.status === "error"
                     ? "canvas-page-error"
@@ -372,11 +372,14 @@ export function KitApp({ config }: { config: ViewerConfig }) {
                 }
               >
                 {doc?.status === "error" ? (
-                  <div className="cpv-page-error">
+                  <div className="cpv-page-error cpv-page-error--kit">
                     <p>Couldn't load {item.title}</p>
+                    {doc.reason ? (
+                      <p className="cpv-page-error-reason">{doc.reason}</p>
+                    ) : null}
                     <button
                       type="button"
-                      className="cpv-button cpv-button--small"
+                      className="cpv-button cpv-button--primary"
                       onClick={() => retry(card)}
                     >
                       Try again
@@ -448,6 +451,8 @@ export function KitApp({ config }: { config: ViewerConfig }) {
       : (aloneCard.item.main[String(aloneCard.width)] ?? "");
   const stateGroup = index?.state_group;
   const aloneLoad = useMemo((): DocLoad => {
+    if (aloneDoc?.status === "error")
+      return { status: "error", version: 1, reason: aloneDoc.reason };
     if (aloneDoc?.status !== "ready" || stateGroup === undefined)
       return { status: "loading" };
     const html = applyKitStatesToHtml(aloneDoc.html, {
@@ -745,6 +750,7 @@ export function KitApp({ config }: { config: ViewerConfig }) {
             version: 1,
           }}
           doc={aloneLoad}
+          onRetry={() => retry(aloneCard)}
           onClose={() => setAlone(null)}
         />
       ) : null}

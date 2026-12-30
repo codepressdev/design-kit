@@ -317,6 +317,38 @@ test(
 );
 
 test(
+  "a page opened alone that could not be read has a Try again that reads it",
+  // slow-test-ok: launches a real browser, which takes seconds on a cold Windows runner
+  { timeout: 30_000 },
+  async () => {
+    const server = await serve(sampleFolder("alone-retry"));
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      let broken = true;
+      await page.route(/_canvas\/doc\?key=plan\.html/, (route) =>
+        broken ? route.fulfill({ status: 500, body: "" }) : route.continue(),
+      );
+      await page.goto(server.url);
+      const card = page.locator('[data-page-key^="plan.html|"]');
+      await card.locator("[data-testid=canvas-page-error]").waitFor();
+      await card.locator("[data-testid=canvas-open-page]").click();
+      const error = page.locator("[data-testid=canvas-page-alone-error]");
+      await error.waitFor();
+      broken = false;
+      await error.getByRole("button", { name: "Try again" }).click();
+      await page
+        .frameLocator("[data-testid=canvas-page-alone-frame]")
+        .getByRole("heading", { name: "Plan page" })
+        .waitFor();
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  },
+);
+
+test(
   "the bar names a folder outside the working folder by its name, marks chips it cannot fit, and the Pages menu works from the keyboard",
   // slow-test-ok: launches a real browser, which takes seconds on a cold Windows runner
   { timeout: 30_000 },

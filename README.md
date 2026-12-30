@@ -336,7 +336,9 @@ that says so.
 [kit canvas](#the-whole-app-on-one-canvas-design-kit-canvas---kit) as a static
 site at `<prefix>/<branch>/canvas/` (an `aws s3 sync --delete`, after the
 kit). Serve that folder (an R2 custom domain, or S3 static website hosting)
-to share it. Other storage types refuse `--canvas`; use `init --pages`.
+to share it. To link straight to one page there, add `--complete-pages`
+([why](#the-whole-app-on-one-canvas-design-kit-canvas---kit)). Other storage
+types refuse `--canvas`; use `init --pages`.
 
 **GitHub Enterprise Server.** `codepress` storage works only for
 repositories on github.com: CodePress connects github.com repositories and
@@ -771,10 +773,11 @@ whole screens, and motion (scroll-linked blur, springs).
 ```bash
 design-kit init            [--root dir] [--dry-run] [--force] [--workflow-only]
                            [--storage github|codepress|s3|r2] [--pages]
-design-kit upload          --dir kit [--config f] [--branch b] [--sha commit] [--canvas]
+design-kit upload          --dir kit [--config f] [--branch b] [--sha commit]
+                           [--canvas] [--complete-pages]
 design-kit canvas --kit    [kit-dir] [--poll seconds] [--branch b] [--config f] [--port n]
                            [--live-tiles n] [--no-simulators]
-design-kit canvas build --kit [kit-dir] --out dir [--no-components]
+design-kit canvas build --kit [kit-dir] --out dir [--no-components] [--complete-pages]
 design-kit canvas --live   local-url [paths…] [--config f] [--port n]
 design-kit fetch           [--branch b] [--out dir] [--config f] [--repo owner/name]
                            [--token-file f]
@@ -1445,17 +1448,81 @@ as `design-kit fetch` does.
   (5 or more) also asks the storage for a newer kit and fetches it.
 - **Static site.** `design-kit canvas build --kit [kit-dir] --out <folder>`
   writes the same canvas as plain files: `index.html`, `canvas-index.json`,
-  `assets/` (the viewer), `.nojekyll`, and `screens/<id>@<width>[.dark].html`
-  and `components/…` for every screen, width and theme. Every path is
-  relative, so it works from any host or sub-path (GitHub Pages, Cloudflare
-  Pages, Vercel, a bucket). `--no-components` leaves the stories out. It
-  replaces only `screens/`, `components/` and `assets/` in that folder.
+  `assets/` (the viewer), `.nojekyll`, every screen and component at each
+  width and theme in `screens/` and `components/`, and `parts/`, which holds
+  the fonts, styles and images they share, once. A kit whose pages repeat
+  large fonts takes about a hundredth of the space it would as complete
+  pages. Every path is relative, so it works from any host or sub-path
+  (GitHub Pages, Cloudflare Pages, Vercel, a bucket); the host only has to
+  serve files. `--no-components` leaves the stories out. It replaces only
+  `screens/`, `components/`, `assets/` and its own files in `parts/` in that
+  folder.
+- **Links to one page need `--complete-pages`.** By default a page is stored
+  as `screens/<id>@<width>[.dark].html.bin`, which the canvas joins with its
+  shared parts, so `screens/<id>@<width>.html` is not a page you can open or
+  link to. `design-kit canvas build --kit --complete-pages` (and
+  `design-kit upload --canvas --complete-pages`) writes each page as one
+  complete HTML file at that address instead, as versions before this one
+  did. The canvas opens both kinds of site, and sites built by earlier
+  versions.
+- **Browsers.** The canvas supports Chrome and Edge 111, Safari 16.4,
+  Firefox 115 and newer. Where a browser runs it but has no
+  `DecompressionStream` to unpack the pages, each card says it is too old.
 - **`canvas-index.json`** (`schema_version: 1`, schema
   `@codepress/design-kit/canvas-index.schema.json`): the kit's commit,
   branch and times, its groups and screens (each with its widths, states,
   rows, documents and a revision per width), its component groups and
-  components, and its gaps. `buildCanvasIndex` and `validateCanvasIndex` are
-  exported for a hosted indexer.
+  components, and its gaps. When the pages are stored in parts it also has
+  `part_files`, the shared files, and `parts` on each screen and component,
+  the ones each page needs. `buildCanvasIndex` and `validateCanvasIndex` are
+  exported for a hosted indexer. An earlier version's `validateCanvasIndex`
+  refuses an index with those two fields.
+
+#### Pages stored in parts, from your own code
+
+`@codepress/design-kit/canvas/parts` opens such pages in a browser (it
+imports nothing), with your own way of fetching files:
+
+```js
+import {
+  createPageReader,
+  pagePartNames,
+  partPath,
+  storedPagePath,
+} from "@codepress/design-kit/canvas/parts";
+
+const site = "https://kit.example.com/";
+const index = await (await fetch(`${site}canvas-index.json`)).json();
+const reader = createPageReader({
+  fetchPart: (name) => fetch(site + partPath(name)),
+});
+
+const screen = index.screens[0];
+const width = screen.widths[0];
+const path = screen.files[width].light;
+const parts = pagePartNames(index, screen, width, "light");
+// null for a site of complete pages: `path` is the page itself.
+const html = parts
+  ? await reader.open({
+      fetchPage: () => fetch(site + storedPagePath(path)),
+      parts,
+    })
+  : await (await fetch(site + path)).text();
+```
+
+Keep one reader for the whole canvas: it downloads each shared part once and
+keeps them, up to `maxBytes` (128 MB by default). It checks each part against
+the SHA-256 in its name, so a host that answers with something else is an error
+too. `open` rejects with a `PagePartsError` when anything is missing or damaged,
+whose `part` names the shared part that failed, and never gives a page without
+it. The reader unpacks files with `DecompressionStream`. Without it, `open`
+rejects with the code `unsupported_browser`, unless the host sends the files
+with `Content-Encoding: gzip`, so the browser has unpacked them already.
+
+`@codepress/design-kit/canvas/parts/write` writes the form, in Node, one page
+at a time: `createPagePartsWriter({ out })`, then `add(path, html)` for each
+page, `finish()` and `close()`; `indexWithParts(index, result)` adds the lists
+to the index.
 
 ### Live iOS simulators on the kit canvas
 

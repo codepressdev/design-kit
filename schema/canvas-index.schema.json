@@ -73,6 +73,12 @@
       "items": { "$ref": "#/$defs/screenGroup" },
       "description": "The screens' groups (the pages' `group`), in order; screens with none are under \"Screens\", last."
     },
+    "part_files": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+      "description": "Present when the pages are stored in parts: each document is then at <path>.bin, and this names every shared file, parts/<name>.bin, by the SHA-256 of its content before gzip. Without it, each document is a complete HTML file at its path."
+    },
     "screens": { "type": "array", "items": { "$ref": "#/$defs/screen" } },
     "component_groups": {
       "type": "array",
@@ -120,12 +126,24 @@
     },
     "files": {
       "type": "object",
-      "description": "Width → theme → the document's path, relative to the index: screens/<id>@<width>.html, or .dark.html.",
+      "description": "Width → theme → the document's path, relative to the index: screens/<id>@<width>.html, or .dark.html. With part_files, the file stored is that path with .bin added.",
       "additionalProperties": {
         "type": "object",
         "additionalProperties": {
           "type": "string",
           "pattern": "^(screens|components)/[a-z0-9][a-z0-9._-]*@[0-9]+(\\.dark)?\\.html$"
+        }
+      }
+    },
+    "parts": {
+      "type": "object",
+      "description": "Width → theme → the shared files that document needs, as positions in part_files, in the order its own recipe lists them.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "array",
+          "maxItems": 5,
+          "items": { "type": "integer", "minimum": 0 }
         }
       }
     },
@@ -205,6 +223,7 @@
         },
         "rows": { "$ref": "#/$defs/rows" },
         "files": { "$ref": "#/$defs/files" },
+        "parts": { "$ref": "#/$defs/parts" },
         "rev": {
           "$ref": "#/$defs/stringByWidth",
           "description": "Width → a revision that changes whenever the document would."
@@ -263,6 +282,7 @@
         "main": { "$ref": "#/$defs/stringByWidth" },
         "rows": { "$ref": "#/$defs/rows" },
         "files": { "$ref": "#/$defs/files" },
+        "parts": { "$ref": "#/$defs/parts" },
         "rev": { "$ref": "#/$defs/stringByWidth" }
       }
     },

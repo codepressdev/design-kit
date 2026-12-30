@@ -533,11 +533,10 @@ test("--no-simulators and a static export carry no live tiles", async () => {
   assert.equal(status.status, 404);
 
   const out = join(scratch, "site");
-  const code = await canvasCommand(["build", "--kit", kitDir, "--out", out], {
-    out: () => {},
-    err: () => {},
-    viewerDir,
-  });
+  const code = await canvasCommand(
+    ["build", "--kit", kitDir, "--out", out, "--complete-pages"],
+    { out: () => {}, err: () => {}, viewerDir },
+  );
   assert.equal(code, 0);
   const index = readFileSync(join(out, "index.html"), "utf8");
   assert.doesNotMatch(index, /iosLive/);

@@ -561,7 +561,7 @@ test("upload --canvas (or storage.canvas) publishes the kit canvas's static site
     join("assets", "viewer.js"),
   ])
     assert.ok(names.includes(name), name);
-  assert.ok(names.some((name) => name.startsWith("screens")));
+  assert.ok(names.some((name) => /^screens.*\.html\.bin$/.test(name)));
   const index = JSON.parse(
     Buffer.from(published.files["canvas-index.json"], "base64").toString(
       "utf8",
@@ -572,6 +572,19 @@ test("upload --canvas (or storage.canvas) publishes the kit canvas's static site
   assert.match(lines.join("\n"), /^canvas=kits\/main\/canvas\/$/m);
   // The scratch site is gone.
   assert.deepEqual(readdirSync(env.TMPDIR), []);
+  // Complete pages, when asked for.
+  const quiet = mock.method(console, "log", () => {});
+  try {
+    await uploadCommand(
+      { config, dir: KIT, "complete-pages": true },
+      { env, aws, viewerDir },
+    );
+  } finally {
+    quiet.mock.restore();
+  }
+  assert.ok(
+    Object.keys(published.files).some((name) => /^screens.*\.html$/.test(name)),
+  );
 
   // Only a bucket can hold it.
   const result = await cli(

@@ -198,11 +198,14 @@ export function PageAlone({
   page,
   doc,
   onClose,
+  onRetry,
 }: {
   page: ViewerPage;
   doc: DocLoad | undefined;
   onClose: () => void;
+  onRetry: () => void;
 }) {
+  const closeButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -222,6 +225,7 @@ export function PageAlone({
         <h2 className="cpv-title cpv-title--keep">{page.title}</h2>
         <span className="cpv-spacer" />
         <button
+          ref={closeButton}
           type="button"
           className="cpv-action"
           onClick={onClose}
@@ -242,6 +246,28 @@ export function PageAlone({
           className="cpv-alone-frame"
           data-testid="canvas-page-alone-frame"
         />
+      ) : doc?.status === "error" ? (
+        <div
+          className="cpv-empty"
+          role="alert"
+          data-testid="canvas-page-alone-error"
+        >
+          <p className="cpv-panel-title">Couldn't load {page.title}</p>
+          {doc.reason ? (
+            <p className="cpv-muted cpv-page-error-reason">{doc.reason}</p>
+          ) : null}
+          <button
+            type="button"
+            className="cpv-button cpv-button--primary"
+            onClick={() => {
+              // This button goes while the page loads; focus stays in the dialog.
+              closeButton.current?.focus();
+              onRetry();
+            }}
+          >
+            Try again
+          </button>
+        </div>
       ) : (
         <div className="cpv-alone-frame cpv-center">
           <PlanSkeleton />
@@ -756,6 +782,7 @@ export function App({ config }: { config: ViewerConfig }) {
         <PageAlone
           page={alonePage}
           doc={docs[alonePage.key]}
+          onRetry={() => retry(alonePage)}
           onClose={() => setAlone(null)}
         />
       ) : null}

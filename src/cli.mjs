@@ -38,6 +38,8 @@ const USAGE = `usage: design-kit <command> [options]
       --dir <kit> [--config <file>] [--branch <name>] [--sha <commit>]
       [--canvas]    s3 and r2: also publish the static kit canvas to
                     <prefix>/<branch>/canvas/ (or set storage.canvas: true)
+      [--complete-pages]  with the canvas: one complete HTML file a page, to
+                    link straight to screens/<id>@<width>.html (larger)
   fetch             download the newest kit, once per commit (cached under
                     $TMPDIR/design-kit-<sha>); prints path=, sha=, branch=
                     and the kit's summary line
@@ -559,7 +561,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         branch: "value",
         repo: "value",
         ...(command === "upload"
-          ? { dir: "value", sha: "value", canvas: "flag" }
+          ? {
+              dir: "value",
+              sha: "value",
+              canvas: "flag",
+              "complete-pages": "flag",
+            }
           : { "token-file": "value" }),
         ...(command === "fetch"
           ? { out: "value", url: "value", sha: "value" }

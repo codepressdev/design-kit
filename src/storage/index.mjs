@@ -128,6 +128,7 @@ export async function uploadCommand(
       env,
       configDir: config.configDir,
       viewerDir,
+      completePages: options["complete-pages"] === true,
     });
     try {
       const { key } = await store.uploadCanvas({
@@ -148,7 +149,10 @@ export async function uploadCommand(
 }
 
 /** The kit canvas's static site of the kit in `dir`, in scratch. */
-async function buildCanvasSite(dir, { branch, env, configDir, viewerDir }) {
+async function buildCanvasSite(
+  dir,
+  { branch, env, configDir, viewerDir, completePages },
+) {
   const { KitSource } = await import("../canvas/kit-source.mjs");
   const { buildKitSite } = await import("../canvas/build.mjs");
   const out = mkdtempSync(join(env.TMPDIR || tmpdir(), "design-kit-canvas-"));
@@ -159,7 +163,13 @@ async function buildCanvasSite(dir, { branch, env, configDir, viewerDir }) {
       title: findRepo({ env, cwd: configDir }) ?? "Design Kit",
     });
     source.load();
-    const { index, failed } = await buildKitSite({ source, out, viewerDir });
+    const { index, failed } = await buildKitSite({
+      source,
+      out,
+      viewerDir,
+      completePages,
+      scratch: env.TMPDIR || tmpdir(),
+    });
     for (const each of failed)
       console.error(`design-kit upload: left out ${each.path}: ${each.reason}`);
     return { dir: out, screens: index.counts.screens };

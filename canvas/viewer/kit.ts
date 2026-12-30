@@ -7,7 +7,7 @@
  * and read again only when its revision changes, so a newer kit swaps the
  * changed screens in place.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   createPlanFetchQueue,
@@ -15,6 +15,13 @@ import {
   PLAN_FETCH_CONCURRENCY,
 } from "../src/fetchQueue.ts";
 import { planPagePaper, type PlanPagePaper } from "../src/shadowTwin.ts";
+import {
+  createPageReader,
+  pagePartNames,
+  PagePartsError,
+  partPath,
+  storedPagePath,
+} from "../../src/canvas/page-parts-reader.mjs";
 import type { ShareStatus, ViewerConfig } from "./model.ts";
 
 export type KitTheme = "light" | "dark";
@@ -28,6 +35,8 @@ interface KitItemBase {
   main: Record<string, string>;
   rows: Record<string, Record<string, string>>;
   files: Record<string, Partial<Record<KitTheme, string>>>;
+  /** Which of the index's `part_files` each document needs. */
+  parts?: Record<string, Partial<Record<KitTheme, number[]>>>;
   rev: Record<string, string>;
 }
 
@@ -65,6 +74,9 @@ export interface KitIndex {
   states: string[];
   themes: KitTheme[];
   groups: { id: string; title: string; screens: string[] }[];
+  /** The pages are stored in parts (src/canvas/page-parts-reader.mjs), and
+   *  these are the shared files; absent when each is a complete page. */
+  part_files?: string[];
   screens: KitScreen[];
   component_groups: { id: string; title: string; components: string[] }[];
   components: KitComponent[];
@@ -224,6 +236,9 @@ export interface KitCard {
   width: number;
   /** The document's path, relative to the index, in the theme shown. */
   path: string;
+  /** The shared files it needs, when the site's pages are stored in parts;
+   *  null when `path` is the complete page. */
+  parts: string[] | null;
   /** Changes whenever the document does. */
   rev: string;
   group: string;
@@ -270,7 +285,8 @@ export function kitCards(
     for (const width of item.widths) {
       if (!keep(width)) continue;
       const files = item.files[String(width)] ?? {};
-      const path = files[theme] ?? files.light;
+      const shown = files[theme] ? theme : "light";
+      const path = files[shown];
       if (!path) continue;
       out.push({
         id: `${surface}/${item.id}@${width}`,
@@ -278,6 +294,7 @@ export function kitCards(
         item,
         width,
         path,
+        parts: pagePartNames(index, item, width, shown),
         rev: `${item.rev[String(width)] ?? ""}:${theme}`,
         group,
       });
@@ -376,7 +393,8 @@ export type KitDoc =
   | { status: "loading" }
   /** `paper`: as a folder's page has it (`DocLoad`). */
   | { status: "ready"; html: string; paper: PlanPagePaper; rev: string }
-  | { status: "error"; rev: string };
+  /** `reason`: what went wrong, when it says more than "could not load". */
+  | { status: "error"; rev: string; reason?: string };
 
 /**
  * Each card's document, by card id, from beside the index (`baseUrl`):
@@ -403,6 +421,19 @@ export function useKitDocs(
       rank: (key) => ranks.current.get(key) ?? Infinity,
     }),
   );
+  // Shared files that failed: the browser may have kept the answer.
+  const failedParts = useRef(new Set<string>());
+  const reader = useMemo(
+    () =>
+      createPageReader({
+        fetchPart: (name) =>
+          // Named by its content, so a copy the browser has is the file.
+          fetch(new URL(partPath(name), baseUrl).href, {
+            cache: failedParts.current.has(name) ? "reload" : "default",
+          }),
+      }),
+    [baseUrl],
+  );
   useEffect(() => {
     const held = tokens.current;
     return () => {
@@ -413,7 +444,7 @@ export function useKitDocs(
   }, [queue]);
   const load = useCallback(
     (card: KitCard, urgent: boolean) => {
-      const { id, rev, path } = card;
+      const { id, rev, path, parts } = card;
       asked.current[id] = rev;
       const token = (tokens.current[id] = (tokens.current[id] ?? 0) + 1);
       const current = () => tokens.current[id] === token;
@@ -430,21 +461,31 @@ export function useKitDocs(
         async () => {
           if (!current()) return;
           try {
-            const url = new URL(path, baseUrl);
+            const url = new URL(parts ? storedPagePath(path) : path, baseUrl);
             url.searchParams.set("rev", rev);
-            const response = await fetch(url.href, { cache: "no-store" });
-            if (!response.ok) throw new Error(String(response.status));
-            const html = await response.text();
+            const fetchPage = () => fetch(url.href, { cache: "no-store" });
+            let html: string;
+            if (parts) html = await reader.open({ fetchPage, parts });
+            else {
+              const response = await fetchPage();
+              if (!response.ok) throw new Error(String(response.status));
+              html = await response.text();
+            }
             const paper = planPagePaper(html);
             settle({ status: "ready", html, paper, rev });
-          } catch {
-            settle({ status: "error", rev });
+          } catch (error) {
+            if (!(error instanceof PagePartsError)) {
+              settle({ status: "error", rev });
+              return;
+            }
+            if (error.part) failedParts.current.add(error.part);
+            settle({ status: "error", rev, reason: error.message });
           }
         },
         { urgent },
       );
     },
-    [queue, baseUrl],
+    [queue, baseUrl, reader],
   );
   useEffect(() => {
     for (const card of cards) {

@@ -12,7 +12,7 @@ import { displayPath } from "./paths.mjs";
 export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n>] [--open] [--title <text>]
        design-kit canvas build [paths|urls…] --out <file.html> [--title <text>]
        design-kit canvas --kit [kit folder] [--poll <seconds>] [--live-tiles <n>] [--no-simulators] [--port <n>] [--open]
-       design-kit canvas build --kit [kit folder] --out <folder> [--no-components]
+       design-kit canvas build --kit [kit folder] --out <folder> [--no-components] [--complete-pages]
        design-kit canvas --live <local-url> [paths…] [--config <file>] [--port <n>]
        design-kit canvas mcp [folder] [--port <n>]
 
@@ -54,10 +54,13 @@ export const CANVAS_USAGE = `usage: design-kit canvas [paths|urls…] [--port <n
       --config <f>  the design-kit.config.json to read (default: the nearest)
   canvas build --kit [kit folder] --out <folder>
                     the kit canvas as a static site (index.html,
-                    canvas-index.json, assets/ and one HTML file per screen
-                    and width) for GitHub Pages, Cloudflare Pages, Vercel or
-                    an S3/R2 bucket: no server needed
+                    canvas-index.json, assets/, screens/, components/ and
+                    parts/) for GitHub Pages, Cloudflare Pages, Vercel or an
+                    S3/R2 bucket: no server needed. The fonts, styles and
+                    images the pages share are stored once, in parts/
       --no-components   leave the Storybook components out
+      --complete-pages  write each page as one complete HTML file instead,
+                    to link straight to screens/<id>@<width>.html (larger)
   canvas --live <local-url>
                     the config's pages side by side, framed live from your
                     app's dev server at each configured width, so hot reload
@@ -171,6 +174,7 @@ export async function canvasCommand(argv, io = {}) {
       config: "value",
       branch: "value",
       "no-components": "flag",
+      "complete-pages": "flag",
     });
     if (options.kit !== undefined)
       return buildKitCommand({ options, positionals, cwd, io, out, err });
@@ -506,14 +510,17 @@ async function buildKitCommand({ options, positionals, cwd, io, out, err }) {
   });
   source.load();
   const { buildKitSite } = await import("./build.mjs");
-  const { index, written, failed } = await buildKitSite({
+  const { index, written, failed, whole } = await buildKitSite({
     source,
     out: outDir,
     viewerDir: io.viewerDir,
+    completePages: options["complete-pages"] === true,
     log: (line) => out(`  ${line}`),
   });
   for (const each of failed)
     err(`design-kit canvas: left out ${each.path}: ${each.reason}`);
+  for (const path of whole)
+    err(`design-kit canvas: stored ${path} whole: it could not be split`);
   out(
     `Wrote ${displayPath(outDir, cwd)}: ${plural(index.counts.screens, "screen")}, ${plural(index.counts.components, "component")}, ${plural(written, "document")} (kit ${String(index.sha).slice(0, 7)})`,
   );
