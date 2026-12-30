@@ -816,6 +816,10 @@ const sameList = (a: readonly string[], b: readonly string[]) =>
 interface PageSize {
   width: number;
   height: number;
+  /** It only filled the canvas: the width is the canvas's then, not its own,
+   *  and at another canvas width it starts at that one (#35954). A size kept
+   *  without this note may be either, and is taken as its own. */
+  fits?: true;
 }
 
 /** How long a page's frame loads before its box says so, with Try again
@@ -2191,7 +2195,8 @@ export function PlanCanvas({
     (key: string, size: PageSize) => {
       setSizes((current) =>
         current[key]?.width === size.width &&
-        current[key]?.height === size.height
+        current[key]?.height === size.height &&
+        current[key]?.fits === size.fits
           ? current
           : { ...current, [key]: size },
       );
@@ -6216,6 +6221,10 @@ function withScreens(
  *  said are each of one. */
 const sourceOf = (page: PlanCanvasPage) => pageHtmlSource(page.html);
 
+/** The width of its own a page is known by; 0 when it has none. */
+const ownWidthOf = (known: PageSize | null) =>
+  known && !known.fits ? known.width : 0;
+
 /** The size a page is drawn at, from what is known of it. */
 function drawnPageSize({
   viewport,
@@ -6236,7 +6245,7 @@ function drawnPageSize({
       ? viewport.width
       : Math.max(
           baseWidth,
-          state.kind === "sized" ? (state.widened ?? 0) : (start?.width ?? 0),
+          state.kind === "sized" ? (state.widened ?? 0) : ownWidthOf(start),
         ),
     // Held to `maxHeight` before the page has said its size too (#23116):
     // below 50% the budget costs the frame at its clip, and a frame still
@@ -6268,6 +6277,19 @@ function stateOfSize(
     ? current
     : { kind: "sized", height: size.height, widened };
 }
+
+/** Whether what a page's frame says is wider than the canvas's `baseWidth`.
+ *  A page is never narrower than its frame, so one that fitted a frame wider
+ *  than that (it measured before a phone was turned, #35954) says nothing of
+ *  its own width. Unless that frame was drawn at the width the page is known
+ *  by (`knownWidth`, 0 for none): it may be the page's own. */
+const saysWider = (
+  { width, frameWidth = 0 }: { width: number; frameWidth?: number },
+  baseWidth: number,
+  knownWidth: number,
+) =>
+  width > baseWidth + 1 &&
+  (width > frameWidth + 1 || frameWidth <= knownWidth + 1);
 
 /** Whether a frame has said the page's size at this canvas width: no twin's
  *  or picture's own measure replaces it. */
@@ -7562,6 +7584,8 @@ function CanvasPageCard({
   if ((revealed || !mounted) && slow) setSlow(false);
   const baseWidthRef = useRef(baseWidth);
   baseWidthRef.current = baseWidth;
+  // The width its frame is drawn at (below).
+  const drawnWidthRef = useRef(baseWidth);
   // A page drawn at a declared viewport is never widened, so clearing the
   // viewport leaves it at the canvas's width, as before (#11392).
   const viewport = page.viewport ?? null;
@@ -7606,6 +7630,8 @@ function CanvasPageCard({
   // Only under the viewport it was drawn at.
   const [started] = useState({ size: memory.known, key: sizeKey });
   const start = started.key === sizeKey ? started.size : null;
+  const startWidthRef = useRef(0);
+  startWidthRef.current = ownWidthOf(start);
 
   // #23116: the canvas starts one frame at a time below 50%; this one is
   // done once it has drawn, been slow, or drew no frame.
@@ -7957,7 +7983,13 @@ function CanvasPageCard({
         if (message.width + 1 < leastWidthRef.current && inHiddenView(frame))
           return;
         setRevealed(true);
-        frameSizedAt.current = baseWidthRef.current;
+        // Measured at another width than it is drawn at now, it is not what
+        // the page is at this one (#35954).
+        const { frameWidth = drawnWidthRef.current } = message;
+        frameSizedAt.current =
+          Math.abs(frameWidth - drawnWidthRef.current) > 1
+            ? frameWidth
+            : baseWidthRef.current;
         memory.sizedBy = "frame";
         startBridge();
         ownHeight.current = message.height;
@@ -7969,7 +8001,14 @@ function CanvasPageCard({
           const widened =
             current.kind === "sized" && current.widened !== null
               ? current.widened
-              : !declaredRef.current && message.width > baseWidthRef.current + 1
+              : !declaredRef.current &&
+                  saysWider(
+                    message,
+                    baseWidthRef.current,
+                    // Until its first size, also one that comes after
+                    // `fallbackMs`: it can be measured at that width.
+                    current.kind === "sized" ? 0 : startWidthRef.current,
+                  )
                 ? message.width
                 : null;
           const height =
@@ -8140,15 +8179,17 @@ function CanvasPageCard({
     maxHeight,
     memory: { state, known: start },
   });
+  drawnWidthRef.current = width;
   // Where the page says that it is opening (`said`): the part of it on screen
   // that no composer covers. A strip too thin for the words has them reach
   // up out of it, never down behind the composer; none left, none are drawn.
   const saidIn = clear ?? shown ?? { x: 0, y: 0, width, height };
   const composerCuts =
     !!clear && !!shown && clear.y + clear.height < shown.y + shown.height;
+  const fits = viewport === null && width <= baseWidth;
   useLayoutEffect(() => {
-    onSize(sizeKey, { width, height });
-  }, [onSize, sizeKey, width, height]);
+    onSize(sizeKey, { width, height, ...(fits ? { fits } : {}) });
+  }, [onSize, sizeKey, width, height, fits]);
   // After its size is laid out (above), so a page shown before it measured
   // is shown again from the box it measured at (#11401).
   // Kept under its viewport too (#11392), as its size is.

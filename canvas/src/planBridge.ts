@@ -262,6 +262,9 @@ export const PLAN_BRIDGE_SCRIPT = `(function (setTimeout, clearTimeout) {
     // A frame in a hidden view has no layout (#11454): Chromium measures it
     // as empty. Nothing is measured, posted or remembered until it shows.
     if (!doc.getClientRects().length) return;
+    // Before the page's own sizes: reading it can lay the canvas out, and so
+    // give this frame another width (#35954).
+    var frameWidth = window.innerWidth;
     // The root's own box takes in margins that collapse through the body.
     var height = doc.getBoundingClientRect().height;
     if (body) {
@@ -287,10 +290,14 @@ export const PLAN_BRIDGE_SCRIPT = `(function (setTimeout, clearTimeout) {
       if (growOnly) height = lastHeight;
       else shrankAt = now;
     }
+    // Nor when only the frame got narrower: a design may draw itself to that
+    // width a moment later, and the canvas would keep it too wide for good.
     if (width === lastWidth && height === lastHeight) return;
     lastWidth = width;
     lastHeight = height;
-    post({ type: "cp-plan-size", width: width, height: height });
+    post({
+      type: "cp-plan-size", width: width, height: height, frameWidth: frameWidth
+    });
     keepPlace();
     // A page that changed size changed its DOM: the canvas's copy follows,
     // used or not, so a frame let go keeps its last size as its twin. (A
@@ -3403,7 +3410,9 @@ export interface PlanPinchScreen {
 }
 
 export type PlanBridgeMessage =
-  | { type: "size"; width: number; height: number }
+  /** `frameWidth`: how wide the page's frame was when it measured (#35954).
+   *  An older bridge does not say it. */
+  | { type: "size"; width: number; height: number; frameWidth?: number }
   | {
       type: "wheel";
       deltaX: number;
@@ -4070,7 +4079,13 @@ export function parsePlanBridgeMessage(
     // A frame not laid out yet says 0x0 (#36159). Drawn 1px tall, a 100dvh
     // page would then measure 1px and stay there.
     if (Number(message.width) <= 0 || Number(message.height) <= 0) return null;
-    return { type: "size", width: Math.ceil(width), height: Math.ceil(height) };
+    const frameWidth = num(message.frameWidth, 0, PLAN_PAGE_MAX_WIDTH);
+    return {
+      type: "size",
+      width: Math.ceil(width),
+      height: Math.ceil(height),
+      ...(frameWidth ? { frameWidth } : {}),
+    };
   }
   if (message.type === "cp-plan-wheel") {
     const deltaX = num(message.deltaX, -MAX_DELTA, MAX_DELTA);

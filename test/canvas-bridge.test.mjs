@@ -306,6 +306,24 @@ test("sizes are clamped, malformed messages are refused", () => {
     }),
     { type: "size", width: 1401, height: 40_000 },
   );
+  // How wide the page's frame was (#35954): a number above 0, or not said.
+  for (const [frameWidth, read] of [
+    [756, { frameWidth: 756 }],
+    [undefined, {}],
+    ["756", {}],
+    [Number.NaN, {}],
+    [0, {}],
+    [-756, {}],
+  ])
+    assert.deepEqual(
+      parsePlanBridgeMessage({
+        type: "cp-plan-size",
+        width: 756,
+        height: 585,
+        frameWidth,
+      }),
+      { type: "size", width: 756, height: 585, ...read },
+    );
   assert.equal(PLAN_PAGE_MAX_HEIGHT, 40_000);
   for (const bad of [
     null,
@@ -1272,6 +1290,42 @@ function runBridge({
     window,
   };
 }
+
+test("a page says its size with its frame's width, and not again when only its frame got narrower (#35954)", () => {
+  const later = [];
+  /** A page with content `content` wide, in a frame. */
+  const page = { content: 756, frame: 0, height: 585 };
+  const root = {
+    ...fakeScroller(),
+    getClientRects: () => [{}],
+    getBoundingClientRect: () => ({ height: page.height }),
+    get scrollWidth() {
+      return Math.max(page.content, page.frame);
+    },
+  };
+  const { posted, dispatch, document, window } = runBridge({ later, root });
+  Object.defineProperty(window, "innerWidth", { get: () => page.frame });
+  document.readyState = "complete";
+  /** The sizes said once the page is `changed`, measured again. */
+  const saysOnce = (changed) => {
+    Object.assign(page, changed);
+    posted.length = 0;
+    for (const type of ["resize", "load"]) dispatch(type, { type });
+    // All that waits, and what that starts.
+    for (const { act } of later.splice(0)) act();
+    for (const { act } of later.splice(0)) act();
+    return posted
+      .filter(({ type }) => type === "cp-plan-size")
+      .map(({ width, height, frameWidth }) => [width, height, frameWidth]);
+  };
+  // A frame just started can have no width yet.
+  assert.deepEqual(saysOnce({}), [[756, 585, 0]]);
+  assert.deepEqual(saysOnce({ frame: 756, height: 813 }), [[756, 813, 756]]);
+  // Not said again: a design may draw itself to the new width a moment later,
+  // and the canvas would keep it at the old one for good.
+  assert.deepEqual(saysOnce({ frame: 342 }), []);
+  assert.deepEqual(saysOnce({ content: 342 }), [[342, 813, 342]]);
+});
 
 test("a person's press in the page is said once at its start, a tap and a cancelled press too, but never a click the page's own script makes (#33879)", () => {
   const child = { contentWindow: { name: "child" } };
