@@ -1,5 +1,15 @@
 # @codepress/design-kit
 
+## 0.40.1
+
+### Patch Changes
+
+- 3c62a44: A canvas whose pages are stored in parts shows its first screen sooner. Screens that waited for the same shared file used to be put together and drawn all at once, so nothing appeared until several were done. They now appear one at a time, the one you are looking at first.
+
+  A download that receives nothing for 20 seconds now fails, and the page shows its error, instead of loading for ever. A slow one that keeps arriving is never cut off.
+
+  If you open such pages in your own viewer, `open` takes a `beforeJoin` to wait for, and `createPageTurns` from `@codepress/design-kit/canvas` gives each page its turn.
+
 ## 0.40.0
 
 ### Minor Changes
