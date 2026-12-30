@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.39.16
+
+### Patch Changes
+
+- 2846bc5: On the design canvas, a design that reports its size late no longer stays at the old width after you turn the phone or resize the window while the page stays loaded.
+
 ## 0.39.15
 
 ### Patch Changes
