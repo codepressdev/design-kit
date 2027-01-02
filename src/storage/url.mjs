@@ -4,12 +4,13 @@
  * `GET /design-kits/repos/{owner}/{repo}/latest`, read through the Platform
  * MCP), with no credential and no config.
  *
- * The kit lands where the key path puts it, `$TMPDIR/design-kit-<sha>`, and a
- * complete folder there is reused without downloading. Otherwise the zip is
- * streamed to a scratch folder beside the target, unzipped there with the
- * package's own reader, checked (its manifest.json must name `sha`), and
- * renamed into place in one step. A fetch that loses a race to another for
- * the same commit keeps the winner's folder. A failure leaves nothing behind.
+ * The kit lands where the key path puts it, `$TMPDIR/design-kit-<sha>-<key>`
+ * (`kitCacheDir`, one folder per stored kit), and a complete folder there is
+ * reused without downloading. Otherwise the zip is streamed to a scratch
+ * folder beside the target, unzipped there with the package's own reader,
+ * checked (its manifest.json must name `sha`), and renamed into place in one
+ * step. A fetch that loses a race to another for the same stored kit keeps
+ * the winner's folder. A failure leaves nothing behind.
  */
 import {
   createWriteStream,
@@ -140,7 +141,7 @@ function checkManifestSha(dir, sha) {
 
 /**
  * Installs the kit of commit `sha` from `url` into `out` (default
- * `$TMPDIR/design-kit-<sha>`): `{path, sha, branch, cached}`.
+ * `kitCacheDir`): `{path, sha, branch, cached}`.
  */
 export async function fetchFromUrl({
   url,
@@ -152,7 +153,7 @@ export async function fetchFromUrl({
   if (!url)
     throw new StorageError("invalid_url", "--url needs the kit's download URL");
   checkSha(sha, "--sha");
-  const path = resolve(out ?? kitCacheDir(sha, env));
+  const path = resolve(out ?? kitCacheDir(sha, env, url));
   const result = { path, sha, branch };
   if (isKit(path)) return { ...result, cached: true };
   mkdirSync(dirname(path), { recursive: true });
@@ -173,7 +174,7 @@ export async function fetchFromUrl({
     try {
       renameSync(unpacked, path);
     } catch (error) {
-      // Another fetch of the same commit got there first: keep its folder.
+      // Another fetch of the same kit got there first: keep its folder.
       if (isKit(path)) return { ...result, cached: true };
       if (error.code === "ENOTEMPTY" || error.code === "EEXIST")
         throw new StorageError(

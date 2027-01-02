@@ -13,7 +13,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { finished } from "node:stream/promises";
 import { after, before, mock, test } from "node:test";
 import tls from "node:tls";
@@ -313,14 +313,14 @@ test("fetch --url through an HTTPS_PROXY CONNECT tunnel installs the kit with ex
   }
   assert.equal(result.code, 0, result.output);
   assert.deepEqual(serverNames, ["kit.test"]);
-  const path = join(TMPDIR, `design-kit-${KIT_SHA}`);
-  assert.ok(result.output.split(/\r?\n/).includes(`path=${path}`));
+  const path = result.output.match(/^path=(.*?)\r?$/m)[1];
+  assert.ok(basename(path).startsWith(`design-kit-${KIT_SHA}-`));
   assert.ok(existsSync(join(path, "manifest.json")));
   assert.deepEqual(
     readFileSync(join(path, "manifest.json")),
     readFileSync(join(KIT, "manifest.json")),
   );
-  assert.deepEqual(readdirSync(TMPDIR), [`design-kit-${KIT_SHA}`]);
+  assert.deepEqual(readdirSync(TMPDIR), [basename(path)]);
   const seen = open.seen.slice(before);
   assert.deepEqual(
     seen.map(({ method, url }) => `${method} ${url}`),

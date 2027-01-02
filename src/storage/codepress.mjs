@@ -8,7 +8,8 @@
  *   storage with exactly the headers it names (its `Content-Length` must be
  *   the declared size), and `POST /v1/design-kits/uploads/{id}/complete`
  *   makes it the branch's kit.
- * - Reads: `GET /v1/design-kits/repos/{owner}/{repo}/latest?branch=` with a
+ * - Reads: `GET /v1/design-kits/repos/{owner}/{repo}/latest?branch=` with
+ *   `keeps_kits_apart=true` (`kitCacheDir` names a folder per stored kit) and a
  *   CodePress API key (CODEPRESS_API_KEY, or a file named by --token-file),
  *   which answers the kit's commit and a short-lived download URL.
  *
@@ -279,9 +280,13 @@ export function codepressStorage(
       );
     const token = await readCredential({ tokenFile, env, audience });
     const [owner, name] = repo.split("/");
-    const query = branch ? `?branch=${encodeURIComponent(branch)}` : "";
+    // Versions that reuse a kit by commit alone do not send keeps_kits_apart.
+    const query = new URLSearchParams({
+      ...(branch ? { branch } : {}),
+      keeps_kits_apart: "true",
+    });
     const response = await request(
-      `${api}/design-kits/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/latest${query}`,
+      `${api}/design-kits/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/latest?${query}`,
       {
         headers: {
           Authorization: `Bearer ${token}`,
@@ -321,7 +326,9 @@ export function codepressStorage(
           `CodePress has no kit for ${repo}${branch ? ` on ${branch}` : " on its default branch"}`,
         );
       checkSha(kit.commit_sha, "CodePress");
-      const path = resolve(out ?? kitCacheDir(kit.commit_sha, env));
+      const path = resolve(
+        out ?? kitCacheDir(kit.commit_sha, env, kit.download_url ?? null),
+      );
       const result = { path, sha: kit.commit_sha, branch: kit.branch };
       if (isKit(path)) return { ...result, cached: true };
       const response = await request(kit.download_url, { env });

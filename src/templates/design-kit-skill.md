@@ -29,9 +29,9 @@ The workflow runs once a day and on demand (`workflow_dispatch`) and
 
 A day when none of the config's `watch` paths changed skips and uploads
 nothing, yet still succeeds, so ask for the newest kit rather than the
-newest run. `design-kit fetch` downloads it once per kit
-commit (cached under `$TMPDIR/design-kit-<sha>`) and prints `path=`, `sha=`
-and `branch=`:
+newest run. `design-kit fetch` downloads each stored kit once (cached in its
+own folder in `$TMPDIR`) and prints `path=`, `sha=` and `branch=`. Use the
+`path=` it prints, never a folder name you build yourself:
 
 ```bash
 TOP=$(git rev-parse --show-toplevel)

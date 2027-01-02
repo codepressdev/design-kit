@@ -807,20 +807,24 @@ design-kit storybook-guide
 `upload`, `fetch` and `latest` work with the configured storage (see
 [Where the kit is stored](#where-the-kit-is-stored)). `upload` sends a built
 kit (`codepress`, `s3` and `r2`; with `github` it exits 2, since the
-workflow's upload step does it). `fetch` downloads the newest kit once per
-commit, into `$TMPDIR/design-kit-<sha>` unless `--out` says otherwise, and
+workflow's upload step does it). `fetch` downloads the newest kit once, into
+a folder in `$TMPDIR` unless `--out` says otherwise, and
 prints `path=`, `sha=`, `branch=` and the kit's summary line (as `kit info`
-prints it); a second `fetch` of the same commit downloads nothing.
+prints it); a second `fetch` of the same kit downloads nothing.
+The folder is `design-kit-<sha>`; with `codepress` storage a key of the stored
+kit follows, since two organizations can each store a kit of one commit. Read
+`path=` rather than building the name.
 `fetch --url <download_url> --sha <commit>` needs no key and no config: it
 installs from a download URL already looked up (with `codepress` storage, the
 `download_url` of the latest route, read through the CodePress Platform MCP)
-into the same cache folder, which it reuses when complete. It streams the zip to
+into the same cache folder, which it reuses when complete, also when the URL is
+signed again. It streams the zip to
 a scratch folder beside the target, unzips it there, checks that
 `manifest.json` names `--sha`, and renames it into place, so a refused or
 expired URL (`forbidden`), a broken zip (`bad_archive`) or another commit's kit
 (`sha_mismatch`) exits 1 with one line and leaves nothing behind, as does an
 `--out` folder that holds files but no kit (`out_not_empty`, left untouched). Of two
-fetches racing for one commit, the loser keeps the winner's folder. The URL's
+fetches racing for one kit, the loser keeps the winner's folder. The URL's
 query string is never printed. `latest` prints the newest kit's `sha=` and `created=`.
 Without `--branch` they read the default branch. A store's refusal keeps its
 name (`forbidden`, `no_kit`, `repo_not_connected`, …), a store that cannot be

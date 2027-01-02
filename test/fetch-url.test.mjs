@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,7 +11,7 @@ import {
 } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, before, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -25,6 +26,16 @@ const KIT_SHA = JSON.parse(
 const ZIP = zipDirectory(KIT);
 
 const scratch = mkdtempSync(join(tmpdir(), "design-kit-fetch-url-test-"));
+
+/** A kit of the same commit as KIT that only `owner` stored. */
+function zipOf(owner) {
+  const dir = join(scratch, `kit-of-${owner}`);
+  cpSync(KIT, dir, { recursive: true });
+  writeFileSync(join(dir, "owner.txt"), owner);
+  return zipDirectory(dir);
+}
+const ZIP_OF_A = zipOf("a");
+const ZIP_OF_B = zipOf("b");
 let counter = 0;
 const freshTmp = () => {
   const dir = join(scratch, `tmp-${(counter += 1)}`);
@@ -49,6 +60,8 @@ before(async () => {
       res.end(body);
     };
     if (path === "/kit.zip") return zip();
+    if (path === "/orgs/a/kit.zip") return zip(ZIP_OF_A);
+    if (path === "/orgs/b/kit.zip") return zip(ZIP_OF_B);
     if (path === "/expired.zip") {
       res.writeHead(403, { "Content-Type": "application/xml" });
       return res.end(
@@ -87,6 +100,9 @@ async function cli(args, env) {
   }
 }
 
+/** A cached kit's folder: its commit, then a key that holds no signature. */
+const KIT_FOLDER = new RegExp(`^design-kit-${KIT_SHA}-[0-9a-f]{16}$`);
+
 /** The entries `TMPDIR` holds: nothing but finished kits may be left. */
 const leftovers = (dir) => readdirSync(dir).sort();
 
@@ -97,7 +113,9 @@ test("fetch --url installs the kit with no key or config, prints path, sha, bran
   const args = ["fetch", "--url", url, "--sha", KIT_SHA, "--branch", "main"];
   const first = await cli(args, { TMPDIR });
   assert.equal(first.code, 0, first.output);
-  const path = join(TMPDIR, `design-kit-${KIT_SHA}`);
+  const path = first.output.match(/^path=(.*)$/m)[1];
+  assert.equal(dirname(path), TMPDIR);
+  assert.match(basename(path), KIT_FOLDER);
   assert.equal(
     first.output,
     [
@@ -108,8 +126,10 @@ test("fetch --url installs the kit with no key or config, prints path, sha, bran
     ].join("\n"),
   );
   assert.ok(existsSync(join(path, "html")));
-  assert.deepEqual(leftovers(TMPDIR), [`design-kit-${KIT_SHA}`]);
+  assert.deepEqual(leftovers(TMPDIR), [basename(path)]);
 
+  // The same stored kit, its URL signed again.
+  args[2] = `${host.base}/kit.zip?X-Amz-Date=later&X-Amz-Signature=other`;
   const second = await cli(args, { TMPDIR });
   assert.equal(second.code, 0, second.output);
   assert.equal(second.output, first.output);
@@ -118,6 +138,23 @@ test("fetch --url installs the kit with no key or config, prints path, sha, bran
     1,
     "the second run downloads nothing",
   );
+});
+
+test("fetch --url keeps two organizations' kits of one commit apart", async () => {
+  const TMPDIR = freshTmp();
+  const ownerOf = async (org) => {
+    const result = await cli(
+      ["fetch", "--url", `${host.base}/orgs/${org}/kit.zip`, "--sha", KIT_SHA],
+      { TMPDIR },
+    );
+    assert.equal(result.code, 0, result.output);
+    const path = result.output.match(/^path=(.*)$/m)[1];
+    return readFileSync(join(path, "owner.txt"), "utf8");
+  };
+  assert.equal(await ownerOf("a"), "a");
+  assert.equal(await ownerOf("b"), "b");
+  assert.equal(await ownerOf("a"), "a", "the first kit is still there");
+  assert.equal(leftovers(TMPDIR).length, 2);
 });
 
 for (const [name, path, sha, reason] of [
@@ -210,5 +247,5 @@ test("two concurrent fetches of one sha both end with the same complete folder",
     "one installed, the other kept the winner's folder",
   );
   assert.ok(existsSync(join(a.path, "manifest.json")));
-  assert.deepEqual(leftovers(TMPDIR), [`design-kit-${KIT_SHA}`]);
+  assert.deepEqual(leftovers(TMPDIR), [basename(a.path)]);
 });

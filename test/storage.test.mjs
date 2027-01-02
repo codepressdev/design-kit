@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { after, before, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -116,6 +116,7 @@ const backend = {
   completes: [],
   downloads: 0,
   readAuth: [],
+  readQueries: [],
   acceptOidcReads: false,
   stored: null,
   latest: null,
@@ -194,7 +195,7 @@ before(async () => {
           ready_at: "2026-11-12T00:00:00Z",
         });
       }
-      if (req.method === "GET" && url.pathname === "/r2/u-1") {
+      if (req.method === "GET" && /^\/r2\/u-[12]$/.test(url.pathname)) {
         backend.downloads += 1;
         res.writeHead(200, { "Content-Type": "application/zip" });
         return res.end(backend.stored);
@@ -204,6 +205,7 @@ before(async () => {
         url.pathname === "/v1/design-kits/repos/acme/shop/latest"
       ) {
         backend.readAuth.push(req.headers.authorization);
+        backend.readQueries.push(url.search);
         // The repository's own OIDC token reads once #22530 is deployed.
         const oidcRead =
           backend.acceptOidcReads &&
@@ -277,16 +279,29 @@ test("codepress: upload signs in with the OIDC token for the CodePress audience,
   const first = await cli(["fetch", "--config", config], env);
   assert.equal(first.code, 0, first.output);
   const path = first.output.match(/^path=(.*)$/m)[1];
-  assert.equal(path, join(env.TMPDIR, `design-kit-${"c".repeat(40)}`));
+  assert.equal(dirname(path), env.TMPDIR);
+  assert.match(basename(path), /^design-kit-c{40}-[0-9a-f]{16}$/);
   assert.match(first.output, /^sha=c{40}$/m);
   assert.match(first.output, /^branch=main$/m);
   assert.deepEqual(files(path), files(KIT));
   assert.equal(backend.downloads, 1);
 
+  // Each answer signs the URL again; the stored kit is the same.
+  backend.latest.download_url = `${backend.base}/r2/u-1?signed=again`;
+  assert.equal(backend.readQueries.at(-1), "?keeps_kits_apart=true");
   const second = await cli(["fetch", "--config", config], env);
   assert.equal(second.code, 0, second.output);
   assert.equal(second.output.match(/^path=(.*)$/m)[1], path);
   assert.equal(backend.downloads, 1, "the cached kit is not downloaded again");
+
+  // Another organization's kit of the same commit is another stored object.
+  const signed = backend.latest.download_url;
+  backend.latest.download_url = `${backend.base}/r2/u-2?signed=again`;
+  const other = await cli(["fetch", "--config", config], env);
+  backend.latest.download_url = signed;
+  assert.equal(other.code, 0, other.output);
+  assert.notEqual(other.output.match(/^path=(.*)$/m)[1], path);
+  assert.equal(backend.downloads, 2, "the other kit is downloaded");
 
   const latest = await cli(["latest", "--config", config], env);
   assert.equal(latest.code, 0, latest.output);

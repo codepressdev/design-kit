@@ -3,6 +3,7 @@
  * is cached, and how the repository and its default branch are found.
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -47,11 +48,38 @@ export function checkSha(sha, from) {
   );
 }
 
-/** Where a fetched kit is kept: `$TMPDIR/design-kit-<sha>`. */
-export function kitCacheDir(sha, env = process.env) {
+/**
+ * Which stored kit a signed download URL names: a hash of its host and path.
+ * Two organizations may each store a kit of one commit, at paths of their own.
+ * The query string (signature, expiry) differs each time a URL is signed, so
+ * it is left out.
+ */
+function storedKitKey(downloadUrl) {
+  let parsed;
+  try {
+    parsed = new URL(downloadUrl);
+  } catch {
+    throw new StorageError(
+      "invalid_url",
+      "the kit's download URL is not a URL",
+    );
+  }
+  return createHash("sha256")
+    .update(`${parsed.host}${parsed.pathname}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/**
+ * Where a fetched kit is kept: `$TMPDIR/design-kit-<sha>`, and with the
+ * `downloadUrl` of a kit stored in CodePress `$TMPDIR/design-kit-<sha>-<key>`,
+ * so a folder is only reused for that stored kit.
+ */
+export function kitCacheDir(sha, env = process.env, downloadUrl) {
+  const name = `design-kit-${checkSha(sha, "the store")}`;
   return join(
     env.TMPDIR || tmpdir(),
-    `design-kit-${checkSha(sha, "the store")}`,
+    downloadUrl === undefined ? name : `${name}-${storedKitKey(downloadUrl)}`,
   );
 }
 

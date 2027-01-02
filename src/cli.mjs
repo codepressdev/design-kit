@@ -40,8 +40,8 @@ const USAGE = `usage: design-kit <command> [options]
                     <prefix>/<branch>/canvas/ (or set storage.canvas: true)
       [--complete-pages]  with the canvas: one complete HTML file a page, to
                     link straight to screens/<id>@<width>.html (larger)
-  fetch             download the newest kit, once per commit (cached under
-                    $TMPDIR/design-kit-<sha>); prints path=, sha=, branch=
+  fetch             download the newest kit, once per stored kit (cached in
+                    its own folder in $TMPDIR); prints path=, sha=, branch=
                     and the kit's summary line
       [--branch <name>] [--out <dir>] [--config <file>] [--repo <owner/name>]
       [--token-file <path>]   codepress: the API key, if not CODEPRESS_API_KEY

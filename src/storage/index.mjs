@@ -181,7 +181,7 @@ async function buildCanvasSite(
 
 /**
  * `design-kit fetch [--branch b] [--out dir]`: downloads the newest kit
- * (once per commit: it is cached under $TMPDIR/design-kit-<sha>) and prints
+ * (once per stored kit: `kitCacheDir` names its folder in $TMPDIR) and prints
  * `path=`, `sha=`, `branch=` and the kit's summary line.
  *
  * `--url <download_url> --sha <commit>` installs from a download URL already
