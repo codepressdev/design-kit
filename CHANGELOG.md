@@ -1,5 +1,11 @@
 # @codepress/design-kit
 
+## 0.40.2
+
+### Patch Changes
+
+- ba5fc28: `design-kit fetch` keeps each kit stored in CodePress in a folder of its own. Before, a downloaded kit was reused for any kit of the same commit, so someone in two organizations that share a repository could get the other organization's kit. The folder is now `$TMPDIR/design-kit-<sha>-<key>`; read it from the printed `path=`. `--out` and the `s3`, `r2` and `github` storage types work as before.
+
 ## 0.40.1
 
 ### Patch Changes
